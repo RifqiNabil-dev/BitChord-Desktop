@@ -1,0 +1,919 @@
+use serde_json::Value;
+
+use crate::innertube::InnerTubeClient;
+use crate::lyrics::parsers::{
+    base64_decode, is_valid_isrc, parse_lrc, parse_plain_lyrics, parse_ttml, unescape_xml,
+};
+use crate::models::{LyricDocument, LyricLine, LyricSyllable, LyricSyncType};
+
+/// Normalized query passed to each lyrics provider.
+#[derive(Debug, Clone)]
+pub struct NormalizedLyricsQuery {
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub video_id: Option<String>,
+    pub isrc: Option<String>,
+}
+
+/// Result of `BiniLyrics` pre-race identification (`IDENTIFY_TIMEOUT_MS = 2500ms`).
+#[derive(Debug, Clone, Default)]
+pub struct BiniIdentifyResult {
+    pub isrc: Option<String>,
+    pub doc: Option<LyricDocument>,
+}
+
+/// Parses a JSON response that may carry Apple TTML, Enhanced LRC, LyricsPlus JSON, or plain text.
+fn parse_generic_lyrics_payload(val: &Value, provider: &str) -> Option<LyricDocument> {
+    // Direct TTML field (`ttml`, `lyrics` containing `<tt` / `<p`)
+    for key in ["ttml", "syncedLyrics", "lyrics", "lrc"] {
+        if let Some(s) = val.get(key).and_then(Value::as_str) {
+            if let Some(doc) = parse_text_auto(s, provider) {
+                return Some(doc);
+            }
+        }
+    }
+
+    // Nested `data` object (e.g. BetterLyrics / LyricsPlus)
+    if let Some(data) = val.get("data") {
+        if let Some(doc) = parse_generic_lyrics_payload(data, provider) {
+            return Some(doc);
+        }
+    }
+
+    // LyricsPlus structured JSON `{ lyrics: [{ time, duration, text, syllabus: [{ time, duration, text }] }] }`
+    if let Some(arr) = val.get("lyrics").and_then(Value::as_array) {
+        let mut lines = Vec::new();
+        let mut any_word = false;
+        for item in arr {
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let start_ms = item.get("time").and_then(Value::as_u64);
+            let dur_ms = item.get("duration").and_then(Value::as_u64);
+            let end_ms = match (start_ms, dur_ms) {
+                (Some(s), Some(d)) => Some(s + d),
+                _ => item.get("endTime").and_then(Value::as_u64),
+            };
+            let is_backing = item
+                .get("element")
+                .and_then(|e| e.get("isBackground"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let agent = item
+                .get("element")
+                .and_then(|e| e.get("singer"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+
+            let mut syllables = Vec::new();
+            if let Some(syls) = item.get("syllabus").and_then(Value::as_array) {
+                for syl in syls {
+                    let stext = syl
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Some(s_ms) = syl.get("time").and_then(Value::as_u64) {
+                        let e_ms = syl
+                            .get("duration")
+                            .and_then(Value::as_u64)
+                            .map(|d| s_ms + d)
+                            .unwrap_or(s_ms + 250);
+                        if !stext.is_empty() {
+                            syllables.push(LyricSyllable {
+                                text: stext,
+                                start_ms: s_ms,
+                                end_ms: e_ms,
+                            });
+                        }
+                    }
+                }
+            }
+            if !syllables.is_empty() {
+                any_word = true;
+            }
+            if !text.is_empty() || !syllables.is_empty() {
+                let final_text = if text.is_empty() {
+                    syllables.iter().map(|s| s.text.as_str()).collect::<String>()
+                } else {
+                    text
+                };
+                lines.push(LyricLine {
+                    text: final_text,
+                    start_ms,
+                    end_ms,
+                    syllables,
+                    is_backing,
+                    agent,
+                });
+            }
+        }
+        if !lines.is_empty() {
+            return Some(LyricDocument {
+                provider: provider.to_string(),
+                sync_type: if any_word {
+                    LyricSyncType::WordSynced
+                } else if lines.iter().any(|l| l.start_ms.is_some()) {
+                    LyricSyncType::LineSynced
+                } else {
+                    LyricSyncType::Plain
+                },
+                lines,
+                raw_ttml: None,
+            });
+        }
+    }
+
+    None
+}
+
+fn parse_text_auto(raw: &str, provider: &str) -> Option<LyricDocument> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("<tt") || trimmed.contains("<p ") || trimmed.contains("<p>") {
+        if let Some(doc) = parse_ttml(trimmed, provider) {
+            return Some(doc);
+        }
+    }
+    if let Some(doc) = parse_lrc(trimmed, provider) {
+        return Some(doc);
+    }
+    None
+}
+
+/// 1. `LRC_RED` — Direct ISRC TTML (`https://lrc.red/s/{ISRC}.ttml`) with `/search.json` fallback.
+pub async fn fetch_lrc_red(
+    http: &reqwest::Client,
+    q: &NormalizedLyricsQuery,
+) -> Option<LyricDocument> {
+    if let Some(isrc) = q.isrc.as_deref().filter(|s| is_valid_isrc(s)) {
+        let url = format!("https://lrc.red/s/{isrc}.ttml");
+        if let Ok(resp) = http.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(xml) = resp.text().await {
+                    if let Some(doc) = parse_ttml(&xml, "lrc_red") {
+                        return Some(doc);
+                    }
+                }
+            }
+        }
+    }
+
+    let search_q = format!("{} {}", q.title, q.artist);
+    let resp = http
+        .get("https://lrc.red/search.json")
+        .query(&[("q", search_q.as_str())])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let hits = val
+        .as_array()
+        .or_else(|| val.get("results").and_then(Value::as_array))?;
+
+    let target_title = q.title.to_ascii_lowercase();
+    let target_artist = q.artist.to_ascii_lowercase();
+
+    for hit in hits {
+        let h_isrc = hit.get("isrc").and_then(Value::as_str).unwrap_or_default();
+        if !is_valid_isrc(h_isrc) {
+            continue;
+        }
+        let h_title = hit
+            .get("title")
+            .or_else(|| hit.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let h_artist = hit
+            .get("artist")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if !h_title.contains(&target_title) && !target_title.contains(&h_title) {
+            continue;
+        }
+        if !target_artist.is_empty()
+            && !h_artist.contains(&target_artist)
+            && !target_artist.contains(&h_artist)
+        {
+            continue;
+        }
+        if let (Some(target_dur), Some(hit_dur)) = (
+            q.duration_secs,
+            hit.get("duration").and_then(Value::as_f64),
+        ) {
+            let hit_secs = if hit_dur > 10_000.0 {
+                hit_dur / 1000.0
+            } else {
+                hit_dur
+            };
+            if (hit_secs - target_dur as f64).abs() > 3.0 {
+                continue;
+            }
+        }
+
+        let ttml_url = format!("https://lrc.red/s/{h_isrc}.ttml");
+        if let Ok(ttml_resp) = http.get(&ttml_url).send().await {
+            if ttml_resp.status().is_success() {
+                if let Ok(xml) = ttml_resp.text().await {
+                    if let Some(doc) = parse_ttml(&xml, "lrc_red") {
+                        return Some(doc);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 2. `BINI_LYRICS` — Also used for 2.5s pre-race ISRC identification.
+pub async fn fetch_bini_lyrics(
+    http: &reqwest::Client,
+    q: &NormalizedLyricsQuery,
+) -> BiniIdentifyResult {
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(isrc) = q.isrc.as_deref().filter(|s| is_valid_isrc(s)) {
+        params.push(("isrc", isrc.to_string()));
+    } else {
+        params.push(("track", q.title.clone()));
+        params.push(("artist", q.artist.clone()));
+        if let Some(album) = q.album.as_deref().filter(|s| !s.is_empty()) {
+            params.push(("album", album.to_string()));
+        }
+        if let Some(dur) = q.duration_secs.filter(|&d| d > 0) {
+            params.push(("duration", dur.to_string()));
+        }
+    }
+
+    let Ok(resp) = http
+        .get("https://lyrics-api.binimum.org/")
+        .query(&params)
+        .send()
+        .await
+    else {
+        return BiniIdentifyResult::default();
+    };
+    if !resp.status().is_success() {
+        return BiniIdentifyResult::default();
+    }
+
+    let Ok(text) = resp.text().await else {
+        return BiniIdentifyResult::default();
+    };
+
+    if let Ok(val) = serde_json::from_str::<Value>(&text) {
+        let isrc = val
+            .get("isrc")
+            .or_else(|| val.pointer("/metadata/isrc"))
+            .or_else(|| val.pointer("/track/isrc"))
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_isrc(s))
+            .map(ToString::to_string);
+        let doc = parse_generic_lyrics_payload(&val, "bini_lyrics");
+        return BiniIdentifyResult { isrc, doc };
+    }
+
+    BiniIdentifyResult {
+        isrc: None,
+        doc: parse_text_auto(&text, "bini_lyrics"),
+    }
+}
+
+/// 3. `BETTER_LYRICS` (`https://lyrics-api.boidu.dev/getLyrics`)
+pub async fn fetch_better_lyrics(
+    http: &reqwest::Client,
+    q: &NormalizedLyricsQuery,
+) -> Option<LyricDocument> {
+    fetch_boidu_endpoint(
+        http,
+        "https://lyrics-api.boidu.dev/getLyrics",
+        q,
+        "better_lyrics",
+    )
+    .await
+}
+
+/// 4. `BETTER_LYRICS_PORTATO` (`https://lyrics-api.boidu.dev/qq/getLyrics`)
+pub async fn fetch_better_lyrics_portato(
+    http: &reqwest::Client,
+    q: &NormalizedLyricsQuery,
+) -> Option<LyricDocument> {
+    fetch_boidu_endpoint(
+        http,
+        "https://lyrics-api.boidu.dev/qq/getLyrics",
+        q,
+        "better_lyrics_portato",
+    )
+    .await
+}
+
+async fn fetch_boidu_endpoint(
+    http: &reqwest::Client,
+    endpoint: &str,
+    q: &NormalizedLyricsQuery,
+    provider: &str,
+) -> Option<LyricDocument> {
+    let mut params: Vec<(&str, String)> = vec![
+        ("s", q.title.clone()),
+        ("a", q.artist.clone()),
+    ];
+    if let Some(dur) = q.duration_secs.filter(|&d| d > 0) {
+        params.push(("d", dur.to_string()));
+    }
+    if let Some(album) = q.album.as_deref().filter(|s| !s.is_empty()) {
+        params.push(("al", album.to_string()));
+    }
+
+    let resp = http.get(endpoint).query(&params).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+        return parse_generic_lyrics_payload(&val, provider);
+    }
+    parse_text_auto(&body, provider)
+}
+
+/// 5. `LYRICS_PLUS` — Races both active mirrors concurrently.
+pub async fn fetch_lyrics_plus(
+    http: &reqwest::Client,
+    q: &NormalizedLyricsQuery,
+) -> Option<LyricDocument> {
+    const MIRRORS: [&str; 2] = [
+        "https://lyricsplus.prjktla.my.id/v2/lyrics/get",
+        "https://lyricsplus.binimum.org/v2/lyrics/get",
+    ];
+
+    let mut params: Vec<(&str, String)> = vec![
+        ("title", q.title.clone()),
+        ("artist", q.artist.clone()),
+    ];
+    if let Some(dur) = q.duration_secs.filter(|&d| d > 0) {
+        params.push(("duration", dur.to_string()));
+    }
+    if let Some(album) = q.album.as_deref().filter(|s| !s.is_empty()) {
+        params.push(("album", album.to_string()));
+    }
+    if let Some(isrc) = q.isrc.as_deref().filter(|s| is_valid_isrc(s)) {
+        params.push(("isrc", isrc.to_string()));
+    }
+
+    let f0 = fetch_single_lyrics_plus(http, MIRRORS[0], &params);
+    let f1 = fetch_single_lyrics_plus(http, MIRRORS[1], &params);
+    let (r0, r1) = tokio::join!(f0, f1);
+    r0.or(r1)
+}
+
+async fn fetch_single_lyrics_plus(
+    http: &reqwest::Client,
+    url: &str,
+    params: &[(&str, String)],
+) -> Option<LyricDocument> {
+    let resp = http.get(url).query(params).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    parse_generic_lyrics_payload(&val, "lyrics_plus")
+}
+
+/// 6. `UNISON` (`https://unison.boidu.dev/lyrics`)
+pub async fn fetch_unison(
+    http: &reqwest::Client,
+    q: &NormalizedLyricsQuery,
+) -> Option<LyricDocument> {
+    let mut params: Vec<(&str, String)> = vec![
+        ("song", q.title.clone()),
+        ("artist", q.artist.clone()),
+    ];
+    if let Some(album) = q.album.as_deref().filter(|s| !s.is_empty()) {
+        params.push(("album", album.to_string()));
+    }
+    if let Some(dur) = q.duration_secs.filter(|&d| d > 0) {
+        params.push(("duration", dur.to_string()));
+    }
+
+    let resp = http
+        .get("https://unison.boidu.dev/lyrics")
+        .query(&params)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+        if let Some(doc) = parse_generic_lyrics_payload(&val, "unison") {
+            return Some(doc);
+        }
+        if let Some(plain) = val.get("plainLyrics").and_then(Value::as_str) {
+            return parse_plain_lyrics(plain, "unison");
+        }
+        return None;
+    }
+    parse_text_auto(&body, "unison").or_else(|| parse_plain_lyrics(&body, "unison"))
+}
+
+/// 7. `YOUTUBE_TRANSCRIPT` (`POST /youtubei/v1/get_transcript`)
+pub async fn fetch_youtube_transcript(
+    innertube: &InnerTubeClient,
+    q: &NormalizedLyricsQuery,
+) -> Option<LyricDocument> {
+    let video_id = q.video_id.as_deref().filter(|s| !s.trim().is_empty())?;
+    let val = innertube.get_transcript(video_id).await.ok()?;
+
+    let mut lines = Vec::new();
+    collect_transcript_cue_groups(&val, &mut lines);
+    if lines.is_empty() {
+        return None;
+    }
+    Some(LyricDocument {
+        provider: "youtube_transcript".to_string(),
+        sync_type: LyricSyncType::LineSynced,
+        lines,
+        raw_ttml: None,
+    })
+}
+
+fn collect_transcript_cue_groups(val: &Value, out: &mut Vec<LyricLine>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(cue) = map.get("transcriptCueRenderer") {
+                let text = cue
+                    .pointer("/cue/simpleText")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        cue.pointer("/cue/runs/0/text").and_then(Value::as_str)
+                    })
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let start_ms = cue
+                    .get("startOffsetMs")
+                    .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64()));
+                let dur_ms = cue
+                    .get("durationMs")
+                    .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64()));
+                if !text.is_empty() {
+                    out.push(LyricLine {
+                        text,
+                        start_ms,
+                        end_ms: match (start_ms, dur_ms) {
+                            (Some(s), Some(d)) => Some(s + d),
+                            _ => None,
+                        },
+                        syllables: Vec::new(),
+                        is_backing: false,
+                        agent: None,
+                    });
+                }
+                return;
+            }
+            for child in map.values() {
+                collect_transcript_cue_groups(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_transcript_cue_groups(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 8. `YOUTUBE_MUSIC` (`next` -> Lyrics tab `MPLYt...` -> anonymous `ANDROID_MUSIC` `browse_mobile`).
+pub async fn fetch_youtube_music(
+    innertube: &InnerTubeClient,
+    q: &NormalizedLyricsQuery,
+) -> Option<LyricDocument> {
+    let video_id = q.video_id.as_deref().filter(|s| !s.trim().is_empty())?;
+    let next_raw = innertube.next_raw(video_id).await.ok()?;
+    let (browse_id, params) = find_lyrics_tab_endpoint(&next_raw)?;
+
+    let mobile = innertube
+        .browse_mobile(&browse_id, params.as_deref())
+        .await
+        .ok()?;
+
+    // Primary: `timedLyricsData`
+    let mut timed_lines = Vec::new();
+    collect_timed_lyrics_data(&mobile, &mut timed_lines);
+    if !timed_lines.is_empty() {
+        return Some(LyricDocument {
+            provider: "youtube_music".to_string(),
+            sync_type: LyricSyncType::LineSynced,
+            lines: timed_lines,
+            raw_ttml: None,
+        });
+    }
+
+    // Fallback: `musicDescriptionShelfRenderer` plain text
+    let mut plain = None;
+    find_description_shelf_lyrics(&mobile, &mut plain);
+    plain.and_then(|text| parse_plain_lyrics(&text, "youtube_music"))
+}
+
+fn find_lyrics_tab_endpoint(val: &Value) -> Option<(String, Option<String>)> {
+    match val {
+        Value::Object(map) => {
+            if let Some(tab) = map.get("tabRenderer") {
+                let title = tab.get("title").and_then(Value::as_str).unwrap_or_default();
+                let browse_id = tab
+                    .pointer("/endpoint/browseEndpoint/browseId")
+                    .and_then(Value::as_str);
+                if title.eq_ignore_ascii_case("lyrics")
+                    || browse_id.is_some_and(|id| id.starts_with("MPLYt"))
+                {
+                    if let Some(bid) = browse_id {
+                        let params = tab
+                            .pointer("/endpoint/browseEndpoint/params")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        return Some((bid.to_string(), params));
+                    }
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_lyrics_tab_endpoint(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(found) = find_lyrics_tab_endpoint(item) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn collect_timed_lyrics_data(val: &Value, out: &mut Vec<LyricLine>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(arr) = map.get("timedLyricsData").and_then(Value::as_array) {
+                for item in arr {
+                    let text = item
+                        .get("lyricLine")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let start_ms = item
+                        .pointer("/cueRange/startTimeMilliseconds")
+                        .or_else(|| item.get("startTimeMilliseconds"))
+                        .and_then(|v| {
+                            v.as_str()
+                                .and_then(|s| s.parse().ok())
+                                .or_else(|| v.as_u64())
+                        });
+                    let end_ms = item
+                        .pointer("/cueRange/endTimeMilliseconds")
+                        .or_else(|| item.get("endTimeMilliseconds"))
+                        .and_then(|v| {
+                            v.as_str()
+                                .and_then(|s| s.parse().ok())
+                                .or_else(|| v.as_u64())
+                        });
+                    if !text.is_empty() {
+                        out.push(LyricLine {
+                            text,
+                            start_ms,
+                            end_ms,
+                            syllables: Vec::new(),
+                            is_backing: false,
+                            agent: None,
+                        });
+                    }
+                }
+                return;
+            }
+            for child in map.values() {
+                collect_timed_lyrics_data(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_timed_lyrics_data(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_description_shelf_lyrics(val: &Value, out: &mut Option<String>) {
+    if out.is_some() {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(shelf) = map.get("musicDescriptionShelfRenderer") {
+                if let Some(runs) = shelf.pointer("/description/runs").and_then(Value::as_array) {
+                    let joined: String = runs
+                        .iter()
+                        .filter_map(|r| r.get("text").and_then(Value::as_str))
+                        .collect();
+                    if !joined.trim().is_empty() {
+                        *out = Some(joined);
+                        return;
+                    }
+                }
+            }
+            for child in map.values() {
+                find_description_shelf_lyrics(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                find_description_shelf_lyrics(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 9. `KUGOU` (search -> lyrics search -> download base64 LRC).
+pub async fn fetch_kugou(
+    http: &reqwest::Client,
+    q: &NormalizedLyricsQuery,
+) -> Option<LyricDocument> {
+    let keyword = match q.album.as_deref().filter(|s| !s.is_empty()) {
+        Some(album) => format!("{} - {} {}", q.title, q.artist, album),
+        None => format!("{} - {}", q.title, q.artist),
+    };
+
+    let search_resp = http
+        .get("https://mobileservice.kugou.com/api/v3/search/song")
+        .query(&[
+            ("version", "9108"),
+            ("plat", "0"),
+            ("pagesize", "8"),
+            ("showtype", "0"),
+            ("keyword", keyword.as_str()),
+        ])
+        .send()
+        .await
+        .ok()?;
+    if !search_resp.status().is_success() {
+        return None;
+    }
+    let search_json: Value = search_resp.json().await.ok()?;
+    let songs = search_json
+        .pointer("/data/info")
+        .and_then(Value::as_array)?;
+
+    let mut chosen_hash: Option<String> = None;
+    for song in songs {
+        let Some(hash) = song.get("hash").and_then(Value::as_str) else {
+            continue;
+        };
+        if let (Some(target_dur), Some(song_dur)) =
+            (q.duration_secs, song.get("duration").and_then(Value::as_u64))
+        {
+            if song_dur.abs_diff(target_dur) > 8 {
+                continue;
+            }
+        }
+        chosen_hash = Some(hash.to_string());
+        break;
+    }
+    let hash = chosen_hash?;
+
+    let cand_resp = http
+        .get("https://lyrics.kugou.com/search")
+        .query(&[
+            ("ver", "1"),
+            ("man", "yes"),
+            ("client", "pc"),
+            ("hash", hash.as_str()),
+        ])
+        .send()
+        .await
+        .ok()?;
+    if !cand_resp.status().is_success() {
+        return None;
+    }
+    let cand_json: Value = cand_resp.json().await.ok()?;
+    let first = cand_json
+        .get("candidates")
+        .and_then(Value::as_array)?
+        .first()?;
+    let id = first.get("id").and_then(Value::as_str)?;
+    let accesskey = first.get("accesskey").and_then(Value::as_str)?;
+
+    let dl_resp = http
+        .get("https://lyrics.kugou.com/download")
+        .query(&[
+            ("fmt", "lrc"),
+            ("charset", "utf8"),
+            ("client", "pc"),
+            ("ver", "1"),
+            ("id", id),
+            ("accesskey", accesskey),
+        ])
+        .send()
+        .await
+        .ok()?;
+    if !dl_resp.status().is_success() {
+        return None;
+    }
+    let dl_json: Value = dl_resp.json().await.ok()?;
+    let content_b64 = dl_json.get("content").and_then(Value::as_str)?;
+    let decoded = base64_decode(content_b64)?;
+    let lrc_text = String::from_utf8(decoded).ok()?;
+    parse_lrc(&lrc_text, "kugou")
+}
+
+/// 10. `LRCLIB` — Exact `/api/get` (never sending `duration=0`) + `/api/search` fuzzy fallback.
+pub async fn fetch_lrclib(
+    http: &reqwest::Client,
+    q: &NormalizedLyricsQuery,
+) -> Option<LyricDocument> {
+    if let Some(dur) = q.duration_secs.filter(|&d| d > 0) {
+        let mut params = vec![
+            ("track_name", q.title.clone()),
+            ("artist_name", q.artist.clone()),
+            ("duration", dur.to_string()),
+        ];
+        if let Some(album) = q.album.as_deref().filter(|s| !s.is_empty()) {
+            params.push(("album_name", album.to_string()));
+        }
+        if let Ok(resp) = http
+            .get("https://lrclib.net/api/get")
+            .query(&params)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(synced) = val.get("syncedLyrics").and_then(Value::as_str) {
+                        if let Some(doc) = parse_lrc(synced, "lrclib") {
+                            return Some(doc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fuzzy search fallback
+    let resp = http
+        .get("https://lrclib.net/api/search")
+        .query(&[
+            ("track_name", q.title.as_str()),
+            ("artist_name", q.artist.as_str()),
+        ])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let arr: Vec<Value> = resp.json().await.ok()?;
+    let mut best_synced: Option<(f64, &str)> = None;
+    for item in &arr {
+        let Some(synced) = item.get("syncedLyrics").and_then(Value::as_str) else {
+            continue;
+        };
+        if synced.trim().is_empty() {
+            continue;
+        }
+        let diff = match (q.duration_secs, item.get("duration").and_then(Value::as_f64)) {
+            (Some(target), Some(cand)) => (cand - target as f64).abs(),
+            _ => 0.0,
+        };
+        if best_synced.map_or(true, |(best_diff, _)| diff < best_diff) {
+            best_synced = Some((diff, synced));
+        }
+    }
+    best_synced.and_then(|(_, synced)| parse_lrc(synced, "lrclib"))
+}
+
+/// 11. `GENIUS` — Lazy plain-text fallback (called ONLY if all synced providers fail).
+pub async fn fetch_genius(
+    genius_http: &reqwest::Client,
+    q: &NormalizedLyricsQuery,
+) -> Option<LyricDocument> {
+    let query = format!("{} {}", q.title, q.artist);
+    let resp = genius_http
+        .get("https://genius.com/api/search/multi")
+        .query(&[("q", query.as_str())])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let sections = val.pointer("/response/sections").and_then(Value::as_array)?;
+    let mut song_url: Option<String> = None;
+    for section in sections {
+        if section.get("type").and_then(Value::as_str) == Some("song") {
+            if let Some(url) = section
+                .pointer("/hits/0/result/url")
+                .and_then(Value::as_str)
+            {
+                song_url = Some(url.to_string());
+                break;
+            }
+        }
+    }
+    let url = song_url?;
+    let html_resp = genius_http.get(&url).send().await.ok()?;
+    if !html_resp.status().is_success() {
+        return None;
+    }
+    let html = html_resp.text().await.ok()?;
+    let extracted = extract_genius_lyrics_html(&html)?;
+    parse_plain_lyrics(&extracted, "genius")
+}
+
+/// Extracts lyrics text from Genius `data-lyrics-container="true"` (or `div.lyrics`) HTML blocks.
+pub fn extract_genius_lyrics_html(html: &str) -> Option<String> {
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+    let marker = "data-lyrics-container=\"true\"";
+    while let Some(rel) = html[cursor..].find(marker) {
+        let pos = cursor + rel;
+        let Some(open_end) = html[pos..].find('>') else {
+            break;
+        };
+        let content_start = pos + open_end + 1;
+        // Track nested <div> depth to find matching </div>.
+        let mut depth = 1usize;
+        let mut scan = content_start;
+        let mut end_pos = None;
+        while scan < html.len() {
+            let next_open = html[scan..].find("<div");
+            let next_close = html[scan..].find("</div>");
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    depth += 1;
+                    scan += o + 4;
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_pos = Some(scan + c);
+                        break;
+                    }
+                    scan += c + 6;
+                }
+                _ => break,
+            }
+        }
+        if let Some(ep) = end_pos {
+            blocks.push(html_block_to_plain_text(&html[content_start..ep]));
+            cursor = ep + 6;
+        } else {
+            break;
+        }
+    }
+
+    if blocks.is_empty() {
+        return None;
+    }
+    let joined = blocks.join("\n");
+    if joined.trim().is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn html_block_to_plain_text(html: &str) -> String {
+    let with_breaks = html
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br>", "\n");
+    let mut out = String::with_capacity(with_breaks.len());
+    let mut in_tag = false;
+    for ch in with_breaks.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    unescape_xml(&out)
+}

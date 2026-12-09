@@ -5,7 +5,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::error::CoreResult;
-use crate::models::{AddonCapabilityFlags, AddonConfig};
+use crate::models::{AddonCapabilityFlags, AddonConfig, LyricDocument, LyricSyncType};
 
 const CURRENT_SCHEMA_VERSION: i32 = 1;
 
@@ -400,6 +400,57 @@ impl Database {
                 updated_at = excluded.updated_at
             "#,
             params![key, value_json, now],
+        )?;
+        Ok(())
+    }
+
+    /// Reads a non-expired `LyricDocument` from `lyrics_cache`.
+    pub fn get_cached_lyrics(&self, cache_key: &str) -> CoreResult<Option<LyricDocument>> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT content FROM lyrics_cache WHERE cache_key = ?1 AND expires_at > ?2",
+                params![cache_key, now],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match row {
+            Some(json_str) => Ok(serde_json::from_str::<LyricDocument>(&json_str).ok()),
+            None => Ok(None),
+        }
+    }
+
+    /// Stores a `LyricDocument` in `lyrics_cache` with the given TTL in seconds (e.g. 12 hours).
+    pub fn put_cached_lyrics(
+        &self,
+        cache_key: &str,
+        doc: &LyricDocument,
+        ttl_secs: i64,
+    ) -> CoreResult<()> {
+        let now = Utc::now().timestamp();
+        let expires_at = now + ttl_secs.max(60);
+        let sync_type = match doc.sync_type {
+            LyricSyncType::WordSynced => "word_synced",
+            LyricSyncType::LineSynced => "line_synced",
+            LyricSyncType::Plain => "plain",
+        };
+        let content = serde_json::to_string(doc).map_err(|e| {
+            crate::error::CoreError::Lyrics(format!("Failed to serialize lyric cache entry: {e}"))
+        })?;
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO lyrics_cache (cache_key, provider, sync_type, content, fetched_at, expires_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                provider = excluded.provider,
+                sync_type = excluded.sync_type,
+                content = excluded.content,
+                fetched_at = excluded.fetched_at,
+                expires_at = excluded.expires_at
+            "#,
+            params![cache_key, doc.provider, sync_type, content, now, expires_at],
         )?;
         Ok(())
     }

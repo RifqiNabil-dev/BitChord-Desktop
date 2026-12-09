@@ -18,6 +18,293 @@ pub enum QueueTier {
     Autoplay,
 }
 
+/// Queue repeat mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+/// Three-tier playback queue (`UserQueue`, `Context`, `Autoplay`) preserving BitChord invariants.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueTimeline {
+    pub tracks: Vec<Track>,
+    pub current_index: Option<usize>,
+    pub repeat_mode: RepeatMode,
+    pub shuffle_enabled: bool,
+}
+
+impl QueueTimeline {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Assigns an immutable `queue_entry_id` (UUID v4) once when entering the queue.
+    pub fn as_queue_entry(mut track: Track, tier: QueueTier) -> Track {
+        track.queue_tier = tier;
+        if track.queue_entry_id.is_none() {
+            track.queue_entry_id = Some(uuid::Uuid::new_v4().to_string());
+        }
+        track
+    }
+
+    fn upcoming_user_queue(&self) -> Vec<Track> {
+        let Some(idx) = self.current_index else {
+            return Vec::new();
+        };
+        if idx + 1 >= self.tracks.len() {
+            return Vec::new();
+        }
+        self.tracks[idx + 1..]
+            .iter()
+            .filter(|t| t.queue_tier == QueueTier::UserQueue)
+            .cloned()
+            .collect()
+    }
+
+    /// Starts a new Context queue (`Album`/`Playlist`/`Artist`):
+    /// `[Preceding Context] + [Selected] + [Preserved USER_QUEUE] + [Following Context]`.
+    pub fn start_context(
+        &mut self,
+        context_tracks: Vec<Track>,
+        selected_index: usize,
+        source_title: Option<&str>,
+    ) {
+        if context_tracks.is_empty() {
+            self.tracks.clear();
+            self.current_index = None;
+            return;
+        }
+        let preserved = self.upcoming_user_queue();
+        let entries: Vec<Track> = context_tracks
+            .into_iter()
+            .map(|mut t| {
+                if let Some(src) = source_title {
+                    t.playback_source = Some(src.to_string());
+                }
+                Self::as_queue_entry(t, QueueTier::Context)
+            })
+            .collect();
+
+        let safe_idx = selected_index.min(entries.len() - 1);
+        let mut timeline = Vec::with_capacity(entries.len() + preserved.len());
+        timeline.extend_from_slice(&entries[..=safe_idx]);
+        timeline.extend(preserved);
+        timeline.extend_from_slice(&entries[safe_idx + 1..]);
+
+        self.tracks = timeline;
+        self.current_index = Some(safe_idx);
+    }
+
+    /// Starts a one-off track: `[Tapped (Context)] + [Preserved USER_QUEUE]`.
+    pub fn start_one_off(&mut self, mut track: Track, source_title: Option<&str>) {
+        let preserved = self.upcoming_user_queue();
+        if let Some(src) = source_title {
+            track.playback_source = Some(src.to_string());
+        }
+        let entry = Self::as_queue_entry(track, QueueTier::Context);
+        let mut timeline = Vec::with_capacity(1 + preserved.len());
+        timeline.push(entry);
+        timeline.extend(preserved);
+        self.tracks = timeline;
+        self.current_index = Some(0);
+    }
+
+    /// Inserts a track at the head of `UserQueue` (immediately after `current_index`).
+    pub fn play_next(&mut self, track: Track) {
+        let entry = Self::as_queue_entry(track, QueueTier::UserQueue);
+        let insert_at = self
+            .current_index
+            .map(|i| (i + 1).min(self.tracks.len()))
+            .unwrap_or(0);
+        self.tracks.insert(insert_at, entry);
+        if self.current_index.is_none() {
+            self.current_index = Some(0);
+        }
+    }
+
+    /// Inserts a track at the tail of `UserQueue` (ahead of `Context` and `Autoplay`).
+    pub fn add_to_queue(&mut self, track: Track) {
+        let entry = Self::as_queue_entry(track, QueueTier::UserQueue);
+        let start = self
+            .current_index
+            .map(|i| (i + 1).min(self.tracks.len()))
+            .unwrap_or(0);
+        let insert_at = (start..self.tracks.len())
+            .find(|&i| self.tracks[i].queue_tier != QueueTier::UserQueue)
+            .unwrap_or(self.tracks.len());
+        self.tracks.insert(insert_at, entry);
+        if self.current_index.is_none() {
+            self.current_index = Some(0);
+        }
+    }
+
+    /// Appends `Autoplay` tracks at the end of the timeline.
+    pub fn append_autoplay(&mut self, tracks: Vec<Track>) {
+        for t in tracks {
+            self.tracks.push(Self::as_queue_entry(t, QueueTier::Autoplay));
+        }
+    }
+
+    pub fn current_track(&self) -> Option<&Track> {
+        self.current_index.and_then(|i| self.tracks.get(i))
+    }
+
+    /// Peeks the next track that should be pre-buffered in the Standby Deck.
+    pub fn peek_next(&self) -> Option<&Track> {
+        let idx = self.current_index?;
+        match self.repeat_mode {
+            RepeatMode::One => self.tracks.get(idx),
+            RepeatMode::Off => self.tracks.get(idx + 1),
+            RepeatMode::All => {
+                if idx + 1 < self.tracks.len() {
+                    self.tracks.get(idx + 1)
+                } else {
+                    self.tracks
+                        .iter()
+                        .find(|t| t.queue_tier != QueueTier::UserQueue)
+                        .or_else(|| self.tracks.first())
+                }
+            }
+        }
+    }
+
+    /// Advances to the next track; under `RepeatMode::All`, prunes played `UserQueue` items on wrap.
+    pub fn advance_next(&mut self) -> Option<&Track> {
+        let idx = self.current_index?;
+        match self.repeat_mode {
+            RepeatMode::One => self.tracks.get(idx),
+            RepeatMode::Off => {
+                if idx + 1 < self.tracks.len() {
+                    self.current_index = Some(idx + 1);
+                    self.tracks.get(idx + 1)
+                } else {
+                    None
+                }
+            }
+            RepeatMode::All => {
+                if idx + 1 < self.tracks.len() {
+                    self.current_index = Some(idx + 1);
+                    self.tracks.get(idx + 1)
+                } else {
+                    // Prune played USER_QUEUE entries when looping under Repeat All.
+                    self.tracks.retain(|t| t.queue_tier != QueueTier::UserQueue);
+                    if self.tracks.is_empty() {
+                        self.current_index = None;
+                        None
+                    } else {
+                        self.current_index = Some(0);
+                        self.tracks.first()
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn advance_previous(&mut self) -> Option<&Track> {
+        let idx = self.current_index?;
+        if idx > 0 {
+            self.current_index = Some(idx - 1);
+            self.tracks.get(idx - 1)
+        } else if self.repeat_mode == RepeatMode::All && !self.tracks.is_empty() {
+            let last = self.tracks.len() - 1;
+            self.current_index = Some(last);
+            self.tracks.get(last)
+        } else {
+            self.tracks.get(0)
+        }
+    }
+
+    /// Jumps to `target_index` while enforcing BitChord's 3-tier jump invariants.
+    pub fn jump_to(&mut self, target_index: usize) -> Option<&Track> {
+        let cur = self.current_index?;
+        if target_index >= self.tracks.len() {
+            return None;
+        }
+        if target_index <= cur {
+            self.current_index = Some(target_index);
+            return self.tracks.get(target_index);
+        }
+
+        match self.tracks[target_index].queue_tier {
+            QueueTier::Context => {
+                let crossed_uq: Vec<usize> = ((cur + 1)..target_index)
+                    .filter(|&i| self.tracks[i].queue_tier == QueueTier::UserQueue)
+                    .collect();
+                if crossed_uq.is_empty() {
+                    self.current_index = Some(target_index);
+                } else {
+                    let mut rebuilt = Vec::with_capacity(self.tracks.len());
+                    for i in 0..=cur {
+                        rebuilt.push(self.tracks[i].clone());
+                    }
+                    for i in (cur + 1)..target_index {
+                        if self.tracks[i].queue_tier == QueueTier::Context {
+                            rebuilt.push(self.tracks[i].clone());
+                        }
+                    }
+                    let new_target = rebuilt.len();
+                    rebuilt.push(self.tracks[target_index].clone());
+                    for &i in &crossed_uq {
+                        rebuilt.push(self.tracks[i].clone());
+                    }
+                    for i in (target_index + 1)..self.tracks.len() {
+                        if self.tracks[i].queue_tier == QueueTier::UserQueue {
+                            rebuilt.push(self.tracks[i].clone());
+                        }
+                    }
+                    for i in (target_index + 1)..self.tracks.len() {
+                        if self.tracks[i].queue_tier != QueueTier::UserQueue {
+                            rebuilt.push(self.tracks[i].clone());
+                        }
+                    }
+                    self.tracks = rebuilt;
+                    self.current_index = Some(new_target);
+                }
+            }
+            QueueTier::UserQueue => {
+                // Prune bypassed manual queue items between cur and target.
+                let mut rebuilt = Vec::with_capacity(self.tracks.len());
+                for i in 0..=cur {
+                    rebuilt.push(self.tracks[i].clone());
+                }
+                let new_target = rebuilt.len();
+                rebuilt.extend_from_slice(&self.tracks[target_index..]);
+                self.tracks = rebuilt;
+                self.current_index = Some(new_target);
+            }
+            QueueTier::Autoplay => {
+                // Promote target to Context and keep future UserQueue right behind it.
+                let mut target = self.tracks[target_index].clone();
+                target.queue_tier = QueueTier::Context;
+                let future_uq: Vec<Track> = self.tracks[cur + 1..]
+                    .iter()
+                    .filter(|t| t.queue_tier == QueueTier::UserQueue)
+                    .cloned()
+                    .collect();
+                let tail_autoplay: Vec<Track> = self.tracks[target_index + 1..]
+                    .iter()
+                    .filter(|t| t.queue_tier == QueueTier::Autoplay)
+                    .cloned()
+                    .collect();
+                let mut rebuilt = Vec::new();
+                rebuilt.extend_from_slice(&self.tracks[..=cur]);
+                let new_target = rebuilt.len();
+                rebuilt.push(target);
+                rebuilt.extend(future_uq);
+                rebuilt.extend(tail_autoplay);
+                self.tracks = rebuilt;
+                self.current_index = Some(new_target);
+            }
+        }
+        self.current_index.and_then(|i| self.tracks.get(i))
+    }
+}
+
 /// Playable track metadata shared across InnerTube, add-ons, and storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -293,15 +580,78 @@ pub struct RgbColor {
 }
 
 impl RgbColor {
+    pub fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub fn from_normalized(r: f32, g: f32, b: f32) -> Self {
+        Self {
+            r: (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            g: (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            b: (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        }
+    }
+
+    pub fn to_normalized(self) -> [f32; 3] {
+        [
+            self.r as f32 / 255.0,
+            self.g as f32 / 255.0,
+            self.b as f32 / 255.0,
+        ]
+    }
+
+    /// Relative perceptual luminance (Rec.709).
+    pub fn rec709_luminance(self) -> f32 {
+        let [r, g, b] = self.to_normalized();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
     pub fn to_hex(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
 }
 
-/// Dominant color palette extracted from album artwork (3-4 colors).
+/// Reduced 3-color Apple Music ambient mesh mood palette (`deep`, `prim`, `acc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackdropTrio {
+    pub deep: RgbColor,
+    pub prim: RgbColor,
+    pub acc: RgbColor,
+}
+
+impl BackdropTrio {
+    /// Neutral charcoal fallback specified in `docs/DESIGN_SYSTEM.md`.
+    pub const FALLBACK: Self = Self {
+        deep: RgbColor {
+            r: 0x12,
+            g: 0x12,
+            b: 0x16,
+        },
+        prim: RgbColor {
+            r: 0x29,
+            g: 0x29,
+            b: 0x30,
+        },
+        acc: RgbColor {
+            r: 0x47,
+            g: 0x47,
+            b: 0x54,
+        },
+    };
+}
+
+impl Default for BackdropTrio {
+    fn default() -> Self {
+        Self::FALLBACK
+    }
+}
+
+/// Dominant color palette extracted from album artwork (3-4 colors) + ambient `BackdropTrio`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaletteColors {
     pub colors: Vec<RgbColor>,
     pub hex_colors: Vec<String>,
+    pub backdrop: BackdropTrio,
 }

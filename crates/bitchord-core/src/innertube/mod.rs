@@ -318,6 +318,12 @@ impl InnerTubeClient {
 
     /// Fetches the watch queue / radio (`POST /youtubei/v1/next`) for `video_id`.
     pub async fn next(&self, video_id: &str) -> CoreResult<WatchQueue> {
+        let raw = self.next_raw(video_id).await?;
+        Ok(parse_watch_queue(&raw))
+    }
+
+    /// Raw `POST /youtubei/v1/next` response (used for watch queue and Lyrics tab discovery).
+    pub async fn next_raw(&self, video_id: &str) -> CoreResult<Value> {
         let trimmed = video_id.trim();
         if trimmed.is_empty() {
             return Err(CoreError::InvalidInput(
@@ -330,8 +336,67 @@ impl InnerTubeClient {
         body.insert("playlistId".to_string(), json!(format!("RDAMVM{trimmed}")));
         body.insert("isAudioOnly".to_string(), json!(true));
 
-        let raw = self.post_music("next", body, false, false).await?;
-        Ok(parse_watch_queue(&raw))
+        self.post_music("next", body, false, false).await
+    }
+
+    /// Anonymous `ANDROID_MUSIC` browse (`POST /youtubei/v1/browse`) used for synced lyrics (`MPLYt...`).
+    pub async fn browse_mobile(&self, browse_id: &str, params: Option<&str>) -> CoreResult<Value> {
+        let url = format!("{MUSIC_BASE}/browse?prettyPrint=false&hl={}", self.hl);
+        let mut body = serde_json::Map::new();
+        body.insert("browseId".to_string(), json!(browse_id));
+        if let Some(p) = params {
+            body.insert("params".to_string(), json!(p));
+        }
+        body.insert(
+            "context".to_string(),
+            json!({
+                "client": {
+                    "clientName": "ANDROID_MUSIC",
+                    "clientVersion": "7.21.50",
+                    "hl": self.hl,
+                    "gl": self.gl,
+                },
+                "user": { "lockedSafetyMode": false },
+                "request": { "useSsl": true }
+            }),
+        );
+
+        let resp = self
+            .http
+            .post(&url)
+            .header("X-YouTube-Client-Name", "21")
+            .header("X-YouTube-Client-Version", "7.21.50")
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .json(&Value::Object(body))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(CoreError::InnerTube(format!(
+                "InnerTube browse_mobile returned HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Calls `POST /youtubei/v1/get_transcript` with protobuf-encoded `videoId` params.
+    pub async fn get_transcript(&self, video_id: &str) -> CoreResult<Value> {
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "video_id cannot be empty".to_string(),
+            ));
+        }
+        let mut proto = Vec::with_capacity(2 + trimmed.len());
+        proto.push(10u8);
+        proto.push(trimmed.len() as u8);
+        proto.extend_from_slice(trimmed.as_bytes());
+        let params_b64 = crate::lyrics::parsers::base64_encode(&proto);
+
+        let mut body = serde_json::Map::new();
+        body.insert("params".to_string(), json!(params_b64));
+        self.post_music("get_transcript", body, true, false).await
     }
 
     /// Resolves and byte-probes a playable audio stream URL for `video_id`.
@@ -344,6 +409,17 @@ impl InnerTubeClient {
     pub async fn resolve_stream_detailed(&self, video_id: &str) -> CoreResult<ResolvedInnerTubeStream> {
         let vd = self.visitor_data();
         self.stream_resolver.resolve(video_id, vd.as_deref()).await
+    }
+
+    /// Resolves a Symphonia-compatible (MP4/AAC) audio stream for direct WASAPI playback.
+    pub async fn resolve_stream_for_playback(
+        &self,
+        video_id: &str,
+    ) -> CoreResult<ResolvedInnerTubeStream> {
+        let vd = self.visitor_data();
+        self.stream_resolver
+            .resolve_for_symphonia(video_id, vd.as_deref())
+            .await
     }
 }
 

@@ -1,15 +1,19 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::addons::{AddonManager, ResolvedSource, SourceResolver};
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, AudioPipelineEvent, AudioSourceSpec};
 use crate::error::CoreResult;
 use crate::innertube::InnerTubeClient;
-use crate::lyrics::LyricsManager;
-use crate::models::{AddonConfig, AudioFormatInfo, PaletteColors, PlaybackState, Track};
+use crate::lyrics::{LyricsManager, LyricsQuery};
+use crate::models::{
+    AddonConfig, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState, QueueTier,
+    QueueTimeline, Track,
+};
+use crate::palette::extract_palette_from_url;
 use crate::storage::Database;
 
 /// Push events emitted by `PlayerEngine` for UI / SMTC / CLI subscribers.
@@ -23,7 +27,7 @@ pub enum EngineEvent {
     PaletteChanged(Option<PaletteColors>),
 }
 
-/// Top-level pure Rust facade coordinating storage, InnerTube, add-ons, audio, and lyrics.
+/// Top-level pure Rust facade coordinating storage, InnerTube, add-ons, queue, audio, and lyrics.
 pub struct PlayerEngine {
     pub db: Arc<Database>,
     pub innertube: InnerTubeClient,
@@ -31,6 +35,7 @@ pub struct PlayerEngine {
     pub source_resolver: SourceResolver,
     pub audio: AudioEngine,
     pub lyrics: LyricsManager,
+    pub queue: Arc<RwLock<QueueTimeline>>,
     events: broadcast::Sender<EngineEvent>,
 }
 
@@ -52,8 +57,32 @@ impl PlayerEngine {
         let addons = AddonManager::new(Arc::clone(&db));
         let source_resolver = SourceResolver::new(Arc::clone(&db), innertube.clone())?;
         let audio = AudioEngine::new();
-        let lyrics = LyricsManager::new();
+        let lyrics = LyricsManager::with_context(Arc::clone(&db), innertube.clone());
+        let queue = Arc::new(RwLock::new(QueueTimeline::new()));
         let (events, _) = broadcast::channel(64);
+
+        // Bridge real-time decoder/Dual-Deck transitions to EngineEvent broadcast & QueueTimeline.
+        let events_cb = events.clone();
+        let queue_cb = Arc::clone(&queue);
+        audio.set_event_callback(move |ev| match ev {
+            AudioPipelineEvent::TrackPromoted { track, format } => {
+                if let Ok(mut q) = queue_cb.write() {
+                    let _ = q.advance_next();
+                }
+                let _ = events_cb.send(EngineEvent::TrackChanged(Some(track)));
+                let _ = events_cb.send(EngineEvent::AudioFormatChanged(Some(format)));
+            }
+            AudioPipelineEvent::TrackEnded => {
+                let _ = events_cb.send(EngineEvent::Progress {
+                    position_ms: 0,
+                    duration_ms: 0,
+                });
+            }
+            AudioPipelineEvent::Error(msg) => {
+                tracing::warn!(%msg, "Audio pipeline reported playback error");
+            }
+        });
+
         Ok(Self {
             db,
             innertube,
@@ -61,6 +90,7 @@ impl PlayerEngine {
             source_resolver,
             audio,
             lyrics,
+            queue,
             events,
         })
     }
@@ -73,16 +103,255 @@ impl PlayerEngine {
         self.audio.playback_state()
     }
 
+    pub fn play(&self) -> PlaybackState {
+        let state = self.audio.play();
+        let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
+        state
+    }
+
+    pub fn pause(&self) -> PlaybackState {
+        let state = self.audio.pause();
+        let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
+        state
+    }
+
+    pub fn stop(&self) -> PlaybackState {
+        let state = self.audio.stop();
+        let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
+        state
+    }
+
     pub fn toggle_playback(&self) -> PlaybackState {
         let state = self.audio.toggle_playback();
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
         state
     }
 
+    pub fn seek_to(&self, position_ms: u64) -> CoreResult<PlaybackState> {
+        let state = self.audio.seek_to(position_ms)?;
+        let _ = self.events.send(EngineEvent::Progress {
+            position_ms: state.position_ms,
+            duration_ms: state.duration_ms,
+        });
+        let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
+        Ok(state)
+    }
+
     pub fn set_volume(&self, volume: f32) -> PlaybackState {
         let state = self.audio.set_volume(volume);
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
         state
+    }
+
+    pub fn set_muted(&self, muted: bool) -> PlaybackState {
+        let state = self.audio.set_muted(muted);
+        let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
+        state
+    }
+
+    pub fn set_crossfade_seconds(&self, seconds: f32) -> PlaybackState {
+        let state = self.audio.set_crossfade_seconds(seconds);
+        let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
+        state
+    }
+
+    pub fn queue_snapshot(&self) -> QueueTimeline {
+        self.queue
+            .read()
+            .expect("queue lock poisoned")
+            .clone()
+    }
+
+    pub fn play_next(&self, track: Track) {
+        self.queue
+            .write()
+            .expect("queue lock poisoned")
+            .play_next(track);
+    }
+
+    pub fn add_to_queue(&self, track: Track) {
+        self.queue
+            .write()
+            .expect("queue lock poisoned")
+            .add_to_queue(track);
+    }
+
+    pub fn start_context_queue(
+        &self,
+        tracks: Vec<Track>,
+        selected_index: usize,
+        source_title: Option<&str>,
+    ) -> Option<Track> {
+        let mut q = self.queue.write().expect("queue lock poisoned");
+        q.start_context(tracks, selected_index, source_title);
+        q.current_track().cloned()
+    }
+
+    /// Resolves a `Track` (add-ons first -> automatic InnerTube fallback), starts WASAPI
+    /// audio playback, and broadcasts `TrackChanged`, `AudioFormatChanged`, and `StateChanged`.
+    pub async fn play_track(
+        &self,
+        track: Track,
+        output_supports_lossless: bool,
+    ) -> CoreResult<AudioFormatInfo> {
+        {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            q.start_one_off(track.clone(), track.playback_source.as_deref());
+        }
+        let _ = self.events.send(EngineEvent::TrackChanged(Some(track.clone())));
+
+        let spec = self
+            .resolve_audio_source_spec(&track, output_supports_lossless)
+            .await?;
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let format_info = self
+            .audio
+            .load_and_play(spec, track.clone(), Some(rt_handle))?;
+
+        let state = self.audio.playback_state();
+        let _ = self
+            .events
+            .send(EngineEvent::AudioFormatChanged(Some(format_info.clone())));
+        let _ = self.events.send(EngineEvent::Progress {
+            position_ms: state.position_ms,
+            duration_ms: state.duration_ms,
+        });
+        let _ = self.events.send(EngineEvent::StateChanged(state));
+        Ok(format_info)
+    }
+
+    /// Resolves and plays a YouTube Music `video_id` directly to Windows speakers via WASAPI.
+    pub async fn play_video_id(&self, video_id: &str) -> CoreResult<(Track, AudioFormatInfo)> {
+        let mut track = Track {
+            video_id: video_id.trim().to_string(),
+            title: video_id.trim().to_string(),
+            artist: "YouTube Music".to_string(),
+            artists: Vec::new(),
+            album_id: None,
+            album_name: None,
+            duration_ms: None,
+            thumbnail_url: None,
+            is_video: false,
+            is_explicit: None,
+            queue_tier: QueueTier::Context,
+            queue_entry_id: None,
+            playback_source: Some("YouTube Music".to_string()),
+        };
+
+        // Enrich metadata from `next` if available (non-fatal if offline/anonymous fails).
+        if let Ok(watch_q) = self.innertube.next(video_id).await {
+            if let Some(first) = watch_q.tracks.into_iter().next() {
+                track = first;
+            }
+        }
+
+        let format_info = self.play_track(track.clone(), true).await?;
+        Ok((track, format_info))
+    }
+
+    /// Pre-buffers the next track in `QueueTimeline` into the Standby Deck for gapless playback.
+    pub async fn prebuffer_next_in_queue(
+        &self,
+        output_supports_lossless: bool,
+    ) -> CoreResult<Option<AudioFormatInfo>> {
+        let next_track = {
+            let q = self.queue.read().expect("queue lock poisoned");
+            q.peek_next().cloned()
+        };
+        let Some(track) = next_track else {
+            return Ok(None);
+        };
+        let spec = self
+            .resolve_audio_source_spec(&track, output_supports_lossless)
+            .await?;
+        let rt_handle = tokio::runtime::Handle::current();
+        let format = self.audio.prebuffer_standby(spec, track, Some(rt_handle))?;
+        Ok(Some(format))
+    }
+
+    async fn resolve_audio_source_spec(
+        &self,
+        track: &Track,
+        output_supports_lossless: bool,
+    ) -> CoreResult<AudioSourceSpec> {
+        let resolved = self
+            .source_resolver
+            .resolve_track(track, output_supports_lossless)
+            .await?;
+
+        match resolved {
+            ResolvedSource::Addon {
+                addon_name,
+                stream_url,
+                audio_format,
+                mut headers,
+                ..
+            } => {
+                headers
+                    .entry("User-Agent".to_string())
+                    .or_insert_with(|| "BitChord/0.1".to_string());
+                let ext = audio_format.codec.to_ascii_lowercase();
+                Ok(AudioSourceSpec::Http {
+                    url: stream_url,
+                    headers,
+                    content_length: None,
+                    source_name: addon_name,
+                    claimed_bitrate_kbps: audio_format.bitrate_kbps,
+                    hint_extension: if ext.is_empty() || ext == "unknown" {
+                        None
+                    } else {
+                        Some(ext)
+                    },
+                })
+            }
+            ResolvedSource::InnerTube(stream) => {
+                // If InnerTube returned WebM/Opus, resolve the MP4/AAC stream so Symphonia's
+                // built-in `isomp4` + `aac` pipeline decodes it natively without external libs.
+                let playable = if stream.mime_type.to_ascii_lowercase().starts_with("audio/mp4") {
+                    stream
+                } else {
+                    self.innertube
+                        .resolve_stream_for_playback(&track.video_id)
+                        .await
+                        .unwrap_or(stream)
+                };
+
+                let ext = if playable.mime_type.to_ascii_lowercase().contains("mp4") {
+                    Some("m4a".to_string())
+                } else if playable.mime_type.to_ascii_lowercase().contains("webm") {
+                    Some("webm".to_string())
+                } else {
+                    None
+                };
+
+                Ok(AudioSourceSpec::Http {
+                    url: playable.url,
+                    headers: playable.headers,
+                    content_length: playable.content_length,
+                    source_name: format!("YouTube Music ({:?})", playable.client),
+                    claimed_bitrate_kbps: Some(playable.bitrate_kbps),
+                    hint_extension: ext,
+                })
+            }
+        }
+    }
+
+    /// Fetches synced lyrics for a track using the multi-provider race + 12h SQLite cache.
+    pub async fn fetch_lyrics(&self, query: &LyricsQuery) -> CoreResult<Option<LyricDocument>> {
+        self.lyrics.fetch_query(query).await
+    }
+
+    /// Extracts dominant colors and `BackdropTrio` from an artwork URL and broadcasts `PaletteChanged`.
+    pub async fn extract_palette_for_url(&self, artwork_url: &str) -> CoreResult<PaletteColors> {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(8))
+            .build()?;
+        let palette = extract_palette_from_url(&http, artwork_url).await?;
+        let _ = self
+            .events
+            .send(EngineEvent::PaletteChanged(Some(palette.clone())));
+        Ok(palette)
     }
 
     pub fn list_addons(&self) -> CoreResult<Vec<AddonConfig>> {
@@ -118,5 +387,67 @@ impl PlayerEngine {
         self.source_resolver
             .resolve_track(track, output_supports_lossless)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(id: &str, title: &str) -> Track {
+        Track {
+            video_id: id.to_string(),
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            artists: Vec::new(),
+            album_id: None,
+            album_name: None,
+            duration_ms: Some(180_000),
+            thumbnail_url: None,
+            is_video: false,
+            is_explicit: None,
+            queue_tier: QueueTier::Context,
+            queue_entry_id: None,
+            playback_source: None,
+        }
+    }
+
+    #[test]
+    fn test_three_tier_queue_timeline_invariants() {
+        let mut q = QueueTimeline::new();
+        q.start_context(
+            vec![
+                sample_track("c1", "Ctx 1"),
+                sample_track("c2", "Ctx 2"),
+                sample_track("c3", "Ctx 3"),
+            ],
+            1,
+            Some("Album"),
+        );
+        assert_eq!(q.current_index, Some(1));
+        assert_eq!(q.current_track().unwrap().video_id, "c2");
+        assert!(q.current_track().unwrap().queue_entry_id.is_some());
+
+        // Play Next goes to head of UserQueue (index 2); Add to Queue goes to tail of UserQueue (index 3).
+        q.play_next(sample_track("u1", "User 1"));
+        q.add_to_queue(sample_track("u2", "User 2"));
+        let ids: Vec<&str> = q.tracks.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["c1", "c2", "u1", "u2", "c3"]);
+
+        // Jumping across UserQueue into Context pins unplayed UserQueue right after target (c3).
+        let jumped = q.jump_to(4).unwrap();
+        assert_eq!(jumped.video_id, "c3");
+        let ids_after: Vec<&str> = q.tracks.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids_after, vec!["c1", "c2", "c3", "u1", "u2"]);
+    }
+
+    #[test]
+    fn test_player_engine_event_broadcast() {
+        let engine = PlayerEngine::new_in_memory().unwrap();
+        let mut rx = engine.subscribe();
+        let st = engine.set_volume(0.65);
+        assert!((st.volume - 0.65).abs() < 1e-6);
+        let ev = rx.try_recv().unwrap();
+        assert!(matches!(ev, EngineEvent::StateChanged(_)));
     }
 }

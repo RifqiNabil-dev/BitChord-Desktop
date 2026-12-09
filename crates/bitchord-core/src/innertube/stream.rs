@@ -324,6 +324,26 @@ impl StreamResolver {
         video_id: &str,
         visitor_data: Option<&str>,
     ) -> CoreResult<ResolvedInnerTubeStream> {
+        self.resolve_with_preference(video_id, visitor_data, false)
+            .await
+    }
+
+    /// Resolves a stream preferring MP4/AAC (`itag 141`/`140`) for native `symphonia` decoding.
+    pub async fn resolve_for_symphonia(
+        &self,
+        video_id: &str,
+        visitor_data: Option<&str>,
+    ) -> CoreResult<ResolvedInnerTubeStream> {
+        self.resolve_with_preference(video_id, visitor_data, true)
+            .await
+    }
+
+    async fn resolve_with_preference(
+        &self,
+        video_id: &str,
+        visitor_data: Option<&str>,
+        prefer_mp4_aac: bool,
+    ) -> CoreResult<ResolvedInnerTubeStream> {
         let video_id = video_id.trim();
         if video_id.is_empty() {
             return Err(CoreError::InvalidInput(
@@ -331,9 +351,15 @@ impl StreamResolver {
             ));
         }
 
+        let cache_key = if prefer_mp4_aac {
+            format!("{video_id}#mp4")
+        } else {
+            video_id.to_string()
+        };
+
         {
             let mut st = self.state.lock().expect("stream resolver mutex poisoned");
-            if let Some(cached) = st.get_cached(video_id) {
+            if let Some(cached) = st.get_cached(&cache_key) {
                 return Ok(cached);
             }
             if let Some(reason) = st.check_unplayable(video_id) {
@@ -355,10 +381,13 @@ impl StreamResolver {
                 continue;
             }
 
-            match self.try_client(client, video_id, visitor_data).await {
+            match self
+                .try_client(client, video_id, visitor_data, prefer_mp4_aac)
+                .await
+            {
                 Ok(stream) => {
                     let mut st = self.state.lock().expect("stream resolver mutex poisoned");
-                    st.insert_cached(video_id.to_string(), stream.clone());
+                    st.insert_cached(cache_key, stream.clone());
                     return Ok(stream);
                 }
                 Err(ClientAttemptError::PermanentUnplayable(reason)) => {
@@ -392,6 +421,7 @@ impl StreamResolver {
         client: PlayerClientKind,
         video_id: &str,
         visitor_data: Option<&str>,
+        prefer_mp4_aac: bool,
     ) -> Result<ResolvedInnerTubeStream, ClientAttemptError> {
         let body = client.build_player_body(video_id, visitor_data);
         let mut req = self
@@ -434,8 +464,13 @@ impl StreamResolver {
             return Err(err);
         }
 
-        let candidate = select_best_audio_format(&payload, video_id, client)
-            .ok_or_else(|| ClientAttemptError::SoftFailure("no direct audio format".to_string()))?;
+        let candidate = if prefer_mp4_aac {
+            select_best_symphonia_audio_format(&payload, video_id, client)
+                .or_else(|| select_best_audio_format(&payload, video_id, client))
+        } else {
+            select_best_audio_format(&payload, video_id, client)
+        }
+        .ok_or_else(|| ClientAttemptError::SoftFailure("no direct audio format".to_string()))?;
 
         self.byte_probe(&candidate).await?;
         Ok(candidate)
@@ -564,6 +599,70 @@ fn check_playability_status(
     }
 
     Some(ClientAttemptError::SoftFailure(format!("{status}: {reason}")))
+}
+
+/// Selects the highest-priority Symphonia-decodable MP4/AAC audio format (`itag 141`/`140`).
+pub fn select_best_symphonia_audio_format(
+    payload: &Value,
+    video_id: &str,
+    client: PlayerClientKind,
+) -> Option<ResolvedInnerTubeStream> {
+    let formats = payload
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)?;
+
+    let mut candidates: Vec<(i32, u32, ResolvedInnerTubeStream)> = Vec::new();
+    for fmt in formats {
+        let Some(url) = fmt.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let mime_type = fmt
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let lower_mime = mime_type.to_ascii_lowercase();
+        if !lower_mime.starts_with("audio/mp4") {
+            continue;
+        }
+        let itag = fmt.get("itag").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let bitrate_bps = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let bitrate_kbps = bitrate_bps / 1000;
+        let sample_rate_hz = fmt.get("audioSampleRate").and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .or_else(|| v.as_u64().map(|n| n as u32))
+        });
+        let content_length = fmt.get("contentLength").and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| v.as_u64())
+        });
+        let priority = match itag {
+            141 => 100,
+            140 => 90,
+            _ => 50,
+        };
+        candidates.push((
+            priority,
+            bitrate_kbps,
+            ResolvedInnerTubeStream {
+                video_id: video_id.to_string(),
+                url: url.to_string(),
+                itag,
+                mime_type,
+                codec: "aac".to_string(),
+                bitrate_kbps,
+                sample_rate_hz,
+                content_length,
+                client,
+                headers: client.media_headers(),
+            },
+        ));
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, _, s)| s)
 }
 
 /// Selects the highest-priority direct audio format from `streamingData.adaptiveFormats`.

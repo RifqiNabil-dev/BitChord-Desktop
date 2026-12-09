@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -6,6 +7,8 @@ use tracing_subscriber::EnvFilter;
 
 use bitchord_core::addons::AddonClient;
 use bitchord_core::innertube::SearchFilter;
+use bitchord_core::lyrics::LyricsQuery;
+use bitchord_core::models::PlaybackStatus;
 use bitchord_core::storage::Database;
 use bitchord_core::{PlayerEngine, CORE_VERSION};
 
@@ -39,15 +42,29 @@ enum Commands {
         #[command(subcommand)]
         action: AddonAction,
     },
-    /// Fetch synced lyrics across configured providers
+    /// Fetch synced lyrics across all configured providers (parallel race + 12h SQLite cache)
     Lyrics {
         title: String,
         artist: String,
         #[arg(long)]
         duration_ms: Option<u64>,
+        #[arg(long)]
+        album: Option<String>,
+        #[arg(long)]
+        video_id: Option<String>,
+        #[arg(long)]
+        isrc: Option<String>,
     },
-    /// Resolve and print a playable audio stream URL for a YouTube Music videoId
-    Play { video_id: String },
+    /// Resolve, decode via Symphonia, and play audio out to Windows speakers via WASAPI
+    Play {
+        video_id: String,
+        /// Optional volume level (0.0 to 1.0)
+        #[arg(long, default_value_t = 1.0)]
+        volume: f32,
+        /// Optional crossfade duration in seconds (0.0 to 12.0)
+        #[arg(long, default_value_t = 0.0)]
+        crossfade: f32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -164,13 +181,70 @@ async fn run(cli: Cli) -> bitchord_core::CoreResult<()> {
             title,
             artist,
             duration_ms,
+            album,
+            video_id,
+            isrc,
         } => {
-            let doc = engine.lyrics.fetch(&title, &artist, duration_ms).await?;
+            let query = LyricsQuery {
+                title,
+                artist,
+                album,
+                duration_ms,
+                video_id,
+                isrc,
+            };
+            let doc = engine.fetch_lyrics(&query).await?;
             println!("{}", serde_json::to_string_pretty(&doc).unwrap());
         }
-        Commands::Play { video_id } => {
-            let resolved = engine.innertube.resolve_stream_detailed(&video_id).await?;
-            println!("{}", serde_json::to_string_pretty(&resolved).unwrap());
+        Commands::Play {
+            video_id,
+            volume,
+            crossfade,
+        } => {
+            engine.set_volume(volume);
+            engine.set_crossfade_seconds(crossfade);
+
+            let (track, format) = engine.play_video_id(&video_id).await?;
+            let summary = json!({
+                "status": "playing",
+                "track": {
+                    "videoId": track.video_id,
+                    "title": track.title,
+                    "artist": track.artist,
+                    "durationMs": track.duration_ms,
+                },
+                "audioTelemetry": format,
+                "qualityBadge": format.badge_label(),
+            });
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            eprintln!("Playing via WASAPI... Press Ctrl+C to stop.");
+
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        engine.stop();
+                        eprintln!("\nPlayback stopped.");
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        let st = engine.playback_state();
+                        eprint!(
+                            "\r[{:?}] {:02}:{:02} / {:02}:{:02} | frames={}   ",
+                            st.status,
+                            st.position_ms / 60_000,
+                            (st.position_ms / 1000) % 60,
+                            st.duration_ms / 60_000,
+                            (st.duration_ms / 1000) % 60,
+                            engine.audio.played_frames()
+                        );
+                        if st.status == PlaybackStatus::Stopped {
+                            eprintln!("\nTrack finished.");
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 

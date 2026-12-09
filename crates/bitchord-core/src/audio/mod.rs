@@ -1,46 +1,27 @@
-use std::f32::consts::FRAC_PI_2;
+pub mod decoder;
+pub mod dsp;
+pub mod output;
+pub mod source;
+
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 
+pub use decoder::DecodedDeck;
+pub use dsp::{CrossfadeConfig, DspChain, MAX_CROSSFADE_SECONDS};
+pub use output::{OutputDeviceInfo, RealtimeAudioAtomics, WasapiOutputHandle};
+pub use source::AudioSourceSpec;
+
 use crate::error::{CoreError, CoreResult};
 use crate::models::{AudioFormatInfo, PlaybackState, PlaybackStatus, Track};
 
-/// Maximum supported equal-power crossfade duration in seconds.
-pub const MAX_CROSSFADE_SECONDS: f32 = 12.0;
-
-/// Default lock-free ring buffer capacity in interleaved f32 samples (~1.5s @ 48kHz stereo).
+/// Default lock-free ring buffer capacity in interleaved f32 samples (~2s @ 48kHz stereo).
 pub const DEFAULT_RING_BUFFER_SAMPLES: usize = 48_000 * 2 * 2;
-
-/// Configuration for equal-power crossfade between outgoing and incoming decks.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CrossfadeConfig {
-    pub seconds: f32,
-}
-
-impl CrossfadeConfig {
-    pub fn new(seconds: f32) -> Self {
-        Self {
-            seconds: seconds.clamp(0.0, MAX_CROSSFADE_SECONDS),
-        }
-    }
-
-    /// Computes `(outgoing_gain, incoming_gain)` using constant-power `cos`/`sin` law
-    /// (`outgoing² + incoming² = 1.0`).
-    pub fn equal_power_gains(progress: f32) -> (f32, f32) {
-        let t = progress.clamp(0.0, 1.0);
-        let angle = t * FRAC_PI_2;
-        (angle.cos(), angle.sin())
-    }
-
-    /// Computes headroom trim (`1 / sqrt(g_out + g_in)`) during overlap to prevent clipping.
-    pub fn blend_headroom_trim(outgoing_gain: f32, incoming_gain: f32) -> f32 {
-        let sum = (outgoing_gain + incoming_gain).max(1.0);
-        1.0 / sum.sqrt()
-    }
-}
 
 /// Lock-free single-producer/single-consumer ring buffer decoupling the decoder/DSP thread
 /// from the real-time `cpal` WASAPI audio output callback.
@@ -79,39 +60,303 @@ impl AudioRingBuffer {
     }
 }
 
-/// Pure Rust audio engine coordinating Symphonia decoding, DSP chain, and WASAPI output.
+/// Notifications emitted by the decoder thread on track completion or gapless promotion.
+#[derive(Debug, Clone)]
+pub enum AudioPipelineEvent {
+    TrackPromoted {
+        track: Track,
+        format: AudioFormatInfo,
+    },
+    TrackEnded,
+    Error(String),
+}
+
+enum DecoderCommand {
+    LoadActive {
+        spec: AudioSourceSpec,
+        track: Track,
+        rt_handle: Option<tokio::runtime::Handle>,
+        reply: Sender<CoreResult<(AudioFormatInfo, u64)>>,
+    },
+    PrebufferStandby {
+        spec: AudioSourceSpec,
+        track: Track,
+        rt_handle: Option<tokio::runtime::Handle>,
+        reply: Sender<CoreResult<AudioFormatInfo>>,
+    },
+    Seek {
+        position_ms: u64,
+        reply: Sender<CoreResult<u64>>,
+    },
+    SetCrossfade(f32),
+    Stop,
+    Shutdown,
+}
+
+struct ActiveRuntime {
+    cmd_tx: Sender<DecoderCommand>,
+    decoder_thread: Option<JoinHandle<()>>,
+    _wasapi: WasapiOutputHandle,
+    device_info: OutputDeviceInfo,
+}
+
+impl Drop for ActiveRuntime {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(DecoderCommand::Shutdown);
+        if let Some(handle) = self.decoder_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Pure Rust audio engine coordinating Symphonia Dual-Deck decoding, `DspChain`,
+/// lock-free `ringbuf`, and `cpal` WASAPI output.
 pub struct AudioEngine {
     state: Arc<RwLock<PlaybackState>>,
-    played_frames: Arc<AtomicU64>,
+    atomics: Arc<RealtimeAudioAtomics>,
+    seek_base_ms: Arc<AtomicU64>,
+    output_sample_rate: Arc<AtomicU64>,
+    runtime: Mutex<Option<ActiveRuntime>>,
+    event_callback: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
 }
 
 impl AudioEngine {
     pub fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(PlaybackState::default())),
-            played_frames: Arc::new(AtomicU64::new(0)),
+            atomics: Arc::new(RealtimeAudioAtomics::new()),
+            seek_base_ms: Arc::new(AtomicU64::new(0)),
+            output_sample_rate: Arc::new(AtomicU64::new(48_000)),
+            runtime: Mutex::new(None),
+            event_callback: Arc::new(RwLock::new(None)),
         }
     }
 
-    pub fn playback_state(&self) -> PlaybackState {
-        self.state
-            .read()
-            .expect("playback state lock poisoned")
-            .clone()
+    /// Registers an optional listener for gapless track promotion / end-of-track events.
+    pub fn set_event_callback<F>(&self, cb: F)
+    where
+        F: Fn(AudioPipelineEvent) + Send + Sync + 'static,
+    {
+        *self
+            .event_callback
+            .write()
+            .expect("event_callback lock poisoned") = Some(Arc::new(cb));
     }
 
+    /// Ensures the `cpal` WASAPI output stream and Symphonia Dual-Deck decoder thread are running.
+    fn ensure_runtime(&self) -> CoreResult<OutputDeviceInfo> {
+        let mut guard = self.runtime.lock().expect("audio runtime lock poisoned");
+        if let Some(rt) = guard.as_ref() {
+            return Ok(rt.device_info);
+        }
+
+        let rb = AudioRingBuffer::new(DEFAULT_RING_BUFFER_SAMPLES);
+        let (producer, consumer) = rb.split();
+
+        let wasapi = WasapiOutputHandle::start(consumer, Arc::clone(&self.atomics))?;
+        let device_info = wasapi.info;
+        self.output_sample_rate
+            .store(device_info.sample_rate as u64, Ordering::Relaxed);
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let state = Arc::clone(&self.state);
+        let atomics = Arc::clone(&self.atomics);
+        let seek_base_ms = Arc::clone(&self.seek_base_ms);
+        let event_cb = Arc::clone(&self.event_callback);
+        let initial_crossfade = self.playback_state().crossfade_seconds;
+
+        let decoder_thread = thread::Builder::new()
+            .name("bitchord-decoder".to_string())
+            .spawn(move || {
+                run_dual_deck_decoder_loop(
+                    cmd_rx,
+                    producer,
+                    device_info,
+                    state,
+                    atomics,
+                    seek_base_ms,
+                    event_cb,
+                    initial_crossfade,
+                );
+            })
+            .map_err(|e| {
+                CoreError::AudioDecode(format!("Failed to spawn decoder thread: {e}"))
+            })?;
+
+        *guard = Some(ActiveRuntime {
+            cmd_tx,
+            decoder_thread: Some(decoder_thread),
+            _wasapi: wasapi,
+            device_info,
+        });
+        Ok(device_info)
+    }
+
+    /// Loads an audio source into the Active Deck, starts WASAPI output, and returns
+    /// the actual decoder-measured `AudioFormatInfo`.
+    pub fn load_and_play(
+        &self,
+        spec: AudioSourceSpec,
+        track: Track,
+        rt_handle: Option<tokio::runtime::Handle>,
+    ) -> CoreResult<AudioFormatInfo> {
+        self.ensure_runtime()?;
+
+        {
+            let mut st = self.state.write().expect("playback state lock poisoned");
+            st.status = PlaybackStatus::Buffering;
+            st.current_track = Some(track.clone());
+            st.position_ms = 0;
+            st.duration_ms = track.duration_ms.unwrap_or(0);
+        }
+        self.atomics.is_paused.store(true, Ordering::Relaxed);
+        self.atomics.played_frames.store(0, Ordering::Relaxed);
+        self.seek_base_ms.store(0, Ordering::Relaxed);
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let guard = self.runtime.lock().expect("audio runtime lock poisoned");
+            let rt = guard.as_ref().ok_or_else(|| {
+                CoreError::AudioOutput("Audio runtime not initialized".to_string())
+            })?;
+            rt.cmd_tx
+                .send(DecoderCommand::LoadActive {
+                    spec,
+                    track: track.clone(),
+                    rt_handle,
+                    reply: reply_tx,
+                })
+                .map_err(|_| {
+                    CoreError::AudioDecode("Decoder thread command channel closed".to_string())
+                })?;
+        }
+
+        let (format_info, duration_ms) = reply_rx.recv().map_err(|_| {
+            CoreError::AudioDecode("Decoder thread dropped load reply".to_string())
+        })??;
+
+        {
+            let mut st = self.state.write().expect("playback state lock poisoned");
+            st.audio_format = Some(format_info.clone());
+            if duration_ms > 0 {
+                st.duration_ms = duration_ms;
+            }
+            st.status = PlaybackStatus::Playing;
+        }
+        self.atomics.is_paused.store(false, Ordering::Relaxed);
+        Ok(format_info)
+    }
+
+    /// Pre-buffers the next track in the Standby Deck for gapless or crossfaded transition.
+    pub fn prebuffer_standby(
+        &self,
+        spec: AudioSourceSpec,
+        track: Track,
+        rt_handle: Option<tokio::runtime::Handle>,
+    ) -> CoreResult<AudioFormatInfo> {
+        self.ensure_runtime()?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let guard = self.runtime.lock().expect("audio runtime lock poisoned");
+            let rt = guard.as_ref().ok_or_else(|| {
+                CoreError::AudioOutput("Audio runtime not initialized".to_string())
+            })?;
+            rt.cmd_tx
+                .send(DecoderCommand::PrebufferStandby {
+                    spec,
+                    track,
+                    rt_handle,
+                    reply: reply_tx,
+                })
+                .map_err(|_| {
+                    CoreError::AudioDecode("Decoder thread command channel closed".to_string())
+                })?;
+        }
+        reply_rx.recv().map_err(|_| {
+            CoreError::AudioDecode("Decoder thread dropped prebuffer reply".to_string())
+        })?
+    }
+
+    /// Returns a live snapshot of `PlaybackState` with sample-accurate `position_ms`.
+    pub fn playback_state(&self) -> PlaybackState {
+        let mut st = self
+            .state
+            .read()
+            .expect("playback state lock poisoned")
+            .clone();
+        if st.current_track.is_some() && st.status != PlaybackStatus::Stopped {
+            let pos = self.position_ms();
+            st.position_ms = if st.duration_ms > 0 {
+                pos.min(st.duration_ms)
+            } else {
+                pos
+            };
+        }
+        st
+    }
+
+    /// Sample-accurate played frame counter incremented directly by the `cpal` callback.
     pub fn played_frames(&self) -> u64 {
-        self.played_frames.load(Ordering::Relaxed)
+        self.atomics.played_frames.load(Ordering::Relaxed)
+    }
+
+    /// Sample-accurate playback position in milliseconds derived from `played_frames`.
+    pub fn position_ms(&self) -> u64 {
+        let sr = self.output_sample_rate.load(Ordering::Relaxed).max(1);
+        let frames = self.atomics.played_frames.load(Ordering::Relaxed);
+        let base = self.seek_base_ms.load(Ordering::Relaxed);
+        base.saturating_add((frames.saturating_mul(1000)) / sr)
+    }
+
+    pub fn play(&self) -> PlaybackState {
+        let mut guard = self.state.write().expect("playback state lock poisoned");
+        if guard.current_track.is_some() {
+            guard.status = PlaybackStatus::Playing;
+            self.atomics.is_paused.store(false, Ordering::Relaxed);
+        }
+        guard.clone()
+    }
+
+    pub fn pause(&self) -> PlaybackState {
+        let mut guard = self.state.write().expect("playback state lock poisoned");
+        if guard.status == PlaybackStatus::Playing || guard.status == PlaybackStatus::Buffering {
+            guard.status = PlaybackStatus::Paused;
+            self.atomics.is_paused.store(true, Ordering::Relaxed);
+        }
+        guard.clone()
+    }
+
+    pub fn stop(&self) -> PlaybackState {
+        self.atomics.is_paused.store(true, Ordering::Relaxed);
+        self.atomics.played_frames.store(0, Ordering::Relaxed);
+        self.seek_base_ms.store(0, Ordering::Relaxed);
+        if let Some(rt) = self.runtime.lock().expect("audio runtime lock poisoned").as_ref() {
+            let _ = rt.cmd_tx.send(DecoderCommand::Stop);
+        }
+        let mut guard = self.state.write().expect("playback state lock poisoned");
+        guard.status = PlaybackStatus::Stopped;
+        guard.position_ms = 0;
+        guard.clone()
     }
 
     pub fn toggle_playback(&self) -> PlaybackState {
         let mut guard = self.state.write().expect("playback state lock poisoned");
         guard.status = match guard.status {
-            PlaybackStatus::Playing => PlaybackStatus::Paused,
-            PlaybackStatus::Paused => PlaybackStatus::Playing,
-            PlaybackStatus::Buffering => PlaybackStatus::Paused,
+            PlaybackStatus::Playing => {
+                self.atomics.is_paused.store(true, Ordering::Relaxed);
+                PlaybackStatus::Paused
+            }
+            PlaybackStatus::Paused => {
+                self.atomics.is_paused.store(false, Ordering::Relaxed);
+                PlaybackStatus::Playing
+            }
+            PlaybackStatus::Buffering => {
+                self.atomics.is_paused.store(true, Ordering::Relaxed);
+                PlaybackStatus::Paused
+            }
             PlaybackStatus::Stopped => {
                 if guard.current_track.is_some() {
+                    self.atomics.is_paused.store(false, Ordering::Relaxed);
                     PlaybackStatus::Playing
                 } else {
                     PlaybackStatus::Stopped
@@ -122,25 +367,72 @@ impl AudioEngine {
     }
 
     pub fn set_volume(&self, volume: f32) -> PlaybackState {
+        let clamped = volume.clamp(0.0, 1.0);
+        self.atomics.set_volume(clamped);
         let mut guard = self.state.write().expect("playback state lock poisoned");
-        guard.volume = volume.clamp(0.0, 1.0);
+        guard.volume = clamped;
+        guard.clone()
+    }
+
+    pub fn set_muted(&self, muted: bool) -> PlaybackState {
+        self.atomics.is_muted.store(muted, Ordering::Relaxed);
+        let mut guard = self.state.write().expect("playback state lock poisoned");
+        guard.muted = muted;
         guard.clone()
     }
 
     pub fn set_crossfade_seconds(&self, seconds: f32) -> PlaybackState {
+        let clamped = CrossfadeConfig::new(seconds).seconds;
+        if let Some(rt) = self.runtime.lock().expect("audio runtime lock poisoned").as_ref() {
+            let _ = rt.cmd_tx.send(DecoderCommand::SetCrossfade(clamped));
+        }
         let mut guard = self.state.write().expect("playback state lock poisoned");
-        guard.crossfade_seconds = CrossfadeConfig::new(seconds).seconds;
+        guard.crossfade_seconds = clamped;
         guard.clone()
     }
 
     pub fn seek_to(&self, position_ms: u64) -> CoreResult<PlaybackState> {
+        let duration_ms = {
+            let guard = self.state.read().expect("playback state lock poisoned");
+            if guard.current_track.is_none() {
+                return Err(CoreError::InvalidInput(
+                    "Cannot seek when no track is loaded".to_string(),
+                ));
+            }
+            guard.duration_ms
+        };
+
+        let clamped_ms = if duration_ms > 0 {
+            position_ms.min(duration_ms)
+        } else {
+            position_ms
+        };
+
+        let actual_ms = {
+            let rt_guard = self.runtime.lock().expect("audio runtime lock poisoned");
+            if let Some(rt) = rt_guard.as_ref() {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                rt.cmd_tx
+                    .send(DecoderCommand::Seek {
+                        position_ms: clamped_ms,
+                        reply: reply_tx,
+                    })
+                    .map_err(|_| {
+                        CoreError::AudioDecode("Decoder thread command channel closed".to_string())
+                    })?;
+                reply_rx.recv().map_err(|_| {
+                    CoreError::AudioDecode("Decoder thread dropped seek reply".to_string())
+                })??
+            } else {
+                clamped_ms
+            }
+        };
+
+        self.seek_base_ms.store(actual_ms, Ordering::Relaxed);
+        self.atomics.played_frames.store(0, Ordering::Relaxed);
+
         let mut guard = self.state.write().expect("playback state lock poisoned");
-        if guard.current_track.is_none() {
-            return Err(CoreError::InvalidInput(
-                "Cannot seek when no track is loaded".to_string(),
-            ));
-        }
-        guard.position_ms = position_ms.min(guard.duration_ms);
+        guard.position_ms = actual_ms;
         Ok(guard.clone())
     }
 
@@ -151,7 +443,8 @@ impl AudioEngine {
         guard.current_track = Some(track);
         guard.audio_format = format;
         guard.status = PlaybackStatus::Buffering;
-        self.played_frames.store(0, Ordering::Relaxed);
+        self.atomics.played_frames.store(0, Ordering::Relaxed);
+        self.seek_base_ms.store(0, Ordering::Relaxed);
         guard.clone()
     }
 }
@@ -159,5 +452,277 @@ impl AudioEngine {
 impl Default for AudioEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dual_deck_decoder_loop(
+    cmd_rx: Receiver<DecoderCommand>,
+    mut producer: ringbuf::HeapProd<f32>,
+    device: OutputDeviceInfo,
+    state: Arc<RwLock<PlaybackState>>,
+    atomics: Arc<RealtimeAudioAtomics>,
+    seek_base_ms: Arc<AtomicU64>,
+    event_cb: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
+    initial_crossfade: f32,
+) {
+    let mut active_deck: Option<DecodedDeck> = None;
+    let mut standby_deck: Option<DecodedDeck> = None;
+    let mut dsp = DspChain::new(initial_crossfade);
+    let mut crossfade_active = false;
+    let mut crossfade_progress = 0.0_f32;
+
+    let block_frames: usize = 1024;
+    let mut active_buf: Vec<f32> = Vec::with_capacity(block_frames * device.channels);
+    let mut standby_buf: Vec<f32> = Vec::with_capacity(block_frames * device.channels);
+    let mut mixed_buf: Vec<f32> = Vec::with_capacity(block_frames * device.channels);
+
+    let emit = |ev: AudioPipelineEvent| {
+        if let Some(cb) = event_cb.read().expect("event_cb lock poisoned").as_ref() {
+            cb(ev);
+        }
+    };
+
+    loop {
+        // Process all pending control commands without blocking when decoding.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                DecoderCommand::LoadActive {
+                    spec,
+                    track,
+                    rt_handle,
+                    reply,
+                } => {
+                    crossfade_active = false;
+                    crossfade_progress = 0.0;
+                    match DecodedDeck::open(&spec, track, rt_handle.as_ref()) {
+                        Ok(deck) => {
+                            let info = deck.format_info.clone();
+                            let dur = deck.duration_ms().unwrap_or(0);
+                            active_deck = Some(deck);
+                            let _ = reply.send(Ok((info, dur)));
+                        }
+                        Err(e) => {
+                            active_deck = None;
+                            let _ = reply.send(Err(e));
+                        }
+                    }
+                }
+                DecoderCommand::PrebufferStandby {
+                    spec,
+                    track,
+                    rt_handle,
+                    reply,
+                } => match DecodedDeck::open(&spec, track, rt_handle.as_ref()) {
+                    Ok(deck) => {
+                        let info = deck.format_info.clone();
+                        standby_deck = Some(deck);
+                        let _ = reply.send(Ok(info));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                },
+                DecoderCommand::Seek { position_ms, reply } => {
+                    if let Some(deck) = active_deck.as_mut() {
+                        crossfade_active = false;
+                        crossfade_progress = 0.0;
+                        let _ = reply.send(deck.seek_ms(position_ms));
+                    } else {
+                        let _ = reply.send(Err(CoreError::InvalidInput(
+                            "No active deck to seek".to_string(),
+                        )));
+                    }
+                }
+                DecoderCommand::SetCrossfade(secs) => {
+                    dsp.crossfade = CrossfadeConfig::new(secs);
+                }
+                DecoderCommand::Stop => {
+                    active_deck = None;
+                    standby_deck = None;
+                    crossfade_active = false;
+                    crossfade_progress = 0.0;
+                }
+                DecoderCommand::Shutdown => return,
+            }
+        }
+
+        // If no active deck, sleep briefly waiting for commands.
+        if active_deck.is_none() {
+            match cmd_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(DecoderCommand::Shutdown) => return,
+                Ok(cmd) => {
+                    // Handle immediate command on next iteration by matching inline:
+                    match cmd {
+                        DecoderCommand::LoadActive {
+                            spec,
+                            track,
+                            rt_handle,
+                            reply,
+                        } => {
+                            crossfade_active = false;
+                            crossfade_progress = 0.0;
+                            match DecodedDeck::open(&spec, track, rt_handle.as_ref()) {
+                                Ok(deck) => {
+                                    let info = deck.format_info.clone();
+                                    let dur = deck.duration_ms().unwrap_or(0);
+                                    active_deck = Some(deck);
+                                    let _ = reply.send(Ok((info, dur)));
+                                }
+                                Err(e) => {
+                                    let _ = reply.send(Err(e));
+                                }
+                            }
+                        }
+                        DecoderCommand::PrebufferStandby {
+                            spec,
+                            track,
+                            rt_handle,
+                            reply,
+                        } => match DecodedDeck::open(&spec, track, rt_handle.as_ref()) {
+                            Ok(deck) => {
+                                let info = deck.format_info.clone();
+                                standby_deck = Some(deck);
+                                let _ = reply.send(Ok(info));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
+                        },
+                        DecoderCommand::SetCrossfade(secs) => {
+                            dsp.crossfade = CrossfadeConfig::new(secs);
+                        }
+                        DecoderCommand::Seek { reply, .. } => {
+                            let _ = reply.send(Err(CoreError::InvalidInput(
+                                "No active deck to seek".to_string(),
+                            )));
+                        }
+                        DecoderCommand::Stop => {
+                            standby_deck = None;
+                        }
+                        DecoderCommand::Shutdown => return,
+                    }
+                }
+                Err(_) => continue,
+            }
+            continue;
+        }
+
+        // Keep the ring buffer topped up without busy-spinning.
+        let free_samples = producer.vacant_len();
+        let needed_samples = block_frames * device.channels;
+        if free_samples < needed_samples {
+            thread::sleep(Duration::from_millis(4));
+            continue;
+        }
+
+        let deck = active_deck.as_mut().unwrap();
+
+        // Check whether Equal-Power Crossfade should engage with Standby Deck.
+        if !crossfade_active && dsp.crossfade.seconds > 0.05 && standby_deck.is_some() {
+            if let Some(rem_secs) = deck.remaining_seconds() {
+                if rem_secs <= dsp.crossfade.seconds {
+                    crossfade_active = true;
+                    crossfade_progress = 0.0;
+                }
+            }
+        }
+
+        match deck.read_adapted_samples(
+            &mut active_buf,
+            block_frames,
+            device.sample_rate,
+            device.channels,
+        ) {
+            Ok(0) => {
+                // Active deck reached EOF: promote Standby Deck seamlessly (gapless / crossfade end).
+                if let Some(next_deck) = standby_deck.take() {
+                    let next_track = next_deck.track.clone();
+                    let next_format = next_deck.format_info.clone();
+                    let next_dur = next_deck.duration_ms().unwrap_or(0);
+                    active_deck = Some(next_deck);
+                    crossfade_active = false;
+                    crossfade_progress = 0.0;
+
+                    atomics.played_frames.store(0, Ordering::Relaxed);
+                    seek_base_ms.store(0, Ordering::Relaxed);
+                    {
+                        let mut st = state.write().expect("playback state lock poisoned");
+                        st.current_track = Some(next_track.clone());
+                        st.audio_format = Some(next_format.clone());
+                        st.duration_ms = next_dur;
+                        st.position_ms = 0;
+                        st.status = PlaybackStatus::Playing;
+                    }
+                    emit(AudioPipelineEvent::TrackPromoted {
+                        track: next_track,
+                        format: next_format,
+                    });
+                } else {
+                    // Wait until the ring buffer drains to the speaker before marking Stopped.
+                    if producer.occupied_len() == 0 {
+                        active_deck = None;
+                        crossfade_active = false;
+                        atomics.is_paused.store(true, Ordering::Relaxed);
+                        {
+                            let mut st = state.write().expect("playback state lock poisoned");
+                            st.status = PlaybackStatus::Stopped;
+                        }
+                        emit(AudioPipelineEvent::TrackEnded);
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+            Ok(_) => {
+                let to_push: &[f32] = if crossfade_active && standby_deck.is_some() {
+                    let sb = standby_deck.as_mut().unwrap();
+                    let frames_read = active_buf.len() / device.channels.max(1);
+                    let _ = sb.read_adapted_samples(
+                        &mut standby_buf,
+                        frames_read.max(1),
+                        device.sample_rate,
+                        device.channels,
+                    );
+                    let total_xfade_frames =
+                        (dsp.crossfade.seconds * device.sample_rate as f32).max(1.0);
+                    let step = 1.0 / total_xfade_frames;
+                    dsp.mix_crossfade_interleaved(
+                        &active_buf,
+                        &standby_buf,
+                        &mut mixed_buf,
+                        device.channels,
+                        crossfade_progress,
+                        step,
+                    );
+                    crossfade_progress =
+                        (crossfade_progress + frames_read as f32 * step).min(1.0);
+                    &mixed_buf
+                } else {
+                    // Zero-Touch Bypass when no DSP stage is active.
+                    dsp.process_in_place(&mut active_buf);
+                    &active_buf
+                };
+
+                let mut pushed = 0usize;
+                while pushed < to_push.len() {
+                    let n = producer.push_slice(&to_push[pushed..]);
+                    pushed += n;
+                    if pushed < to_push.len() {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+            Err(e) => {
+                active_deck = None;
+                crossfade_active = false;
+                atomics.is_paused.store(true, Ordering::Relaxed);
+                {
+                    let mut st = state.write().expect("playback state lock poisoned");
+                    st.status = PlaybackStatus::Stopped;
+                }
+                emit(AudioPipelineEvent::Error(e.to_string()));
+            }
+        }
     }
 }
