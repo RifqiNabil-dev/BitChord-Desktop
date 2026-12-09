@@ -93,6 +93,10 @@ enum DecoderCommand {
         reply: Sender<CoreResult<u64>>,
     },
     SetCrossfade(f32),
+    SwapOutput {
+        producer: ringbuf::HeapProd<f32>,
+        device: OutputDeviceInfo,
+    },
     Stop,
     Shutdown,
 }
@@ -164,15 +168,27 @@ impl AudioEngine {
         let rb = AudioRingBuffer::new(DEFAULT_RING_BUFFER_SAMPLES);
         let (producer, consumer) = rb.split();
 
-        let wasapi = WasapiOutputHandle::start(consumer, Arc::clone(&self.atomics))?;
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let cmd_tx_for_rebuild = cmd_tx.clone();
+        let wasapi = WasapiOutputHandle::start(
+            consumer,
+            Arc::clone(&self.atomics),
+            DEFAULT_RING_BUFFER_SAMPLES,
+            move |new_producer, new_device| {
+                let _ = cmd_tx_for_rebuild.send(DecoderCommand::SwapOutput {
+                    producer: new_producer,
+                    device: new_device,
+                });
+            },
+        )?;
         let device_info = wasapi.info;
         self.output_sample_rate
             .store(device_info.sample_rate as u64, Ordering::Relaxed);
 
-        let (cmd_tx, cmd_rx) = mpsc::channel();
         let state = Arc::clone(&self.state);
         let atomics = Arc::clone(&self.atomics);
         let seek_base_ms = Arc::clone(&self.seek_base_ms);
+        let output_sample_rate = Arc::clone(&self.output_sample_rate);
         let repeat_one = Arc::clone(&self.repeat_one);
         let event_cb = Arc::clone(&self.event_callback);
         let initial_crossfade = self.playback_state().crossfade_seconds;
@@ -187,6 +203,7 @@ impl AudioEngine {
                     state,
                     atomics,
                     seek_base_ms,
+                    output_sample_rate,
                     repeat_one,
                     event_cb,
                     initial_crossfade,
@@ -472,10 +489,11 @@ impl Default for AudioEngine {
 fn run_dual_deck_decoder_loop(
     cmd_rx: Receiver<DecoderCommand>,
     mut producer: ringbuf::HeapProd<f32>,
-    device: OutputDeviceInfo,
+    mut device: OutputDeviceInfo,
     state: Arc<RwLock<PlaybackState>>,
     atomics: Arc<RealtimeAudioAtomics>,
     seek_base_ms: Arc<AtomicU64>,
+    output_sample_rate: Arc<AtomicU64>,
     repeat_one: Arc<AtomicBool>,
     event_cb: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
     initial_crossfade: f32,
@@ -551,6 +569,20 @@ fn run_dual_deck_decoder_loop(
                 DecoderCommand::SetCrossfade(secs) => {
                     dsp.crossfade = CrossfadeConfig::new(secs);
                 }
+                DecoderCommand::SwapOutput {
+                    producer: new_prod,
+                    device: new_dev,
+                } => {
+                    // Preserve sample-accurate playback clock across sample-rate changes.
+                    let old_sr = output_sample_rate.load(Ordering::Relaxed).max(1);
+                    let frames = atomics.played_frames.swap(0, Ordering::AcqRel);
+                    let prev_base = seek_base_ms.load(Ordering::Relaxed);
+                    let elapsed_ms = prev_base.saturating_add((frames.saturating_mul(1000)) / old_sr);
+                    seek_base_ms.store(elapsed_ms, Ordering::Relaxed);
+                    output_sample_rate.store(new_dev.sample_rate as u64, Ordering::Relaxed);
+                    producer = new_prod;
+                    device = new_dev;
+                }
                 DecoderCommand::Stop => {
                     active_deck = None;
                     standby_deck = None;
@@ -605,6 +637,14 @@ fn run_dual_deck_decoder_loop(
                         },
                         DecoderCommand::SetCrossfade(secs) => {
                             dsp.crossfade = CrossfadeConfig::new(secs);
+                        }
+                        DecoderCommand::SwapOutput {
+                            producer: new_prod,
+                            device: new_dev,
+                        } => {
+                            output_sample_rate.store(new_dev.sample_rate as u64, Ordering::Relaxed);
+                            producer = new_prod;
+                            device = new_dev;
                         }
                         DecoderCommand::Seek { reply, .. } => {
                             let _ = reply.send(Err(CoreError::InvalidInput(
@@ -753,10 +793,17 @@ fn run_dual_deck_decoder_loop(
                 };
 
                 let mut pushed = 0usize;
+                let mut stalled_iters = 0u32;
                 while pushed < to_push.len() {
                     let n = producer.push_slice(&to_push[pushed..]);
-                    pushed += n;
-                    if pushed < to_push.len() {
+                    if n > 0 {
+                        pushed += n;
+                        stalled_iters = 0;
+                    } else {
+                        if atomics.device_invalidated.load(Ordering::Acquire) || stalled_iters > 60 {
+                            break;
+                        }
+                        stalled_iters += 1;
                         thread::sleep(Duration::from_millis(2));
                     }
                 }
