@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::addons::AddonManager;
+use crate::addons::{AddonManager, ResolvedSource, SourceResolver};
 use crate::audio::AudioEngine;
 use crate::error::CoreResult;
 use crate::innertube::InnerTubeClient;
@@ -28,6 +28,7 @@ pub struct PlayerEngine {
     pub db: Arc<Database>,
     pub innertube: InnerTubeClient,
     pub addons: AddonManager,
+    pub source_resolver: SourceResolver,
     pub audio: AudioEngine,
     pub lyrics: LyricsManager,
     events: broadcast::Sender<EngineEvent>,
@@ -49,6 +50,7 @@ impl PlayerEngine {
     fn with_database(db: Arc<Database>) -> CoreResult<Self> {
         let innertube = InnerTubeClient::new()?;
         let addons = AddonManager::new(Arc::clone(&db));
+        let source_resolver = SourceResolver::new(Arc::clone(&db), innertube.clone())?;
         let audio = AudioEngine::new();
         let lyrics = LyricsManager::new();
         let (events, _) = broadcast::channel(64);
@@ -56,6 +58,7 @@ impl PlayerEngine {
             db,
             innertube,
             addons,
+            source_resolver,
             audio,
             lyrics,
             events,
@@ -94,7 +97,26 @@ impl PlayerEngine {
         self.addons.set_enabled(addon_id, enabled)
     }
 
+    pub fn set_addon_priority(&self, addon_id: &str, priority: i32) -> CoreResult<bool> {
+        self.addons.set_priority(addon_id, priority)
+    }
+
+    pub fn reorder_addons(&self, ordered_ids: &[String]) -> CoreResult<()> {
+        self.addons.reorder(ordered_ids)
+    }
+
     pub fn remove_addon(&self, addon_id: &str) -> CoreResult<bool> {
         self.addons.remove(addon_id)
+    }
+
+    /// Resolves a track across enabled add-ons with automatic fallback to YouTube Music.
+    pub async fn resolve_track(
+        &self,
+        track: &Track,
+        output_supports_lossless: bool,
+    ) -> CoreResult<ResolvedSource> {
+        self.source_resolver
+            .resolve_track(track, output_supports_lossless)
+            .await
     }
 }

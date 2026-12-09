@@ -1,6 +1,12 @@
-use std::sync::Arc;
-use std::time::Duration;
+pub mod matcher;
+pub mod resolver;
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use reqwest::header::{ACCEPT, AUTHORIZATION, LOCATION, RETRY_AFTER, USER_AGENT};
+use reqwest::redirect::Policy;
 use serde_json::Value;
 use url::Url;
 
@@ -10,8 +16,27 @@ use crate::models::{
 };
 use crate::storage::Database;
 
-/// Default strict HTTP timeout for remote add-on calls (5-8 seconds per rule).
-pub const ADDON_TIMEOUT_SECS: u64 = 8;
+pub use matcher::{build_queries, parse_title, split_artists, MatchConfig, MatchEvaluation, ParsedTitle, TrackMatcher};
+pub use resolver::{verify_lossless_header, ResolvedSource, SourceResolver, StreamTransport};
+
+/// Strict HTTP timeout for remote add-on calls (5-8 seconds per rule).
+pub const ADDON_TIMEOUT_SECS: u64 = 7;
+/// Manifest & search cache TTL (10 minutes).
+pub const MANIFEST_SEARCH_TTL: Duration = Duration::from_secs(10 * 60);
+/// Stream URL cache TTL (5 minutes).
+pub const STREAM_TTL: Duration = Duration::from_secs(5 * 60);
+/// Maximum manual redirect hops.
+const MAX_REDIRECTS: usize = 3;
+/// Maximum HTTP 429 retry attempts.
+const MAX_429_RETRIES: u32 = 2;
+
+/// Desired audio quality tier when constructing add-on query parameters from `settings[]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddonQualityTier {
+    Lossless,
+    High,
+    Low,
+}
 
 /// Strips trailing slashes and any final `*.json` manifest filename while keeping path tokens intact.
 pub fn normalize_base_url(raw: &str) -> CoreResult<String> {
@@ -73,6 +98,23 @@ pub fn parse_lenient_flag(value: Option<&Value>, default: bool) -> bool {
     }
 }
 
+fn value_to_query_string(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 impl AddonManifest {
     /// Resolves normalized capability flags from raw manifest fields.
     pub fn capability_flags(&self) -> AddonCapabilityFlags {
@@ -83,21 +125,120 @@ impl AddonManifest {
         }
     }
 
-    /// Returns true if the manifest declares `search` or leaves `resources` empty.
+    /// Returns true if `id` is non-empty and `resources` is empty or contains `"search"`.
     pub fn is_playable(&self) -> bool {
-        self.resources.is_empty()
-            || self
-                .resources
-                .iter()
-                .any(|r| r.eq_ignore_ascii_case("search"))
+        !self.id.trim().is_empty()
+            && (self.resources.is_empty()
+                || self
+                    .resources
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case("search")))
     }
+
+    /// Builds query parameters from manifest `settings[]` for the requested quality tier.
+    pub fn settings_for_tier(
+        &self,
+        tier: AddonQualityTier,
+        picked_quality: Option<&str>,
+        enable_atmos: bool,
+    ) -> Vec<(String, String)> {
+        let mut params = Vec::new();
+        let mut has_atmos_setting = false;
+
+        for setting in &self.settings {
+            let key = setting.key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("atmos") {
+                has_atmos_setting = true;
+            }
+
+            if key.eq_ignore_ascii_case("quality") {
+                let option_values: Vec<String> = setting
+                    .options
+                    .iter()
+                    .filter_map(|opt| opt.value.as_ref().and_then(value_to_query_string))
+                    .collect();
+
+                let chosen = match tier {
+                    AddonQualityTier::Lossless => {
+                        if let Some(picked) = picked_quality {
+                            if option_values.is_empty()
+                                || option_values.iter().any(|v| v == picked)
+                            {
+                                picked.to_string()
+                            } else {
+                                option_values
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| "LOSSLESS".to_string())
+                            }
+                        } else if let Some(first) = option_values.first() {
+                            first.clone()
+                        } else if let Some(def) =
+                            setting.default.as_ref().and_then(value_to_query_string)
+                        {
+                            def
+                        } else {
+                            "LOSSLESS".to_string()
+                        }
+                    }
+                    AddonQualityTier::High => option_values
+                        .iter()
+                        .find(|v| {
+                            let l = v.to_ascii_lowercase();
+                            l.contains("high")
+                                || l.contains("320")
+                                || l.contains("normal")
+                                || l.contains("standard")
+                        })
+                        .cloned()
+                        .or_else(|| setting.default.as_ref().and_then(value_to_query_string))
+                        .unwrap_or_else(|| "HIGH".to_string()),
+                    AddonQualityTier::Low => option_values
+                        .iter()
+                        .find(|v| {
+                            let l = v.to_ascii_lowercase();
+                            l.contains("low")
+                                || l.contains("96")
+                                || l.contains("128")
+                                || l.contains("min")
+                        })
+                        .cloned()
+                        .or_else(|| setting.default.as_ref().and_then(value_to_query_string))
+                        .unwrap_or_else(|| "LOW".to_string()),
+                };
+
+                params.push((key.to_string(), chosen));
+            } else if let Some(def) = setting.default.as_ref().and_then(value_to_query_string) {
+                params.push((key.to_string(), def));
+            }
+        }
+
+        if enable_atmos && !has_atmos_setting {
+            params.push(("atmos".to_string(), "auto".to_string()));
+        }
+
+        params
+    }
+}
+
+#[derive(Debug, Default)]
+struct AddonClientCache {
+    manifest: Option<(AddonManifest, Instant)>,
+    searches: HashMap<String, (Vec<AddonTrack>, Instant)>,
+    streams: HashMap<String, (Option<AddonStream>, Instant)>,
+    quiet_until: Option<Instant>,
 }
 
 /// HTTP/JSON client for a single remote add-on base URL.
 #[derive(Clone)]
 pub struct AddonClient {
     http: reqwest::Client,
+    pub raw_url: String,
     pub base_url: String,
+    cache: Arc<Mutex<AddonClientCache>>,
 }
 
 impl AddonClient {
@@ -105,21 +246,159 @@ impl AddonClient {
         let base_url = normalize_base_url(raw_url)?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(ADDON_TIMEOUT_SECS))
+            .redirect(Policy::none())
             .user_agent(concat!("BitChord/v", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Self { http, base_url })
+        Ok(Self {
+            http,
+            raw_url: raw_url.trim().to_string(),
+            base_url,
+            cache: Arc::new(Mutex::new(AddonClientCache::default())),
+        })
     }
 
-    /// Fetches and validates `<base_url>/manifest.json`.
-    pub async fn fetch_manifest(&self) -> CoreResult<AddonManifest> {
-        let manifest_url = format!("{}/manifest.json", self.base_url);
-        let resp = self.http.get(&manifest_url).send().await?;
+    /// Executes an HTTP GET with manual redirect handling (max 3 hops, stripping auth across origins)
+    /// and HTTP 429 exponential backoff.
+    async fn get_with_policy(
+        &self,
+        initial_url: Url,
+        auth_header: Option<&str>,
+    ) -> CoreResult<reqwest::Response> {
+        {
+            let guard = self.cache.lock().expect("addon cache lock poisoned");
+            if let Some(until) = guard.quiet_until {
+                if until > Instant::now() {
+                    return Err(CoreError::Addon(
+                        "Add-on is temporarily rate-limited (HTTP 429 backoff)".to_string(),
+                    ));
+                }
+            }
+        }
+
+        let mut attempt: u32 = 0;
+        loop {
+            let mut current_url = initial_url.clone();
+            let mut current_auth = auth_header.map(str::to_string);
+
+            let resp = 'redirects: {
+                for _hop in 0..=MAX_REDIRECTS {
+                    let mut req = self
+                        .http
+                        .get(current_url.clone())
+                        .header(ACCEPT, "application/json")
+                        .header(USER_AGENT, concat!("BitChord/v", env!("CARGO_PKG_VERSION")));
+                    if let Some(auth) = current_auth.as_deref() {
+                        req = req.header(AUTHORIZATION, auth);
+                    }
+                    let resp = req.send().await?;
+                    if resp.status().is_redirection() {
+                        if let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+                        {
+                            let next_url = current_url.join(loc).map_err(|e| {
+                                CoreError::Addon(format!("Invalid redirect URL: {e}"))
+                            })?;
+                            let same_origin = next_url.scheme() == current_url.scheme()
+                                && next_url.host_str() == current_url.host_str()
+                                && next_url.port_or_known_default()
+                                    == current_url.port_or_known_default();
+                            if !same_origin {
+                                current_auth = None;
+                            }
+                            current_url = next_url;
+                            continue;
+                        }
+                    }
+                    break 'redirects resp;
+                }
+                return Err(CoreError::Addon("Too many add-on redirects".to_string()));
+            };
+
+            if resp.status().as_u16() == 429 {
+                let retry_after_secs = resp
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                let backoff = retry_after_secs
+                    .map(Duration::from_secs)
+                    .unwrap_or_else(|| Duration::from_millis(500u64 << attempt))
+                    .min(Duration::from_secs(8));
+
+                {
+                    let mut guard = self.cache.lock().expect("addon cache lock poisoned");
+                    guard.quiet_until = Some(Instant::now() + backoff);
+                }
+
+                if attempt < MAX_429_RETRIES {
+                    attempt += 1;
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+                return Err(CoreError::Addon(
+                    "Add-on rate limited (HTTP 429) after retries".to_string(),
+                ));
+            }
+
+            return Ok(resp);
+        }
+    }
+
+    /// Identifies the add-on: fetches explicit `*.json` URL or `<base_url>/manifest.json`,
+    /// falling back to a `/search?q=music` probe if `manifest.json` returns HTTP 404.
+    pub async fn identify(&self) -> CoreResult<AddonManifest> {
+        {
+            let guard = self.cache.lock().expect("addon cache lock poisoned");
+            if let Some((manifest, expires_at)) = &guard.manifest {
+                if *expires_at > Instant::now() {
+                    return Ok(manifest.clone());
+                }
+            }
+        }
+
+        let explicit_json = self
+            .raw_url
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+            .ends_with(".json");
+        let manifest_url_str = if explicit_json {
+            self.raw_url.trim_end_matches('/').to_string()
+        } else {
+            format!("{}/manifest.json", self.base_url)
+        };
+        let manifest_url = Url::parse(&manifest_url_str)
+            .map_err(|e| CoreError::Addon(format!("Invalid manifest URL: {e}")))?;
+
+        let resp = self.get_with_policy(manifest_url, None).await?;
+        if resp.status().as_u16() == 404 {
+            // Fallback probe per docs/ADDON_PROTOCOL.md section 2.4
+            let tracks = self.search("music").await?;
+            let host = Url::parse(&self.base_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "addon".to_string());
+            let synthesized = AddonManifest {
+                id: format!("synthetic.{host}"),
+                name: host,
+                version: "0.0.0".to_string(),
+                description: format!("Manifest-less add-on ({} probe tracks)", tracks.len()),
+                resources: vec!["search".to_string(), "stream".to_string()],
+                settings: Vec::new(),
+                allow_downloads: None,
+                check_valid_lossless: None,
+                bitchord_auth: None,
+            };
+            let mut guard = self.cache.lock().expect("addon cache lock poisoned");
+            guard.manifest = Some((synthesized.clone(), Instant::now() + MANIFEST_SEARCH_TTL));
+            return Ok(synthesized);
+        }
+
         if !resp.status().is_success() {
             return Err(CoreError::Addon(format!(
                 "Manifest request failed with HTTP {}",
                 resp.status()
             )));
         }
+
         let manifest: AddonManifest = resp.json().await?;
         if manifest.id.trim().is_empty() {
             return Err(CoreError::Addon(
@@ -131,20 +410,63 @@ impl AddonClient {
                 "Add-on manifest does not declare 'search' resource".to_string(),
             ));
         }
+
+        {
+            let mut guard = self.cache.lock().expect("addon cache lock poisoned");
+            guard.manifest = Some((manifest.clone(), Instant::now() + MANIFEST_SEARCH_TTL));
+        }
         Ok(manifest)
     }
 
-    /// Queries `<base_url>/search` (stub ready for full TrackMatcher wiring).
+    /// Alias for `identify()` that fetches and validates `manifest.json`.
+    pub async fn fetch_manifest(&self) -> CoreResult<AddonManifest> {
+        self.identify().await
+    }
+
+    /// Queries `<base_url>/search?q=<query>`.
     pub async fn search(&self, query: &str) -> CoreResult<Vec<AddonTrack>> {
+        self.search_with_params(query, None, None, &[]).await
+    }
+
+    /// Queries `<base_url>/search` with optional `title`, `artist`, and manifest setting parameters.
+    pub async fn search_with_params(
+        &self,
+        query: &str,
+        title: Option<&str>,
+        artist: Option<&str>,
+        extra_params: &[(String, String)],
+    ) -> CoreResult<Vec<AddonTrack>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
         let mut endpoint = Url::parse(&format!("{}/search", self.base_url))
             .map_err(|e| CoreError::Addon(format!("Invalid search URL: {e}")))?;
-        endpoint.query_pairs_mut().append_pair("q", trimmed);
+        {
+            let mut qp = endpoint.query_pairs_mut();
+            qp.append_pair("q", trimmed);
+            if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                qp.append_pair("title", t.trim());
+            }
+            if let Some(a) = artist.filter(|s| !s.trim().is_empty()) {
+                qp.append_pair("artist", a.trim());
+            }
+            for (k, v) in extra_params {
+                qp.append_pair(k, v);
+            }
+        }
 
-        let resp = self.http.get(endpoint).send().await?;
+        let cache_key = endpoint.as_str().to_string();
+        {
+            let guard = self.cache.lock().expect("addon cache lock poisoned");
+            if let Some((tracks, expires_at)) = guard.searches.get(&cache_key) {
+                if *expires_at > Instant::now() {
+                    return Ok(tracks.clone());
+                }
+            }
+        }
+
+        let resp = self.get_with_policy(endpoint, None).await?;
         if resp.status().as_u16() == 404 {
             return Ok(Vec::new());
         }
@@ -161,11 +483,28 @@ impl AddonClient {
             tracks: Vec<AddonTrack>,
         }
         let parsed: SearchResp = resp.json().await?;
+
+        {
+            let mut guard = self.cache.lock().expect("addon cache lock poisoned");
+            guard.searches.insert(
+                cache_key,
+                (parsed.tracks.clone(), Instant::now() + MANIFEST_SEARCH_TTL),
+            );
+        }
         Ok(parsed.tracks)
     }
 
-    /// Queries `<base_url>/stream/{track_id}` with path-segment escaping.
+    /// Queries `<base_url>/stream/{encoded_track_id}` with path-segment escaping.
     pub async fn stream(&self, track_id: &str) -> CoreResult<Option<AddonStream>> {
+        self.stream_with_params(track_id, &[]).await
+    }
+
+    /// Queries `<base_url>/stream/{encoded_track_id}` with path-segment escaping and setting params.
+    pub async fn stream_with_params(
+        &self,
+        track_id: &str,
+        extra_params: &[(String, String)],
+    ) -> CoreResult<Option<AddonStream>> {
         let mut endpoint = Url::parse(&self.base_url)
             .map_err(|e| CoreError::Addon(format!("Invalid add-on URL: {e}")))?;
         endpoint
@@ -173,8 +512,24 @@ impl AddonClient {
             .map_err(|_| CoreError::Addon("Add-on base URL cannot be a base".to_string()))?
             .push("stream")
             .push(track_id);
+        if !extra_params.is_empty() {
+            let mut qp = endpoint.query_pairs_mut();
+            for (k, v) in extra_params {
+                qp.append_pair(k, v);
+            }
+        }
 
-        let resp = self.http.get(endpoint).send().await?;
+        let cache_key = endpoint.as_str().to_string();
+        {
+            let guard = self.cache.lock().expect("addon cache lock poisoned");
+            if let Some((stream, expires_at)) = guard.streams.get(&cache_key) {
+                if *expires_at > Instant::now() {
+                    return Ok(stream.clone());
+                }
+            }
+        }
+
+        let resp = self.get_with_policy(endpoint, None).await?;
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }
@@ -185,7 +540,22 @@ impl AddonClient {
             )));
         }
         let stream: AddonStream = resp.json().await?;
-        Ok(Some(stream))
+        let result = if stream.is_valid_playable() {
+            Some(stream)
+        } else {
+            if let Some(err) = stream.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                tracing::debug!(track_id, %err, "Add-on stream returned error");
+            }
+            None
+        };
+
+        {
+            let mut guard = self.cache.lock().expect("addon cache lock poisoned");
+            guard
+                .streams
+                .insert(cache_key, (result.clone(), Instant::now() + STREAM_TTL));
+        }
+        Ok(result)
     }
 }
 
@@ -203,10 +573,18 @@ impl AddonManager {
         self.db.list_addons()
     }
 
-    /// Fetches `manifest.json` from `raw_url` and installs it into SQLite.
+    pub fn list_enabled(&self) -> CoreResult<Vec<AddonConfig>> {
+        self.db.list_enabled_addons()
+    }
+
+    pub fn get(&self, addon_id: &str) -> CoreResult<Option<AddonConfig>> {
+        self.db.get_addon(addon_id)
+    }
+
+    /// Fetches `manifest.json` from `raw_url` (with fallback probe) and installs it into SQLite.
     pub async fn install_from_url(&self, raw_url: &str) -> CoreResult<AddonConfig> {
         let client = AddonClient::new(raw_url)?;
-        let manifest = client.fetch_manifest().await?;
+        let manifest = client.identify().await?;
         let existing = self.db.list_addons()?;
         let next_priority = existing
             .iter()
@@ -214,12 +592,17 @@ impl AddonManager {
             .max()
             .map_or(0, |max| max + 1);
 
-        let quality_options_json = manifest
+        let quality_setting = manifest
             .settings
             .iter()
-            .find(|s| s.key == "quality")
+            .find(|s| s.key.eq_ignore_ascii_case("quality"));
+
+        let quality_options_json = quality_setting
             .map(|s| serde_json::to_string(&s.options).unwrap_or_else(|_| "[]".to_string()))
             .unwrap_or_else(|| "[]".to_string());
+
+        let picked_quality = quality_setting
+            .and_then(|s| s.default.as_ref().and_then(value_to_query_string));
 
         let config = AddonConfig {
             id: manifest.id.clone(),
@@ -235,7 +618,7 @@ impl AddonManager {
             priority: next_priority,
             capabilities: manifest.capability_flags(),
             quality_options_json,
-            picked_quality: None,
+            picked_quality,
         };
         self.db.upsert_addon(&config)?;
         Ok(config)
@@ -245,11 +628,76 @@ impl AddonManager {
         self.db.set_addon_enabled(addon_id, enabled)
     }
 
+    pub fn set_priority(&self, addon_id: &str, priority: i32) -> CoreResult<bool> {
+        self.db.set_addon_priority(addon_id, priority)
+    }
+
     pub fn reorder(&self, ordered_ids: &[String]) -> CoreResult<()> {
         self.db.reorder_addons(ordered_ids)
     }
 
     pub fn remove(&self, addon_id: &str) -> CoreResult<bool> {
         self.db.remove_addon(addon_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::models::{AddonSetting, AddonSettingOption};
+
+    #[test]
+    fn test_manifest_settings_for_tier() {
+        let manifest = AddonManifest {
+            id: "com.example.hires".to_string(),
+            name: "Hi-Res".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            resources: vec!["search".to_string(), "stream".to_string()],
+            settings: vec![
+                AddonSetting {
+                    key: "quality".to_string(),
+                    default: Some(json!("LOSSLESS")),
+                    options: vec![
+                        AddonSettingOption {
+                            value: Some(json!("HI_RES_LOSSLESS")),
+                            label: Some(json!("Hi-Res")),
+                        },
+                        AddonSettingOption {
+                            value: Some(json!("LOSSLESS")),
+                            label: Some(json!("Lossless")),
+                        },
+                        AddonSettingOption {
+                            value: Some(json!("HIGH_320")),
+                            label: Some(json!("High")),
+                        },
+                    ],
+                },
+                AddonSetting {
+                    key: "region".to_string(),
+                    default: Some(json!("US")),
+                    options: vec![],
+                },
+            ],
+            allow_downloads: Some(json!(1)),
+            check_valid_lossless: Some(json!("true")),
+            bitchord_auth: Some(json!(0)),
+        };
+
+        let flags = manifest.capability_flags();
+        assert!(flags.allow_downloads);
+        assert!(flags.check_valid_lossless);
+        assert!(!flags.bitchord_auth);
+
+        let lossless_params =
+            manifest.settings_for_tier(AddonQualityTier::Lossless, Some("LOSSLESS"), true);
+        assert!(lossless_params.contains(&("quality".to_string(), "LOSSLESS".to_string())));
+        assert!(lossless_params.contains(&("region".to_string(), "US".to_string())));
+        assert!(lossless_params.contains(&("atmos".to_string(), "auto".to_string())));
+
+        let high_params = manifest.settings_for_tier(AddonQualityTier::High, None, false);
+        assert!(high_params.contains(&("quality".to_string(), "HIGH_320".to_string())));
     }
 }

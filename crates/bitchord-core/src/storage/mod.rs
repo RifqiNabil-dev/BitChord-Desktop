@@ -1,8 +1,8 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::error::CoreResult;
 use crate::models::{AddonCapabilityFlags, AddonConfig};
@@ -15,6 +15,32 @@ pub struct Database {
 }
 
 impl Database {
+    /// Returns the default on-disk database path (`%LOCALAPPDATA%\BitChord\bitchord.db` on Windows).
+    pub fn default_db_path() -> PathBuf {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            if !local_app_data.trim().is_empty() {
+                return PathBuf::from(local_app_data)
+                    .join("BitChord")
+                    .join("bitchord.db");
+            }
+        }
+        if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
+            if !xdg_data.trim().is_empty() {
+                return PathBuf::from(xdg_data).join("BitChord").join("bitchord.db");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("BitChord")
+                    .join("bitchord.db");
+            }
+        }
+        PathBuf::from("bitchord.db")
+    }
+
     /// Opens or creates an on-disk SQLite database with WAL mode and schema migrations.
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
         if let Some(parent) = path.as_ref().parent() {
@@ -46,7 +72,10 @@ impl Database {
 
     fn init_schema(&self, enable_wal: bool) -> CoreResult<()> {
         let conn = self.conn.lock().expect("database mutex poisoned");
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
         if enable_wal {
             conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         }
@@ -138,6 +167,39 @@ impl Database {
         Ok(())
     }
 
+    /// Returns the active SQLite journal mode (e.g. `wal` or `memory`).
+    pub fn journal_mode(&self) -> CoreResult<String> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+        Ok(mode)
+    }
+
+    /// Returns the current SQLite `PRAGMA user_version`.
+    pub fn schema_version(&self) -> CoreResult<i32> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        Ok(version)
+    }
+
+    fn map_addon_row(row: &Row<'_>) -> rusqlite::Result<AddonConfig> {
+        Ok(AddonConfig {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            base_url: row.get(2)?,
+            version: row.get(3)?,
+            description: row.get(4)?,
+            enabled: row.get::<_, i64>(5)? != 0,
+            priority: row.get(6)?,
+            capabilities: AddonCapabilityFlags {
+                allow_downloads: row.get::<_, i64>(7)? != 0,
+                check_valid_lossless: row.get::<_, i64>(8)? != 0,
+                bitchord_auth: row.get::<_, i64>(9)? != 0,
+            },
+            quality_options_json: row.get(10)?,
+            picked_quality: row.get(11)?,
+        })
+    }
+
     /// Lists all configured add-ons ordered by ascending priority.
     pub fn list_addons(&self) -> CoreResult<Vec<AddonConfig>> {
         let conn = self.conn.lock().expect("database mutex poisoned");
@@ -150,25 +212,63 @@ impl Database {
             ORDER BY priority ASC, created_at ASC
             "#,
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(AddonConfig {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                base_url: row.get(2)?,
-                version: row.get(3)?,
-                description: row.get(4)?,
-                enabled: row.get::<_, i64>(5)? != 0,
-                priority: row.get(6)?,
-                capabilities: AddonCapabilityFlags {
-                    allow_downloads: row.get::<_, i64>(7)? != 0,
-                    check_valid_lossless: row.get::<_, i64>(8)? != 0,
-                    bitchord_auth: row.get::<_, i64>(9)? != 0,
-                },
-                quality_options_json: row.get(10)?,
-                picked_quality: row.get(11)?,
-            })
-        })?;
+        let rows = stmt.query_map([], Self::map_addon_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Lists only enabled add-ons ordered by ascending priority.
+    pub fn list_enabled_addons(&self) -> CoreResult<Vec<AddonConfig>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, name, base_url, version, description, enabled, priority,
+                   allow_downloads, check_valid_lossless, bitchord_auth,
+                   quality_options_json, picked_quality
+            FROM addons
+            WHERE enabled != 0
+            ORDER BY priority ASC, created_at ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], Self::map_addon_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Fetches a single add-on by its ID.
+    pub fn get_addon(&self, addon_id: &str) -> CoreResult<Option<AddonConfig>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT id, name, base_url, version, description, enabled, priority,
+                       allow_downloads, check_valid_lossless, bitchord_auth,
+                       quality_options_json, picked_quality
+                FROM addons
+                WHERE id = ?1
+                "#,
+                params![addon_id],
+                Self::map_addon_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Fetches a single add-on by its normalized `base_url`.
+    pub fn get_addon_by_base_url(&self, base_url: &str) -> CoreResult<Option<AddonConfig>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT id, name, base_url, version, description, enabled, priority,
+                       allow_downloads, check_valid_lossless, bitchord_auth,
+                       quality_options_json, picked_quality
+                FROM addons
+                WHERE base_url = ?1
+                "#,
+                params![base_url],
+                Self::map_addon_row,
+            )
+            .optional()?;
+        Ok(row)
     }
 
     /// Inserts or updates an add-on record.
@@ -226,6 +326,17 @@ impl Database {
         Ok(changed > 0)
     }
 
+    /// Sets the priority value for a single add-on by ID.
+    pub fn set_addon_priority(&self, addon_id: &str, priority: i32) -> CoreResult<bool> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE addons SET priority = ?1, updated_at = ?2 WHERE id = ?3",
+            params![priority, now, addon_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Updates add-on priority ordering according to the provided ordered ID slice.
     pub fn reorder_addons(&self, ordered_ids: &[String]) -> CoreResult<()> {
         let now = Utc::now().timestamp();
@@ -241,10 +352,157 @@ impl Database {
         Ok(())
     }
 
+    /// Updates the user-selected quality tier for a single add-on.
+    pub fn set_addon_picked_quality(
+        &self,
+        addon_id: &str,
+        picked_quality: Option<&str>,
+    ) -> CoreResult<bool> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE addons SET picked_quality = ?1, updated_at = ?2 WHERE id = ?3",
+            params![picked_quality, now, addon_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Removes an add-on by ID.
     pub fn remove_addon(&self, addon_id: &str) -> CoreResult<bool> {
         let conn = self.conn.lock().expect("database mutex poisoned");
         let deleted = conn.execute("DELETE FROM addons WHERE id = ?1", params![addon_id])?;
         Ok(deleted > 0)
+    }
+
+    /// Reads a JSON value from `app_settings`.
+    pub fn get_setting(&self, key: &str) -> CoreResult<Option<String>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let val = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    /// Inserts or updates a JSON value in `app_settings`.
+    pub fn set_setting(&self, key: &str, value_json: &str) -> CoreResult<()> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at
+            "#,
+            params![key, value_json, now],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_addon(id: &str, url: &str, priority: i32) -> AddonConfig {
+        AddonConfig {
+            id: id.to_string(),
+            name: format!("Name {id}"),
+            base_url: url.to_string(),
+            version: "1.0.0".to_string(),
+            description: "Test add-on".to_string(),
+            enabled: true,
+            priority,
+            capabilities: AddonCapabilityFlags {
+                allow_downloads: true,
+                check_valid_lossless: true,
+                bitchord_auth: false,
+            },
+            quality_options_json: r#"[{"value":"LOSSLESS","label":"FLAC"}]"#.to_string(),
+            picked_quality: Some("LOSSLESS".to_string()),
+        }
+    }
+
+    #[test]
+    fn test_file_database_uses_wal_and_creates_all_tables() {
+        let tmp_dir = std::env::temp_dir().join(format!("bitchord-db-test-{}", uuid::Uuid::new_v4()));
+        let db_path = tmp_dir.join("bitchord.db");
+        let db = Database::open(&db_path).expect("open on-disk db");
+
+        assert_eq!(db.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        let expected_tables = [
+            "addons",
+            "playlists",
+            "playlist_tracks",
+            "playback_history",
+            "track_cache",
+            "lyrics_cache",
+            "app_settings",
+        ];
+        {
+            let conn = db.conn.lock().unwrap();
+            for table in expected_tables {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        params![table],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 1, "missing table {table}");
+            }
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_addon_full_crud_and_priority() {
+        let db = Database::open_in_memory().unwrap();
+        let a = sample_addon("com.a", "https://a.example.com", 5);
+        let b = sample_addon("com.b", "https://b.example.com", 1);
+
+        db.upsert_addon(&a).unwrap();
+        db.upsert_addon(&b).unwrap();
+
+        let listed = db.list_addons().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "com.b");
+        assert_eq!(listed[1].id, "com.a");
+
+        assert!(db.get_addon("com.a").unwrap().is_some());
+        assert!(db
+            .get_addon_by_base_url("https://b.example.com")
+            .unwrap()
+            .is_some());
+
+        assert!(db.set_addon_priority("com.a", 0).unwrap());
+        let listed = db.list_addons().unwrap();
+        assert_eq!(listed[0].id, "com.a");
+
+        assert!(db.set_addon_enabled("com.a", false).unwrap());
+        let enabled = db.list_enabled_addons().unwrap();
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].id, "com.b");
+
+        assert!(db
+            .set_addon_picked_quality("com.b", Some("HI_RES_LOSSLESS"))
+            .unwrap());
+        assert_eq!(
+            db.get_addon("com.b").unwrap().unwrap().picked_quality.as_deref(),
+            Some("HI_RES_LOSSLESS")
+        );
+
+        assert!(db.remove_addon("com.a").unwrap());
+        assert!(!db.remove_addon("com.missing").unwrap());
+        assert_eq!(db.list_addons().unwrap().len(), 1);
     }
 }

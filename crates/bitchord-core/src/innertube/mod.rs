@@ -1,9 +1,23 @@
+pub mod parser;
+pub mod stream;
+
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use chrono::Utc;
+use reqwest::header::{ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::Track;
+
+pub use parser::{parse_home_feed, parse_search_results, parse_watch_queue, HomeFeed, HomeShelf, WatchQueue};
+pub use stream::{
+    compute_probe_range, select_best_audio_format, PlayerClientKind, ResolvedInnerTubeStream,
+    StreamResolver, AUTH_BOUNDARY_BYTES, EXCLUDE_TTL, PROBE_BYTES, UNPLAYABLE_TTL, URL_TTL,
+};
 
 /// YouTube Music InnerTube base URL.
 pub const MUSIC_BASE: &str = "https://music.youtube.com/youtubei/v1";
@@ -15,6 +29,10 @@ pub const WEB_REMIX_CLIENT_NAME: &str = "WEB_REMIX";
 pub const WEB_REMIX_CLIENT_ID: &str = "67";
 /// Fallback client version if live `music.youtube.com` shell scraping is skipped.
 pub const WEB_REMIX_FALLBACK_VERSION: &str = "1.20250101.01.00";
+/// Default Chrome desktop User-Agent matching `docs/INNERTUBE_ENDPOINTS.md`.
+pub const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+/// Home feed browseId.
+pub const BROWSE_HOME_ID: &str = "FEmusic_home";
 
 /// Search filter scopes matching YouTube Music `SearchFilter` `params`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +60,55 @@ impl SearchFilter {
             Self::Library => Some("agIYBA=="),
         }
     }
+
+    pub fn requires_auth(self) -> bool {
+        matches!(self, Self::Library)
+    }
+}
+
+/// Optional authenticated session credentials for signed-in YouTube Music requests.
+#[derive(Debug, Clone, Default)]
+pub struct InnerTubeAuth {
+    pub cookie: String,
+    pub data_sync_id: Option<String>,
+    pub page_id: Option<String>,
+    pub auth_user: Option<String>,
+}
+
+/// Computes `SAPISIDHASH <ts>_<sha1_hex("<ts> <sapisid> <origin>")>`.
+pub fn compute_sapisid_hash(cookie_header: &str, origin: &str, timestamp_secs: i64) -> Option<String> {
+    let sapisid = extract_sapisid(cookie_header)?;
+    let input = format!("{timestamp_secs} {sapisid} {origin}");
+    let mut hasher = Sha1::new();
+    hasher.update(input.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    Some(format!("SAPISIDHASH {timestamp_secs}_{digest}"))
+}
+
+/// Extracts SAPISID in priority order: `SAPISID` -> `__Secure-3PAPISID` -> `__Secure-1PAPISID`.
+pub fn extract_sapisid(cookie_header: &str) -> Option<&str> {
+    let mut sapisid = None;
+    let mut p3 = None;
+    let mut p1 = None;
+
+    for pair in cookie_header.split(';') {
+        let Some((k, v)) = pair.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "SAPISID" => sapisid = Some(val),
+            "__Secure-3PAPISID" => p3 = Some(val),
+            "__Secure-1PAPISID" => p1 = Some(val),
+            _ => {}
+        }
+    }
+
+    sapisid.or(p3).or(p1)
 }
 
 /// Pure Rust YouTube Music InnerTube HTTP client.
@@ -49,19 +116,28 @@ impl SearchFilter {
 pub struct InnerTubeClient {
     http: reqwest::Client,
     client_version: String,
-    visitor_data: Option<String>,
+    hl: String,
+    gl: String,
+    visitor_data: Arc<RwLock<Option<String>>>,
+    auth: Arc<RwLock<Option<InnerTubeAuth>>>,
+    pub stream_resolver: Arc<StreamResolver>,
 }
 
 impl InnerTubeClient {
     pub fn new() -> CoreResult<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
+            .user_agent(WEB_USER_AGENT)
             .build()?;
+        let stream_resolver = Arc::new(StreamResolver::new()?);
         Ok(Self {
             http,
             client_version: WEB_REMIX_FALLBACK_VERSION.to_string(),
-            visitor_data: None,
+            hl: "en".to_string(),
+            gl: "US".to_string(),
+            visitor_data: Arc::new(RwLock::new(None)),
+            auth: Arc::new(RwLock::new(None)),
+            stream_resolver,
         })
     }
 
@@ -69,23 +145,249 @@ impl InnerTubeClient {
         &self.client_version
     }
 
-    pub fn visitor_data(&self) -> Option<&str> {
-        self.visitor_data.as_deref()
+    pub fn visitor_data(&self) -> Option<String> {
+        self.visitor_data
+            .read()
+            .expect("visitor_data lock poisoned")
+            .clone()
     }
 
-    /// Searches YouTube Music catalog (scaffold stub for Phase 1 CLI/UI wiring).
+    pub fn set_visitor_data(&self, visitor_data: Option<String>) {
+        *self
+            .visitor_data
+            .write()
+            .expect("visitor_data lock poisoned") = visitor_data;
+    }
+
+    pub fn set_auth(&self, auth: Option<InnerTubeAuth>) {
+        *self.auth.write().expect("auth lock poisoned") = auth;
+    }
+
+    /// Builds the standard `WEB_REMIX` InnerTube `context` JSON object.
+    fn build_web_remix_context(&self, omit_gl_for_search: bool) -> Value {
+        let is_cjk = self.hl.starts_with("zh");
+        let mut client = json!({
+            "clientName": WEB_REMIX_CLIENT_NAME,
+            "clientVersion": self.client_version,
+            "hl": self.hl,
+        });
+
+        if !omit_gl_for_search || is_cjk {
+            if let Some(obj) = client.as_object_mut() {
+                obj.insert("gl".to_string(), json!(self.gl));
+            }
+        }
+
+        if let Some(vd) = self.visitor_data() {
+            if !vd.trim().is_empty() {
+                if let Some(obj) = client.as_object_mut() {
+                    obj.insert("visitorData".to_string(), json!(vd));
+                }
+            }
+        }
+
+        let mut user = json!({ "lockedSafetyMode": false });
+        if let Some(auth) = self.auth.read().expect("auth lock poisoned").as_ref() {
+            if let Some(dsid) = &auth.data_sync_id {
+                if let Some(obj) = user.as_object_mut() {
+                    obj.insert("onBehalfOfUser".to_string(), json!(dsid));
+                }
+            }
+        }
+
+        json!({
+            "client": client,
+            "user": user,
+            "request": { "useSsl": true }
+        })
+    }
+
+    /// Executes a `POST https://music.youtube.com/youtubei/v1/<endpoint>` request as `WEB_REMIX`.
+    async fn post_music(
+        &self,
+        endpoint: &str,
+        mut extra_body: serde_json::Map<String, Value>,
+        anonymous: bool,
+        omit_gl_for_search: bool,
+    ) -> CoreResult<Value> {
+        let url = format!("{MUSIC_BASE}/{endpoint}?prettyPrint=false&hl={}", self.hl);
+        extra_body.insert(
+            "context".to_string(),
+            self.build_web_remix_context(omit_gl_for_search),
+        );
+
+        let mut req = self
+            .http
+            .post(&url)
+            .header(USER_AGENT, WEB_USER_AGENT)
+            .header("X-YouTube-Client-Name", WEB_REMIX_CLIENT_ID)
+            .header("X-YouTube-Client-Version", &self.client_version)
+            .header(ORIGIN, MUSIC_ORIGIN)
+            .header("X-Origin", MUSIC_ORIGIN)
+            .header(REFERER, format!("{MUSIC_ORIGIN}/"))
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+
+        if let Some(vd) = self.visitor_data() {
+            if !vd.trim().is_empty() {
+                req = req.header("X-Goog-Visitor-Id", vd);
+            }
+        }
+
+        if !anonymous {
+            if let Some(auth) = self.auth.read().expect("auth lock poisoned").as_ref() {
+                if !auth.cookie.trim().is_empty() {
+                    req = req.header(COOKIE, &auth.cookie);
+                    if let Some(sig) =
+                        compute_sapisid_hash(&auth.cookie, MUSIC_ORIGIN, Utc::now().timestamp())
+                    {
+                        req = req.header(AUTHORIZATION, sig);
+                    }
+                    req = req.header(
+                        "X-Goog-AuthUser",
+                        auth.auth_user.as_deref().unwrap_or("0"),
+                    );
+                    if let Some(page_id) = &auth.page_id {
+                        req = req.header("X-Goog-PageId", page_id);
+                    }
+                }
+            }
+        }
+
+        let resp = req.json(&Value::Object(extra_body)).send().await?;
+        if !resp.status().is_success() {
+            return Err(CoreError::InnerTube(format!(
+                "InnerTube {endpoint} returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let json_val: Value = resp.json().await?;
+        // Capture visitorData if server returned a fresh one and we don't have one yet.
+        if self.visitor_data().is_none() {
+            if let Some(vd) = json_val
+                .pointer("/responseContext/visitorData")
+                .and_then(Value::as_str)
+            {
+                self.set_visitor_data(Some(vd.to_string()));
+            }
+        }
+        Ok(json_val)
+    }
+
+    /// Calls `POST /youtubei/v1/browse` with the given `browse_id` and optional `params`.
+    pub async fn browse(&self, browse_id: &str, params: Option<&str>) -> CoreResult<Value> {
+        let mut body = serde_json::Map::new();
+        body.insert("browseId".to_string(), json!(browse_id));
+        if let Some(p) = params {
+            body.insert("params".to_string(), json!(p));
+        }
+        self.post_music("browse", body, false, false).await
+    }
+
+    /// Fetches and parses YouTube Music's Home Feed (`FEmusic_home`).
+    pub async fn browse_home(&self) -> CoreResult<HomeFeed> {
+        let raw = self.browse(BROWSE_HOME_ID, None).await?;
+        Ok(parse_home_feed(&raw))
+    }
+
+    /// Searches YouTube Music catalog (`POST /youtubei/v1/search`) with `SearchFilter`.
     pub async fn search(&self, query: &str, filter: SearchFilter) -> CoreResult<Vec<Track>> {
-        let _ = (query, filter, &self.http);
-        Err(CoreError::InnerTube(
-            "InnerTube search parser is scheduled for Phase 1 implementation".to_string(),
-        ))
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if filter.requires_auth()
+            && self.auth.read().expect("auth lock poisoned").is_none()
+        {
+            return Err(CoreError::InnerTube(
+                "Library search requires YouTube Music authentication".to_string(),
+            ));
+        }
+
+        let mut body = serde_json::Map::new();
+        body.insert("query".to_string(), json!(trimmed));
+        if let Some(params) = filter.params() {
+            body.insert("params".to_string(), json!(params));
+        }
+
+        let raw = self
+            .post_music("search", body, !filter.requires_auth(), true)
+            .await?;
+        Ok(parse_search_results(&raw))
     }
 
-    /// Resolves a playable audio stream URL for `video_id` (scaffold stub).
+    /// Fetches the watch queue / radio (`POST /youtubei/v1/next`) for `video_id`.
+    pub async fn next(&self, video_id: &str) -> CoreResult<WatchQueue> {
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "video_id cannot be empty".to_string(),
+            ));
+        }
+
+        let mut body = serde_json::Map::new();
+        body.insert("videoId".to_string(), json!(trimmed));
+        body.insert("playlistId".to_string(), json!(format!("RDAMVM{trimmed}")));
+        body.insert("isAudioOnly".to_string(), json!(true));
+
+        let raw = self.post_music("next", body, false, false).await?;
+        Ok(parse_watch_queue(&raw))
+    }
+
+    /// Resolves and byte-probes a playable audio stream URL for `video_id`.
     pub async fn resolve_stream(&self, video_id: &str) -> CoreResult<String> {
-        let _ = (video_id, &self.http);
-        Err(CoreError::InnerTube(
-            "InnerTube stream resolver is scheduled for Phase 1 implementation".to_string(),
-        ))
+        let resolved = self.resolve_stream_detailed(video_id).await?;
+        Ok(resolved.url)
+    }
+
+    /// Resolves and byte-probes a playable audio stream with full telemetry and headers.
+    pub async fn resolve_stream_detailed(&self, video_id: &str) -> CoreResult<ResolvedInnerTubeStream> {
+        let vd = self.visitor_data();
+        self.stream_resolver.resolve(video_id, vd.as_deref()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sapisid_extraction_and_hash() {
+        let cookie = "FOO=bar; __Secure-1PAPISID=p1val; SAPISID=mainval; __Secure-3PAPISID=p3val";
+        assert_eq!(extract_sapisid(cookie), Some("mainval"));
+
+        let cookie_fallback = "__Secure-1PAPISID=p1val; __Secure-3PAPISID=p3val";
+        assert_eq!(extract_sapisid(cookie_fallback), Some("p3val"));
+
+        let hash = compute_sapisid_hash(cookie, MUSIC_ORIGIN, 1_700_000_000).unwrap();
+        assert!(hash.starts_with("SAPISIDHASH 1700000000_"));
+        assert_eq!(hash.len(), "SAPISIDHASH 1700000000_".len() + 40);
+    }
+
+    #[test]
+    fn test_search_filter_params() {
+        assert_eq!(SearchFilter::All.params(), None);
+        assert_eq!(
+            SearchFilter::Songs.params(),
+            Some("EgWKAQIIAWoKEAkQChAFEAMQBA==")
+        );
+        assert_eq!(
+            SearchFilter::Videos.params(),
+            Some("EgWKAQIQAWoKEAkQChAFEAMQBA==")
+        );
+        assert_eq!(
+            SearchFilter::Albums.params(),
+            Some("EgWKAQIYAWoKEAkQChAFEAMQBA==")
+        );
+        assert_eq!(
+            SearchFilter::Artists.params(),
+            Some("EgWKAQIgAWoKEAkQChAFEAMQBA==")
+        );
+        assert_eq!(
+            SearchFilter::Playlists.params(),
+            Some("EgWKAQIoAWoKEAkQChAFEAMQBA==")
+        );
+        assert_eq!(SearchFilter::Library.params(), Some("agIYBA=="));
+        assert!(SearchFilter::Library.requires_auth());
     }
 }

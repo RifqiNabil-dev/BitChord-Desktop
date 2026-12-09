@@ -1,0 +1,567 @@
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::header::{RANGE, USER_AGENT};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use symphonia::core::codecs::{
+    CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_PCM_ALAW, CODEC_TYPE_PCM_F32BE,
+    CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE, CODEC_TYPE_PCM_MULAW,
+    CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE,
+    CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_U8,
+};
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use url::Url;
+
+use crate::addons::matcher::{build_queries, MatchConfig, TrackMatcher};
+use crate::addons::{AddonClient, AddonQualityTier, ADDON_TIMEOUT_SECS};
+use crate::error::{CoreError, CoreResult};
+use crate::innertube::{InnerTubeClient, ResolvedInnerTubeStream};
+use crate::models::{AddonConfig, AddonStream, AddonTrack, AudioFormatInfo, Track};
+use crate::storage::Database;
+
+/// Stream transport kind derived from `AddonStream`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StreamTransport {
+    Progressive,
+    Hls,
+    Dash,
+}
+
+impl AddonStream {
+    /// Returns true if the stream is DRM-encrypted and MUST be rejected.
+    pub fn is_encrypted(&self) -> bool {
+        let Some(val) = &self.encrypted else {
+            return false;
+        };
+        match val {
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+            Value::String(s) => {
+                let lower = s.trim().to_ascii_lowercase();
+                !matches!(lower.as_str(), "" | "false" | "none" | "0" | "no")
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns true if `url` is a valid HTTP(S) URL and no fatal error is present.
+    pub fn is_valid_playable(&self) -> bool {
+        if self.is_encrypted() {
+            return false;
+        }
+        let trimmed = self.url.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        Url::parse(trimmed)
+            .map(|u| matches!(u.scheme(), "http" | "https"))
+            .unwrap_or(false)
+    }
+
+    /// Detects stream transport (`Progressive`, `Hls`, or `Dash`).
+    pub fn transport(&self) -> StreamTransport {
+        for field in [
+            self.manifest.as_deref(),
+            self.media_type.as_deref(),
+            self.mime_type.as_deref(),
+            Some(self.format.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let lower = field.trim().to_ascii_lowercase();
+            if lower.contains("hls")
+                || lower.contains("m3u8")
+                || lower.contains("mpegurl")
+            {
+                return StreamTransport::Hls;
+            }
+            if lower.contains("dash") || lower.contains("mpd") {
+                return StreamTransport::Dash;
+            }
+        }
+        StreamTransport::Progressive
+    }
+
+    /// Normalizes sample rate into Hz (multiplying kHz values `< 1000` by `1000`).
+    pub fn normalized_sample_rate_hz(&self) -> Option<u32> {
+        if let Some(sr) = self.sample_rate.filter(|v| *v > 0.0) {
+            return Some(if sr < 1000.0 {
+                (sr * 1000.0).round() as u32
+            } else {
+                sr.round() as u32
+            });
+        }
+        extract_khz_from_text(&self.quality_text_combined())
+    }
+
+    /// Normalizes bit depth (`8..=32`).
+    pub fn normalized_bit_depth(&self) -> Option<u8> {
+        if let Some(bd) = self.bit_depth.filter(|v| (8.0..=32.0).contains(v)) {
+            return Some(bd.round() as u8);
+        }
+        extract_bit_depth_from_text(&self.quality_text_combined())
+    }
+
+    /// Normalizes bitrate into kbps (dividing bps values `> 3000` by `1000`).
+    pub fn normalized_bitrate_kbps(&self) -> Option<u32> {
+        if let Some(br) = self.bitrate.filter(|v| *v > 0.0) {
+            return Some(if br > 3000.0 {
+                (br / 1000.0).round() as u32
+            } else {
+                br.round() as u32
+            });
+        }
+        extract_kbps_from_text(&self.quality_text_combined())
+    }
+
+    fn quality_text_combined(&self) -> String {
+        format!(
+            "{} {} {} {}",
+            self.quality, self.stream_quality, self.audio_quality, self.format
+        )
+    }
+
+    /// Builds an `AudioFormatInfo` summary from claimed add-on stream metadata.
+    pub fn to_audio_format_info(&self, source_name: &str) -> AudioFormatInfo {
+        let codec = self
+            .codec
+            .as_deref()
+            .or(self.file_codec.as_deref())
+            .or(self.container.as_deref())
+            .or(if !self.format.is_empty() {
+                Some(self.format.as_str())
+            } else {
+                None
+            })
+            .unwrap_or("unknown")
+            .to_ascii_lowercase();
+
+        let sample_rate_hz = self.normalized_sample_rate_hz();
+        let bit_depth = self.normalized_bit_depth();
+        let bitrate_kbps = self.normalized_bitrate_kbps();
+        let is_lossless = matches!(codec.as_str(), "flac" | "alac" | "pcm" | "wav");
+        let is_hi_res = is_lossless
+            && (bit_depth.is_some_and(|b| b > 16) || sample_rate_hz.is_some_and(|sr| sr > 48_000));
+
+        AudioFormatInfo {
+            codec,
+            sample_rate_hz,
+            bit_depth,
+            bitrate_kbps,
+            channels: Some(2),
+            source_name: source_name.to_string(),
+            is_lossless,
+            is_hi_res,
+        }
+    }
+}
+
+fn extract_khz_from_text(text: &str) -> Option<u32> {
+    let lower = text.to_ascii_lowercase();
+    let idx = lower.find("khz")?;
+    let prefix = lower[..idx].trim_end();
+    let num_str: String = prefix
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let khz: f64 = num_str.parse().ok()?;
+    if khz > 0.0 && khz < 1000.0 {
+        Some((khz * 1000.0).round() as u32)
+    } else {
+        None
+    }
+}
+
+fn extract_bit_depth_from_text(text: &str) -> Option<u8> {
+    let lower = text.to_ascii_lowercase();
+    let idx = lower.find("bit")?;
+    let prefix = lower[..idx].trim_end_matches([' ', '-']);
+    let num_str: String = prefix
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let bits: u8 = num_str.parse().ok()?;
+    if (8..=32).contains(&bits) {
+        Some(bits)
+    } else {
+        None
+    }
+}
+
+fn extract_kbps_from_text(text: &str) -> Option<u32> {
+    let lower = text.to_ascii_lowercase();
+    let idx = lower.find("kbps")?;
+    let prefix = lower[..idx].trim_end();
+    let num_str: String = prefix
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let kbps: u32 = num_str.parse().ok()?;
+    if (32..=9999).contains(&kbps) {
+        Some(kbps)
+    } else {
+        None
+    }
+}
+
+/// Probes raw audio container header bytes with `symphonia` to verify genuine lossless audio.
+pub fn verify_lossless_header(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    source_name: &str,
+) -> CoreResult<AudioFormatInfo> {
+    let cursor = Cursor::new(bytes.to_vec());
+    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = ext_hint.filter(|e| !e.trim().is_empty()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| CoreError::AudioDecode(format!("Symphonia header probe failed: {e}")))?;
+
+    let track = probed
+        .format
+        .default_track()
+        .ok_or_else(|| CoreError::AudioDecode("No audio track found in probed stream".to_string()))?;
+
+    let params = &track.codec_params;
+    let (codec_name, is_lossless) = match params.codec {
+        CODEC_TYPE_FLAC => ("flac", true),
+        CODEC_TYPE_ALAC => ("alac", true),
+        CODEC_TYPE_PCM_S16LE
+        | CODEC_TYPE_PCM_S16BE
+        | CODEC_TYPE_PCM_S24LE
+        | CODEC_TYPE_PCM_S24BE
+        | CODEC_TYPE_PCM_S32LE
+        | CODEC_TYPE_PCM_S32BE
+        | CODEC_TYPE_PCM_F32LE
+        | CODEC_TYPE_PCM_F32BE
+        | CODEC_TYPE_PCM_F64LE
+        | CODEC_TYPE_PCM_F64BE
+        | CODEC_TYPE_PCM_U8
+        | CODEC_TYPE_PCM_ALAW
+        | CODEC_TYPE_PCM_MULAW => ("pcm", true),
+        _ => ("lossy", false),
+    };
+
+    if !is_lossless {
+        return Err(CoreError::Addon(format!(
+            "checkValidLossless rejected non-lossless codec {:?}",
+            params.codec
+        )));
+    }
+
+    let sample_rate_hz = params.sample_rate;
+    let bit_depth = params.bits_per_sample.map(|b| b as u8);
+    let channels = params.channels.map(|c| c.count() as u8);
+    let is_hi_res = bit_depth.is_some_and(|b| b > 16) || sample_rate_hz.is_some_and(|sr| sr > 48_000);
+
+    Ok(AudioFormatInfo {
+        codec: codec_name.to_string(),
+        sample_rate_hz,
+        bit_depth,
+        bitrate_kbps: None,
+        channels,
+        source_name: source_name.to_string(),
+        is_lossless: true,
+        is_hi_res,
+    })
+}
+
+/// Final resolved audio source ready for playback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ResolvedSource {
+    Addon {
+        addon_id: String,
+        addon_name: String,
+        matched_track: AddonTrack,
+        stream_url: String,
+        transport: StreamTransport,
+        audio_format: AudioFormatInfo,
+        headers: HashMap<String, String>,
+    },
+    InnerTube(ResolvedInnerTubeStream),
+}
+
+/// Resolves playable audio by querying installed add-ons in priority order,
+/// falling back automatically to YouTube Music (`InnerTubeClient`) on miss or failure.
+pub struct SourceResolver {
+    db: Arc<Database>,
+    innertube: InnerTubeClient,
+    probe_http: reqwest::Client,
+    match_config: MatchConfig,
+}
+
+impl SourceResolver {
+    pub fn new(db: Arc<Database>, innertube: InnerTubeClient) -> CoreResult<Self> {
+        let probe_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(ADDON_TIMEOUT_SECS))
+            .build()?;
+        Ok(Self {
+            db,
+            innertube,
+            probe_http,
+            match_config: MatchConfig::default(),
+        })
+    }
+
+    /// Resolves a track through enabled add-ons in priority order, with automatic InnerTube fallback.
+    pub async fn resolve_track(
+        &self,
+        track: &Track,
+        output_supports_lossless: bool,
+    ) -> CoreResult<ResolvedSource> {
+        let enabled_addons = self.db.list_enabled_addons().unwrap_or_default();
+
+        for addon in enabled_addons {
+            if addon.capabilities.check_valid_lossless && !output_supports_lossless {
+                tracing::debug!(
+                    addon_id = %addon.id,
+                    "Skipping checkValidLossless add-on because output device is not lossless"
+                );
+                continue;
+            }
+
+            match self.try_addon(&addon, track).await {
+                Ok(Some(resolved)) => return Ok(resolved),
+                Ok(None) => {
+                    tracing::debug!(addon_id = %addon.id, title = %track.title, "Add-on returned no matching candidate");
+                }
+                Err(err) => {
+                    tracing::warn!(addon_id = %addon.id, %err, "Add-on failed; continuing to next source");
+                }
+            }
+        }
+
+        // Seamless automatic fallback to YouTube Music InnerTube
+        let yt_stream = self
+            .innertube
+            .resolve_stream_detailed(&track.video_id)
+            .await?;
+        Ok(ResolvedSource::InnerTube(yt_stream))
+    }
+
+    async fn try_addon(
+        &self,
+        addon: &AddonConfig,
+        target: &Track,
+    ) -> CoreResult<Option<ResolvedSource>> {
+        let client = AddonClient::new(&addon.base_url)?;
+        let queries = build_queries(&target.title, &target.artist);
+        if queries.is_empty() {
+            return Ok(None);
+        }
+
+        let mut extra_params = Vec::new();
+        if let Some(q) = addon.picked_quality.as_deref() {
+            extra_params.push(("quality".to_string(), q.to_string()));
+        } else if let Ok(manifest) = client.identify().await {
+            extra_params = manifest.settings_for_tier(
+                AddonQualityTier::Lossless,
+                addon.picked_quality.as_deref(),
+                false,
+            );
+        }
+
+        let mut best_match: Option<(AddonTrack, i32)> = None;
+        for q in &queries {
+            let candidates = client
+                .search_with_params(q, Some(&target.title), Some(&target.artist), &extra_params)
+                .await?;
+            if let Some((idx, score)) =
+                TrackMatcher::pick_best(target, &candidates, &self.match_config)
+            {
+                if best_match.as_ref().is_none_or(|(_, s)| score > *s) {
+                    best_match = Some((candidates[idx].clone(), score));
+                }
+                // Strong match — no need to run fallback query
+                if score >= 140 {
+                    break;
+                }
+            }
+        }
+
+        let Some((matched, _score)) = best_match else {
+            return Ok(None);
+        };
+
+        // Resolve stream URL (short-circuit if search row already provides valid streamURL)
+        let stream_desc = if let Some(direct_url) = matched
+            .stream_url
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+        {
+            AddonStream {
+                url: direct_url.to_string(),
+                format: matched.format.clone(),
+                quality: matched.audio_quality.clone(),
+                stream_quality: String::new(),
+                audio_quality: matched.audio_quality.clone(),
+                codec: None,
+                file_codec: None,
+                container: None,
+                container_format: None,
+                manifest: None,
+                media_type: None,
+                mime_type: None,
+                encrypted: None,
+                sample_rate: None,
+                bit_depth: None,
+                bitrate: None,
+                audio_mode: matched.audio_mode.clone(),
+                audio_modes: matched.audio_modes.clone(),
+                error: None,
+            }
+        } else {
+            match client.stream_with_params(&matched.id, &extra_params).await? {
+                Some(s) => s,
+                None => return Ok(None),
+            }
+        };
+
+        if !stream_desc.is_valid_playable() {
+            return Ok(None);
+        }
+
+        let transport = stream_desc.transport();
+        let mut audio_format = stream_desc.to_audio_format_info(&addon.name);
+
+        if addon.capabilities.check_valid_lossless {
+            if transport != StreamTransport::Progressive {
+                return Ok(None);
+            }
+            let header_bytes = self.fetch_header_bytes(&stream_desc.url).await?;
+            let ext_hint = if !stream_desc.format.is_empty() {
+                Some(stream_desc.format.as_str())
+            } else {
+                None
+            };
+            audio_format = verify_lossless_header(&header_bytes, ext_hint, &addon.name)?;
+        }
+
+        Ok(Some(ResolvedSource::Addon {
+            addon_id: addon.id.clone(),
+            addon_name: addon.name.clone(),
+            matched_track: matched,
+            stream_url: stream_desc.url,
+            transport,
+            audio_format,
+            headers: HashMap::new(),
+        }))
+    }
+
+    async fn fetch_header_bytes(&self, url: &str) -> CoreResult<Vec<u8>> {
+        let resp = self
+            .probe_http
+            .get(url)
+            .header(USER_AGENT, concat!("BitChord/v", env!("CARGO_PKG_VERSION")))
+            .header(RANGE, "bytes=0-65535")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(CoreError::Addon(format!(
+                "Lossless header probe failed with HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn test_addon_stream_normalization_and_drm_rejection() {
+        let drm_stream = AddonStream {
+            url: "https://cdn.example.com/track.flac".to_string(),
+            format: "flac".to_string(),
+            quality: "24-bit / 96 kHz".to_string(),
+            stream_quality: String::new(),
+            audio_quality: "HI_RES_LOSSLESS".to_string(),
+            codec: Some("flac".to_string()),
+            file_codec: None,
+            container: Some("flac".to_string()),
+            container_format: None,
+            manifest: Some("none".to_string()),
+            media_type: None,
+            mime_type: Some("audio/flac".to_string()),
+            encrypted: Some(json!(true)),
+            sample_rate: Some(96.0),
+            bit_depth: None,
+            bitrate: Some(1411000.0),
+            audio_mode: None,
+            audio_modes: vec![],
+            error: None,
+        };
+
+        assert!(drm_stream.is_encrypted());
+        assert!(!drm_stream.is_valid_playable());
+        assert_eq!(drm_stream.normalized_sample_rate_hz(), Some(96_000));
+        assert_eq!(drm_stream.normalized_bit_depth(), Some(24));
+        assert_eq!(drm_stream.normalized_bitrate_kbps(), Some(1411));
+        assert_eq!(drm_stream.transport(), StreamTransport::Progressive);
+    }
+
+    #[test]
+    fn test_addon_stream_transport_detection() {
+        let mut s = AddonStream {
+            url: "https://cdn.example.com/playlist.m3u8".to_string(),
+            format: "hls".to_string(),
+            quality: String::new(),
+            stream_quality: String::new(),
+            audio_quality: String::new(),
+            codec: None,
+            file_codec: None,
+            container: None,
+            container_format: None,
+            manifest: Some("application/vnd.apple.mpegurl".to_string()),
+            media_type: None,
+            mime_type: None,
+            encrypted: Some(json!("none")),
+            sample_rate: None,
+            bit_depth: None,
+            bitrate: None,
+            audio_mode: None,
+            audio_modes: vec![],
+            error: None,
+        };
+        assert!(!s.is_encrypted());
+        assert!(s.is_valid_playable());
+        assert_eq!(s.transport(), StreamTransport::Hls);
+
+        s.manifest = Some("application/dash+xml".to_string());
+        assert_eq!(s.transport(), StreamTransport::Dash);
+    }
+}
