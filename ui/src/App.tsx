@@ -23,6 +23,7 @@ import { useAppInfoQuery } from '@/hooks/useMusicQueries';
 import {
   isTauriRuntime,
   listenAudioFormatChanged,
+  listenDiscordRpcStatusChanged,
   listenPaletteChanged,
   listenPlaybackState,
   listenProgress,
@@ -103,6 +104,9 @@ export function App() {
         queryClient.invalidateQueries({ queryKey: ['library-albums'] });
         queryClient.invalidateQueries({ queryKey: ['library-artists'] });
         queryClient.invalidateQueries({ queryKey: ['playlist-tracks'] });
+      }),
+      listenDiscordRpcStatusChanged((status) => {
+        queryClient.setQueryData(['discord-rpc-status'], status);
       }),
     ]).then((unlisteners) => {
       if (cancelled) {

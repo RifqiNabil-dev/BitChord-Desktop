@@ -24,3 +24,4 @@ sha1.workspace = true
 hex.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+discord-rich-presence = "0.2"

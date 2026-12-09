@@ -6,12 +6,16 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::error::CoreResult;
 use crate::models::{
-    AddonCapabilityFlags, AddonConfig, AddonResolutionMode, LyricDocument, LyricSyncType,
-    StoredAuthSession,
+    AddonCapabilityFlags, AddonConfig, AddonResolutionMode, DiscordRpcSettings, LyricDocument,
+    LyricSyncType, StoredAuthSession,
 };
 
 const CURRENT_SCHEMA_VERSION: i32 = 3;
 pub const SETTING_ADDON_RESOLUTION_MODE: &str = "addon_resolution_mode";
+pub const SETTING_DISCORD_RPC_ENABLED: &str = "discord_rpc_enabled";
+pub const SETTING_DISCORD_SHOW_LOSSLESS_BADGE: &str = "discord_show_lossless_badge";
+pub const SETTING_DISCORD_CLEAR_ON_PAUSE: &str = "discord_clear_on_pause";
+pub const SETTING_DISCORD_CLIENT_ID: &str = "discord_client_id";
 
 /// Thread-safe SQLite persistence layer backed by `rusqlite` (`bundled`).
 pub struct Database {
@@ -491,6 +495,65 @@ impl Database {
         self.set_setting(SETTING_ADDON_RESOLUTION_MODE, &json)
     }
 
+    /// Reads persisted `DiscordRpcSettings` from `app_settings` with safe defaults.
+    pub fn get_discord_rpc_settings(&self) -> CoreResult<DiscordRpcSettings> {
+        let defaults = DiscordRpcSettings::default();
+
+        let enabled = self
+            .get_setting(SETTING_DISCORD_RPC_ENABLED)?
+            .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
+            .unwrap_or(defaults.enabled);
+        let show_lossless_badge = self
+            .get_setting(SETTING_DISCORD_SHOW_LOSSLESS_BADGE)?
+            .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
+            .unwrap_or(defaults.show_lossless_badge);
+        let clear_on_pause = self
+            .get_setting(SETTING_DISCORD_CLEAR_ON_PAUSE)?
+            .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
+            .unwrap_or(defaults.clear_on_pause);
+        let client_id = self
+            .get_setting(SETTING_DISCORD_CLIENT_ID)?
+            .and_then(|raw| serde_json::from_str::<Option<String>>(&raw).ok())
+            .flatten();
+
+        Ok(DiscordRpcSettings {
+            enabled,
+            show_lossless_badge,
+            clear_on_pause,
+            client_id,
+        }
+        .normalized())
+    }
+
+    /// Persists `DiscordRpcSettings` to `app_settings` and returns the normalized settings.
+    pub fn set_discord_rpc_settings(
+        &self,
+        settings: &DiscordRpcSettings,
+    ) -> CoreResult<DiscordRpcSettings> {
+        let normalized = settings.normalized();
+        self.set_setting(
+            SETTING_DISCORD_RPC_ENABLED,
+            &serde_json::to_string(&normalized.enabled).unwrap_or_else(|_| "true".to_string()),
+        )?;
+        self.set_setting(
+            SETTING_DISCORD_SHOW_LOSSLESS_BADGE,
+            &serde_json::to_string(&normalized.show_lossless_badge)
+                .unwrap_or_else(|_| "true".to_string()),
+        )?;
+        self.set_setting(
+            SETTING_DISCORD_CLEAR_ON_PAUSE,
+            &serde_json::to_string(&normalized.clear_on_pause)
+                .unwrap_or_else(|_| "false".to_string()),
+        )?;
+        let client_id_json = serde_json::to_string(&normalized.client_id).map_err(|e| {
+            crate::error::CoreError::InvalidInput(format!(
+                "Failed to serialize discord_client_id: {e}"
+            ))
+        })?;
+        self.set_setting(SETTING_DISCORD_CLIENT_ID, &client_id_json)?;
+        Ok(normalized)
+    }
+
     /// Reads a non-expired `LyricDocument` from `lyrics_cache`.
     pub fn get_cached_lyrics(&self, cache_key: &str) -> CoreResult<Option<LyricDocument>> {
         let now = Utc::now().timestamp();
@@ -943,5 +1006,49 @@ mod tests {
 
         assert!(db.delete_auth_session("youtube_music").unwrap());
         assert!(db.get_auth_session("youtube_music").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_discord_rpc_settings_persistence() {
+        let db = Database::open_in_memory().unwrap();
+        let initial = db.get_discord_rpc_settings().unwrap();
+        assert!(initial.enabled);
+        assert!(initial.show_lossless_badge);
+        assert!(!initial.clear_on_pause);
+        assert!(initial.client_id.is_none());
+        assert_eq!(
+            initial.effective_client_id(),
+            crate::models::DEFAULT_DISCORD_CLIENT_ID
+        );
+
+        let updated = DiscordRpcSettings {
+            enabled: false,
+            show_lossless_badge: false,
+            clear_on_pause: true,
+            client_id: Some("  123456789012345678  ".to_string()),
+        };
+        let saved = db.set_discord_rpc_settings(&updated).unwrap();
+        assert!(!saved.enabled);
+        assert!(!saved.show_lossless_badge);
+        assert!(saved.clear_on_pause);
+        assert_eq!(saved.client_id.as_deref(), Some("123456789012345678"));
+        assert_eq!(saved.effective_client_id(), "123456789012345678");
+
+        let reloaded = db.get_discord_rpc_settings().unwrap();
+        assert_eq!(reloaded, saved);
+
+        // Resetting to empty or default client ID normalizes back to None.
+        let reset = DiscordRpcSettings {
+            enabled: true,
+            show_lossless_badge: true,
+            clear_on_pause: false,
+            client_id: Some("   ".to_string()),
+        };
+        let saved_reset = db.set_discord_rpc_settings(&reset).unwrap();
+        assert!(saved_reset.client_id.is_none());
+        assert_eq!(
+            saved_reset.effective_client_id(),
+            crate::models::DEFAULT_DISCORD_CLIENT_ID
+        );
     }
 }

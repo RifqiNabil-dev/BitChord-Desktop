@@ -798,3 +798,64 @@ pub struct StoredAuthSession {
     pub is_active: bool,
     pub updated_at: i64,
 }
+
+/// Official BitChord Discord Application Client ID (from upstream `BitChord`).
+pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1543679166967193620";
+
+/// Persisted Discord Rich Presence user settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordRpcSettings {
+    pub enabled: bool,
+    pub show_lossless_badge: bool,
+    pub clear_on_pause: bool,
+    pub client_id: Option<String>,
+}
+
+impl Default for DiscordRpcSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_lossless_badge: true,
+            clear_on_pause: false,
+            client_id: None,
+        }
+    }
+}
+
+impl DiscordRpcSettings {
+    /// Returns the active Discord Application Client ID (custom override or BitChord default).
+    pub fn effective_client_id(&self) -> &str {
+        self.client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_DISCORD_CLIENT_ID)
+    }
+
+    /// Returns a normalized copy where empty or whitespace-only `client_id` becomes `None`.
+    pub fn normalized(&self) -> Self {
+        let client_id = self
+            .client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != DEFAULT_DISCORD_CLIENT_ID)
+            .map(ToString::to_string);
+        Self {
+            enabled: self.enabled,
+            show_lossless_badge: self.show_lossless_badge,
+            clear_on_pause: self.clear_on_pause,
+            client_id,
+        }
+    }
+}
+
+/// Live connection state between BitChord and Discord Desktop IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiscordRpcStatus {
+    Connected,
+    #[default]
+    Disconnected,
+    Disabled,
+}

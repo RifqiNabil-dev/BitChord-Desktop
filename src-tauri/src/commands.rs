@@ -11,8 +11,9 @@ use bitchord_core::innertube::{
 };
 use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
-    AddonConfig, AddonResolutionMode, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState,
-    QueueTimeline, RepeatMode, Track, YouTubeAccountSummary, YouTubeAuthStatus,
+    AddonConfig, AddonResolutionMode, AudioFormatInfo, DiscordRpcSettings, DiscordRpcStatus,
+    LyricDocument, PaletteColors, PlaybackState, QueueTimeline, RepeatMode, Track,
+    YouTubeAccountSummary, YouTubeAuthStatus,
 };
 use bitchord_core::CORE_VERSION;
 
@@ -668,4 +669,27 @@ pub async fn set_track_liked(
         .set_track_liked(&video_id, liked)
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_discord_rpc_settings(
+    state: State<'_, AppState>,
+) -> Result<DiscordRpcSettings, IpcError> {
+    state.engine.get_discord_rpc_settings().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn update_discord_rpc_settings(
+    state: State<'_, AppState>,
+    settings: DiscordRpcSettings,
+) -> Result<DiscordRpcSettings, IpcError> {
+    state
+        .engine
+        .update_discord_rpc_settings(settings)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_discord_rpc_status(state: State<'_, AppState>) -> DiscordRpcStatus {
+    state.engine.get_discord_rpc_status()
 }

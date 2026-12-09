@@ -7,6 +7,8 @@ import {
   getAppInfo,
   getArtistDetail,
   getBrowseCategory,
+  getDiscordRpcSettings,
+  getDiscordRpcStatus,
   getExploreFeed,
   getHomeFeed,
   getLibraryAlbums,
@@ -32,7 +34,9 @@ import {
   setTrackLiked,
   switchYouTubeAccount,
   toggleAddon,
+  updateDiscordRpcSettings,
   type AddonResolutionMode,
+  type DiscordRpcSettings,
   type SearchFilter,
   type Track,
 } from '@/lib/tauri';
@@ -368,6 +372,37 @@ export function useToggleLikedTrackMutation() {
     onSettled: (_data, _err, vars) => {
       if (vars.signedIn) {
         qc.invalidateQueries({ queryKey: ['liked-songs'] });
+      }
+    },
+  });
+}
+
+export function useDiscordRpcSettingsQuery() {
+  return useQuery({
+    queryKey: ['discord-rpc-settings'],
+    queryFn: getDiscordRpcSettings,
+    staleTime: 60_000,
+  });
+}
+
+export function useDiscordRpcStatusQuery() {
+  return useQuery({
+    queryKey: ['discord-rpc-status'],
+    queryFn: getDiscordRpcStatus,
+    staleTime: 10_000,
+  });
+}
+
+export function useUpdateDiscordRpcSettingsMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (settings: DiscordRpcSettings) => updateDiscordRpcSettings(settings),
+    onSuccess: (saved) => {
+      qc.setQueryData(['discord-rpc-settings'], saved);
+      if (!saved.enabled) {
+        qc.setQueryData(['discord-rpc-status'], 'disabled');
+      } else {
+        qc.invalidateQueries({ queryKey: ['discord-rpc-status'] });
       }
     },
   });

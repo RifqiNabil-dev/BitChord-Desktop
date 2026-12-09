@@ -171,6 +171,17 @@ export interface PlayVideoIdResponse {
   audioFormat: AudioFormatInfo;
 }
 
+export const DEFAULT_DISCORD_CLIENT_ID = '1543679166967193620';
+
+export interface DiscordRpcSettings {
+  enabled: boolean;
+  showLosslessBadge: boolean;
+  clearOnPause: boolean;
+  clientId: string | null;
+}
+
+export type DiscordRpcStatus = 'connected' | 'disconnected' | 'disabled';
+
 export interface AddonCapabilityFlags {
   allowDownloads: boolean;
   checkValidLossless: boolean;
@@ -749,6 +760,39 @@ export async function setTrackLiked(videoId: string, liked: boolean): Promise<vo
   return invoke<void>('set_track_liked', { videoId, liked });
 }
 
+let previewDiscordSettings: DiscordRpcSettings = {
+  enabled: true,
+  showLosslessBadge: true,
+  clearOnPause: false,
+  clientId: null,
+};
+
+export async function getDiscordRpcSettings(): Promise<DiscordRpcSettings> {
+  if (!isTauriRuntime()) return { ...previewDiscordSettings };
+  return invoke<DiscordRpcSettings>('get_discord_rpc_settings');
+}
+
+export async function updateDiscordRpcSettings(
+  settings: DiscordRpcSettings,
+): Promise<DiscordRpcSettings> {
+  if (!isTauriRuntime()) {
+    const trimmed = settings.clientId?.trim() ?? '';
+    previewDiscordSettings = {
+      ...settings,
+      clientId: trimmed && trimmed !== DEFAULT_DISCORD_CLIENT_ID ? trimmed : null,
+    };
+    return { ...previewDiscordSettings };
+  }
+  return invoke<DiscordRpcSettings>('update_discord_rpc_settings', { settings });
+}
+
+export async function getDiscordRpcStatus(): Promise<DiscordRpcStatus> {
+  if (!isTauriRuntime()) {
+    return previewDiscordSettings.enabled ? 'disconnected' : 'disabled';
+  }
+  return invoke<DiscordRpcStatus>('get_discord_rpc_status');
+}
+
 /* ── Tauri Event Listeners ────────────────────────────────────────────────── */
 
 export async function listenPlaybackState(
@@ -798,4 +842,11 @@ export async function listenYouTubeAuthChanged(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<YouTubeAuthStatus>('auth://youtube-changed', (e) => handler(e.payload));
+}
+
+export async function listenDiscordRpcStatusChanged(
+  handler: (status: DiscordRpcStatus) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<DiscordRpcStatus>('discord://status-changed', (e) => handler(e.payload));
 }

@@ -4,6 +4,7 @@
 
 pub mod addons;
 pub mod audio;
+pub mod discord;
 pub mod engine;
 pub mod error;
 pub mod innertube;

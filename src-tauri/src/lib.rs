@@ -106,6 +106,9 @@ fn spawn_event_bridge(
                     EngineEvent::YouTubeAuthChanged(payload) => {
                         let _ = app_for_events.emit("auth://youtube-changed", payload);
                     }
+                    EngineEvent::DiscordStatusChanged(payload) => {
+                        let _ = app_for_events.emit("discord://status-changed", payload);
+                    }
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::debug!(skipped, "Event bridge lagged behind EngineEvent channel");
@@ -159,6 +162,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 }
             }
             "quit" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.engine.shutdown_discord_rpc();
+                }
                 app.exit(0);
             }
             _ => {}
@@ -400,6 +406,9 @@ pub fn run() {
             commands::set_addon_resolution_mode,
             commands::upgrade_current_track_to_lossless,
             commands::switch_current_track_to_youtube,
+            commands::get_discord_rpc_settings,
+            commands::update_discord_rpc_settings,
+            commands::get_discord_rpc_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BitChord Desktop");

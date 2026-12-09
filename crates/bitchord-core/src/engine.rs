@@ -6,13 +6,14 @@ use tokio::sync::broadcast;
 
 use crate::addons::{AddonManager, ResolvedSource, SourceResolver};
 use crate::audio::{AudioEngine, AudioPipelineEvent, AudioSourceSpec};
+use crate::discord::DiscordRpcManager;
 use crate::error::{CoreError, CoreResult};
 use crate::innertube::{extract_sapisid, CatalogItem, InnerTubeAuth, InnerTubeClient};
 use crate::lyrics::{LyricsManager, LyricsQuery};
 use crate::models::{
-    AddonConfig, AddonResolutionMode, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState,
-    PlaybackStatus, QueueTier, QueueTimeline, RepeatMode, StoredAuthSession, Track,
-    YouTubeAccountSummary, YouTubeAuthStatus,
+    AddonConfig, AddonResolutionMode, AudioFormatInfo, DiscordRpcSettings, DiscordRpcStatus,
+    LyricDocument, PaletteColors, PlaybackState, PlaybackStatus, QueueTier, QueueTimeline,
+    RepeatMode, StoredAuthSession, Track, YouTubeAccountSummary, YouTubeAuthStatus,
 };
 use crate::palette::extract_palette_from_url;
 use crate::storage::Database;
@@ -31,6 +32,7 @@ pub enum EngineEvent {
     PaletteChanged(Option<PaletteColors>),
     QueueChanged(QueueTimeline),
     YouTubeAuthChanged(YouTubeAuthStatus),
+    DiscordStatusChanged(DiscordRpcStatus),
 }
 
 fn derive_youtube_account_id(
@@ -60,6 +62,7 @@ pub struct PlayerEngine {
     pub source_resolver: SourceResolver,
     pub audio: AudioEngine,
     pub lyrics: LyricsManager,
+    pub discord: Arc<DiscordRpcManager>,
     pub queue: Arc<RwLock<QueueTimeline>>,
     events: broadcast::Sender<EngineEvent>,
 }
@@ -97,9 +100,19 @@ impl PlayerEngine {
         let queue = Arc::new(RwLock::new(QueueTimeline::new()));
         let (events, _) = broadcast::channel(64);
 
+        let initial_discord_settings = db.get_discord_rpc_settings().unwrap_or_default();
+        let events_for_discord = events.clone();
+        let discord = Arc::new(DiscordRpcManager::new(
+            initial_discord_settings,
+            Arc::new(move |status| {
+                let _ = events_for_discord.send(EngineEvent::DiscordStatusChanged(status));
+            }),
+        ));
+
         // Bridge real-time decoder/Dual-Deck transitions to EngineEvent broadcast & QueueTimeline.
         let events_cb = events.clone();
         let queue_cb = Arc::clone(&queue);
+        let discord_cb = Arc::clone(&discord);
         audio.set_event_callback(move |ev| match ev {
             AudioPipelineEvent::TrackPromoted { track, format } => {
                 let snapshot = if let Ok(mut q) = queue_cb.write() {
@@ -108,6 +121,17 @@ impl PlayerEngine {
                 } else {
                     None
                 };
+                let promoted_state = PlaybackState {
+                    status: PlaybackStatus::Playing,
+                    current_track: Some(track.clone()),
+                    position_ms: 0,
+                    duration_ms: track.duration_ms.unwrap_or(0),
+                    volume: 1.0,
+                    muted: false,
+                    crossfade_seconds: 0.0,
+                    audio_format: Some(format.clone()),
+                };
+                discord_cb.update_playback(promoted_state);
                 let _ = events_cb.send(EngineEvent::TrackChanged(Some(track)));
                 let _ = events_cb.send(EngineEvent::AudioFormatChanged(Some(format)));
                 if let Some(q) = snapshot {
@@ -115,6 +139,7 @@ impl PlayerEngine {
                 }
             }
             AudioPipelineEvent::TrackReplayed(state) => {
+                discord_cb.notify_seek(state.clone());
                 let _ = events_cb.send(EngineEvent::Progress {
                     position_ms: 0,
                     duration_ms: state.duration_ms,
@@ -122,6 +147,7 @@ impl PlayerEngine {
                 let _ = events_cb.send(EngineEvent::StateChanged(state));
             }
             AudioPipelineEvent::TrackEnded(state) => {
+                discord_cb.update_playback(state.clone());
                 let _ = events_cb.send(EngineEvent::Progress {
                     position_ms: 0,
                     duration_ms: state.duration_ms,
@@ -130,6 +156,7 @@ impl PlayerEngine {
             }
             AudioPipelineEvent::Error { message, state } => {
                 tracing::warn!(%message, "Audio pipeline reported playback error");
+                discord_cb.update_playback(state.clone());
                 let _ = events_cb.send(EngineEvent::StateChanged(state));
             }
         });
@@ -141,6 +168,7 @@ impl PlayerEngine {
             source_resolver,
             audio,
             lyrics,
+            discord,
             queue,
             events,
         })
@@ -156,36 +184,76 @@ impl PlayerEngine {
 
     pub fn play(&self) -> PlaybackState {
         let state = self.audio.play();
+        self.discord.notify_seek(state.clone());
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
         state
     }
 
     pub fn pause(&self) -> PlaybackState {
         let state = self.audio.pause();
+        self.discord.update_playback(state.clone());
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
         state
     }
 
     pub fn stop(&self) -> PlaybackState {
         let state = self.audio.stop();
+        self.discord.update_playback(state.clone());
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
         state
     }
 
     pub fn toggle_playback(&self) -> PlaybackState {
         let state = self.audio.toggle_playback();
+        if state.status == PlaybackStatus::Playing {
+            self.discord.notify_seek(state.clone());
+        } else {
+            self.discord.update_playback(state.clone());
+        }
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
         state
     }
 
     pub fn seek_to(&self, position_ms: u64) -> CoreResult<PlaybackState> {
         let state = self.audio.seek_to(position_ms)?;
+        self.discord.notify_seek(state.clone());
         let _ = self.events.send(EngineEvent::Progress {
             position_ms: state.position_ms,
             duration_ms: state.duration_ms,
         });
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
         Ok(state)
+    }
+
+    /// Returns persisted Discord Rich Presence settings.
+    pub fn get_discord_rpc_settings(&self) -> CoreResult<DiscordRpcSettings> {
+        self.db.get_discord_rpc_settings()
+    }
+
+    /// Saves Discord Rich Presence settings to SQLite and applies them live.
+    pub fn update_discord_rpc_settings(
+        &self,
+        settings: DiscordRpcSettings,
+    ) -> CoreResult<DiscordRpcSettings> {
+        let saved = self.db.set_discord_rpc_settings(&settings)?;
+        self.discord.update_settings(saved.clone());
+        if saved.enabled {
+            let current = self.audio.playback_state();
+            if current.current_track.is_some() {
+                self.discord.notify_seek(current);
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Returns the live Discord Desktop IPC connection status.
+    pub fn get_discord_rpc_status(&self) -> DiscordRpcStatus {
+        self.discord.status()
+    }
+
+    /// Clears any active Discord Rich Presence activity and closes IPC cleanly.
+    pub fn shutdown_discord_rpc(&self) {
+        self.discord.shutdown();
     }
 
     pub fn set_volume(&self, volume: f32) -> PlaybackState {
@@ -353,6 +421,7 @@ impl PlayerEngine {
         };
 
         let state = self.audio.playback_state();
+        self.discord.notify_seek(state.clone());
         let _ = self
             .events
             .send(EngineEvent::AudioFormatChanged(Some(format_info.clone())));
@@ -619,6 +688,7 @@ impl PlayerEngine {
         }
 
         let state = self.audio.playback_state();
+        self.discord.notify_seek(state.clone());
         let _ = self
             .events
             .send(EngineEvent::AudioFormatChanged(Some(format_info.clone())));
@@ -678,6 +748,7 @@ impl PlayerEngine {
         }
 
         let state = self.audio.playback_state();
+        self.discord.notify_seek(state.clone());
         let _ = self
             .events
             .send(EngineEvent::AudioFormatChanged(Some(format_info.clone())));

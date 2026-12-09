@@ -1,13 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Check,
   ChevronDown,
+  Gamepad2,
   Loader2,
   LogIn,
   LogOut,
   Monitor,
   Moon,
   Puzzle,
+  RotateCcw,
   Sliders,
   Sparkles,
   Sun,
@@ -17,12 +19,20 @@ import {
 import {
   useAddonResolutionModeQuery,
   useAppInfoQuery,
+  useDiscordRpcSettingsQuery,
+  useDiscordRpcStatusQuery,
   useSetAddonResolutionModeMutation,
+  useUpdateDiscordRpcSettingsMutation,
   useYouTubeAccountsQuery,
   useYouTubeAuthMutations,
   useYouTubeAuthQuery,
 } from '@/hooks/useMusicQueries';
-import { extractErrorMessage, type AddonResolutionMode } from '@/lib/tauri';
+import {
+  DEFAULT_DISCORD_CLIENT_ID,
+  extractErrorMessage,
+  type AddonResolutionMode,
+  type DiscordRpcSettings,
+} from '@/lib/tauri';
 import { usePlayerStore, type ThemeMode } from '@/stores/usePlayerStore';
 
 const THEME_OPTIONS: Array<{ id: ThemeMode; label: string; icon: typeof Moon }> = [
@@ -65,8 +75,54 @@ export function SettingsView() {
   const { signIn, switchAccount, removeAccount, signOut } = useYouTubeAuthMutations();
   const { data: resolutionMode = 'beforePlay' } = useAddonResolutionModeQuery();
   const setResolutionModeMutation = useSetAddonResolutionModeMutation();
+  const { data: discordSettings } = useDiscordRpcSettingsQuery();
+  const { data: discordStatus = 'disconnected' } = useDiscordRpcStatusQuery();
+  const updateDiscordMutation = useUpdateDiscordRpcSettingsMutation();
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [clientIdDraft, setClientIdDraft] = useState('');
   const signedIn = Boolean(authStatus?.signedIn);
+
+  const effectiveDiscordSettings: DiscordRpcSettings = discordSettings ?? {
+    enabled: true,
+    showLosslessBadge: true,
+    clearOnPause: false,
+    clientId: null,
+  };
+
+  useEffect(() => {
+    setClientIdDraft(discordSettings?.clientId ?? '');
+  }, [discordSettings?.clientId]);
+
+  const saveDiscordSettings = (patch: Partial<DiscordRpcSettings>) => {
+    updateDiscordMutation.mutate({
+      ...effectiveDiscordSettings,
+      ...patch,
+    });
+  };
+
+  const trimmedDraft = clientIdDraft.trim();
+  const currentSavedClientId = effectiveDiscordSettings.clientId ?? '';
+  const clientIdDirty = trimmedDraft !== currentSavedClientId;
+
+  const effectiveStatus = effectiveDiscordSettings.enabled ? discordStatus : 'disabled';
+  const discordStatusMeta =
+    effectiveStatus === 'connected'
+      ? {
+          label: 'Connected to Discord Desktop',
+          dotClass: 'bg-[#30d158]',
+          badgeClass: 'bg-[#30d158]/15 text-[#30d158]',
+        }
+      : effectiveStatus === 'disabled'
+        ? {
+            label: 'Disabled',
+            dotClass: 'bg-[var(--systemTertiary)]',
+            badgeClass: 'bg-[var(--systemQuaternary)] text-[var(--systemSecondary)]',
+          }
+        : {
+            label: 'Discord not detected',
+            dotClass: 'bg-[#ff9f0a]',
+            badgeClass: 'bg-[#ff9f0a]/15 text-[#ff9f0a]',
+          };
 
   return (
     <div className="mx-[var(--body-gutter)] max-w-2xl space-y-8 pt-4">
@@ -283,6 +339,191 @@ export function SettingsView() {
               className="h-1.5 flex-1 cursor-pointer accent-[var(--keyColor)]"
             />
             <span className="tabular-nums text-[11px] text-[var(--systemTertiary)]">12s</span>
+          </div>
+        </div>
+      </section>
+
+      {/* Appearance */}
+      <section className="space-y-3">
+        <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+          Integrations
+        </div>
+        <div className="divide-y divide-[var(--labelDivider)] rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]">
+          {/* Header + Main Toggle + Live Status */}
+          <div className="flex items-start justify-between gap-4 p-5">
+            <div className="flex items-start gap-3">
+              <Gamepad2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                    Discord Rich Presence
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${discordStatusMeta.badgeClass}`}
+                  >
+                    <span className={`size-1.5 rounded-full ${discordStatusMeta.dotClass}`} />
+                    <span>{discordStatusMeta.label}</span>
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                  Enable Discord Rich Presence natively over Discord Desktop IPC without any browser
+                  extension.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={effectiveDiscordSettings.enabled}
+              aria-label="Enable Discord Rich Presence"
+              disabled={updateDiscordMutation.isPending}
+              onClick={() => saveDiscordSettings({ enabled: !effectiveDiscordSettings.enabled })}
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:opacity-50 ${
+                effectiveDiscordSettings.enabled
+                  ? 'bg-[var(--keyColor)]'
+                  : 'bg-[var(--systemQuaternary)]'
+              }`}
+            >
+              <span
+                className={`inline-block size-5 transform rounded-full bg-white shadow transition-transform ${
+                  effectiveDiscordSettings.enabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+
+          {/* Show Hi-Res / Lossless quality toggle */}
+          <div className="flex items-center justify-between gap-4 px-5 py-3.5">
+            <div>
+              <div className="text-[13px] font-semibold text-[var(--systemPrimary)]">
+                Show Hi-Res / Lossless quality in status
+              </div>
+              <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
+                Display audio format (e.g. FLAC 24-bit/96kHz • BitChord) on cover art hover when
+                playing lossless audio.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={effectiveDiscordSettings.showLosslessBadge}
+              aria-label="Show Hi-Res / Lossless quality in status"
+              disabled={!effectiveDiscordSettings.enabled || updateDiscordMutation.isPending}
+              onClick={() =>
+                saveDiscordSettings({
+                  showLosslessBadge: !effectiveDiscordSettings.showLosslessBadge,
+                })
+              }
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                effectiveDiscordSettings.showLosslessBadge
+                  ? 'bg-[var(--keyColor)]'
+                  : 'bg-[var(--systemQuaternary)]'
+              }`}
+            >
+              <span
+                className={`inline-block size-5 transform rounded-full bg-white shadow transition-transform ${
+                  effectiveDiscordSettings.showLosslessBadge ? 'translate-x-5.5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+
+          {/* Clear presence when paused toggle */}
+          <div className="flex items-center justify-between gap-4 px-5 py-3.5">
+            <div>
+              <div className="text-[13px] font-semibold text-[var(--systemPrimary)]">
+                Clear presence when paused
+              </div>
+              <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
+                Remove your listening activity immediately on pause instead of showing a paused
+                status.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={effectiveDiscordSettings.clearOnPause}
+              aria-label="Clear presence when paused"
+              disabled={!effectiveDiscordSettings.enabled || updateDiscordMutation.isPending}
+              onClick={() =>
+                saveDiscordSettings({ clearOnPause: !effectiveDiscordSettings.clearOnPause })
+              }
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                effectiveDiscordSettings.clearOnPause
+                  ? 'bg-[var(--keyColor)]'
+                  : 'bg-[var(--systemQuaternary)]'
+              }`}
+            >
+              <span
+                className={`inline-block size-5 transform rounded-full bg-white shadow transition-transform ${
+                  effectiveDiscordSettings.clearOnPause ? 'translate-x-5.5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+
+          {/* Optional Custom Application Client ID */}
+          <div className="space-y-2.5 px-5 py-4">
+            <div>
+              <label
+                htmlFor="discord-client-id-input"
+                className="text-[13px] font-semibold text-[var(--systemPrimary)]"
+              >
+                Custom Application Client ID
+              </label>
+              <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
+                Optional Discord Developer Application ID. Leave empty to use BitChord&apos;s
+                default ({DEFAULT_DISCORD_CLIENT_ID}).
+              </p>
+            </div>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <input
+                id="discord-client-id-input"
+                type="text"
+                inputMode="numeric"
+                placeholder={DEFAULT_DISCORD_CLIENT_ID}
+                value={clientIdDraft}
+                disabled={updateDiscordMutation.isPending}
+                onChange={(e) => setClientIdDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && clientIdDirty) {
+                    saveDiscordSettings({ clientId: trimmedDraft || null });
+                  }
+                }}
+                className="min-w-0 flex-1 rounded-[10px] border border-[var(--labelDivider)] bg-black/15 px-3 py-2 font-mono text-[12.5px] text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] focus:border-[var(--keyColor)] focus:outline-none disabled:opacity-50"
+              />
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!clientIdDirty || updateDiscordMutation.isPending}
+                  onClick={() => saveDiscordSettings({ clientId: trimmedDraft || null })}
+                  className="rounded-full bg-[var(--button-pill-bg)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--button-pill-color)] transition-transform active:scale-95 disabled:opacity-45"
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    updateDiscordMutation.isPending ||
+                    (!effectiveDiscordSettings.clientId && !trimmedDraft)
+                  }
+                  onClick={() => {
+                    setClientIdDraft('');
+                    saveDiscordSettings({ clientId: null });
+                  }}
+                  title="Reset to default BitChord Client ID"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--labelDivider)] px-3 py-1.5 text-[12px] font-semibold text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)] disabled:opacity-45"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Reset</span>
+                </button>
+              </div>
+            </div>
+            {updateDiscordMutation.isError && (
+              <p className="text-[11px] text-[#ff6961]">
+                {extractErrorMessage(updateDiscordMutation.error)}
+              </p>
+            )}
           </div>
         </div>
       </section>
