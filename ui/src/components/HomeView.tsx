@@ -1,6 +1,7 @@
 import { useRef } from 'react';
 import { ChevronLeft, ChevronRight, Disc3, ListPlus, Play, RefreshCw, Search } from 'lucide-react';
 import { useHomeFeedQuery } from '@/hooks/useMusicQueries';
+import { sizedArtwork } from '@/lib/artwork';
 import type { HomeShelf, Track } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -54,8 +55,9 @@ function ShelfRow({ shelf }: { shelf: HomeShelf }) {
                 <div className="relative aspect-square w-full overflow-hidden rounded-[10px] bg-[var(--systemQuinary)] shadow-sm transition-transform duration-200 group-hover/card:-translate-y-0.5">
                   {track.thumbnailUrl ? (
                     <img
-                      src={track.thumbnailUrl}
+                      src={sizedArtwork(track.thumbnailUrl, 226) ?? track.thumbnailUrl}
                       alt={track.title}
+                      referrerPolicy="no-referrer"
                       loading="lazy"
                       className="h-full w-full object-cover transition-transform duration-300 group-hover/card:scale-[1.03]"
                     />

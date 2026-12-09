@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { LyricsView } from '@/components/LyricsView';
 import { QueueListView } from '@/components/RightSidePanel';
+import { highestArtwork } from '@/lib/artwork';
 import { formatAudioBadge, formatTimeMs, type BackdropTrio, type RgbColor } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -239,8 +240,9 @@ export function NowPlayingView() {
             >
               {track?.thumbnailUrl ? (
                 <img
-                  src={track.thumbnailUrl}
+                  src={highestArtwork(track.thumbnailUrl) ?? track.thumbnailUrl}
                   alt={track.title}
+                  referrerPolicy="no-referrer"
                   className="h-full w-full object-cover"
                 />
               ) : (

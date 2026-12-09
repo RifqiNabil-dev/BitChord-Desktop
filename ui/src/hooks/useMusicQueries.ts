@@ -1,8 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { usePlayerStore } from '@/stores/usePlayerStore';
 import {
   fetchLyrics,
   getAppInfo,
   getHomeFeed,
+  getMoodsAndGenres,
   installAddon,
   listAddons,
   removeAddon,
@@ -31,6 +33,15 @@ export function useHomeFeedQuery() {
   });
 }
 
+export function useMoodsAndGenresQuery() {
+  return useQuery({
+    queryKey: ['moods-and-genres'],
+    queryFn: getMoodsAndGenres,
+    staleTime: 15 * 60_000,
+    retry: 1,
+  });
+}
+
 export function useSearchTracksQuery(query: string, filter: SearchFilter) {
   const trimmed = query.trim();
   return useQuery({
@@ -43,14 +54,19 @@ export function useSearchTracksQuery(query: string, filter: SearchFilter) {
 }
 
 export function useTrackLyricsQuery(track: Track | null) {
+  const playbackDurationMs = usePlayerStore((s) => s.playback.durationMs);
+  const effectiveDurationMs =
+    (playbackDurationMs > 0 ? playbackDurationMs : null) ?? track?.durationMs ?? null;
+  const durationSecs = effectiveDurationMs ? Math.round(effectiveDurationMs / 1000) : 0;
+
   return useQuery({
-    queryKey: ['lyrics', track?.videoId, track?.title, track?.artist],
+    queryKey: ['lyrics', track?.videoId, track?.title, track?.artist, durationSecs],
     queryFn: () =>
       fetchLyrics({
         title: track!.title,
         artist: track!.artist,
         album: track!.albumName,
-        durationMs: track!.durationMs,
+        durationMs: effectiveDurationMs,
         videoId: track!.videoId,
       }),
     enabled: Boolean(track && track.title.trim().length > 0),

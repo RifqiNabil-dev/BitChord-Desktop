@@ -97,6 +97,50 @@ pub struct LyricsQuery {
     pub isrc: Option<String>,
 }
 
+/// Validates that a timed lyric document's timeline is consistent with the track's actual
+/// duration (rejecting mismatched versions/covers whose lyrics end far too early or too late).
+fn timeline_fits_duration(
+    kind: LyricsProviderKind,
+    doc: &LyricDocument,
+    duration_secs: Option<u64>,
+) -> bool {
+    // Video-ID native providers are bound directly to the exact YouTube Music track.
+    if matches!(
+        kind,
+        LyricsProviderKind::YouTubeMusic | LyricsProviderKind::YouTubeTranscript
+    ) {
+        return true;
+    }
+    if doc.sync_type == LyricSyncType::Plain {
+        return true;
+    }
+    let Some(dur_secs) = duration_secs.filter(|&d| d >= 30) else {
+        return true;
+    };
+    let last_ms = doc
+        .lines
+        .iter()
+        .filter_map(|l| l.end_ms.or(l.start_ms))
+        .max();
+    let Some(last_ms) = last_ms else {
+        return true;
+    };
+    let last_secs = last_ms / 1000;
+    // Reject if lyrics extend more than 12s past the end of the track.
+    if last_secs > dur_secs + 12 {
+        return false;
+    }
+    // For songs >= 90s, reject if timed lyrics end >75s early AND cover <80% of the track
+    // (catches shorter original-song lyrics returned for longer cover/live versions).
+    if dur_secs >= 90
+        && dur_secs.saturating_sub(last_secs) > 75
+        && (last_secs as f64) < (dur_secs as f64 * 0.80)
+    {
+        return false;
+    }
+    true
+}
+
 /// Selects the best winning candidate according to BitChord's race rules:
 /// 1. `WordSynced` > `LineSynced` > `Plain`
 /// 2. Within the same `LyricSyncType`, lower `LyricsProviderKind::priority_rank()` wins.
@@ -172,9 +216,9 @@ impl LyricsManager {
         let clean_artist = clean_artist_name(&query.artist).to_ascii_lowercase();
         let dur_bucket = query.duration_ms.map(|ms| ms / 1000).unwrap_or(0);
         if let Some(vid) = query.video_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            format!("v1:{vid}:{clean_title}:{clean_artist}")
+            format!("v3:{vid}:{clean_title}:{clean_artist}:{dur_bucket}")
         } else {
-            format!("v1:{clean_title}:{clean_artist}:{dur_bucket}")
+            format!("v3:{clean_title}:{clean_artist}:{dur_bucket}")
         }
     }
 
@@ -243,7 +287,13 @@ impl LyricsManager {
                     normalized.isrc = Some(isrc);
                 }
                 if let Some(doc) = ident.doc {
-                    candidates.push((LyricsProviderKind::BiniLyrics, doc));
+                    if timeline_fits_duration(
+                        LyricsProviderKind::BiniLyrics,
+                        &doc,
+                        normalized.duration_secs,
+                    ) {
+                        candidates.push((LyricsProviderKind::BiniLyrics, doc));
+                    }
                 }
             }
         }
@@ -386,13 +436,15 @@ impl LyricsManager {
                     remaining_word_capable -= 1;
                 }
                 if let Some(doc) = maybe_doc {
-                    let is_top_word = kind == LyricsProviderKind::LrcRed
-                        && doc.sync_type == LyricSyncType::WordSynced;
-                    candidates.push((kind, doc));
-                    // Short-circuit immediately when top-priority LRC_RED returns word-synced TTML.
-                    if is_top_word {
-                        join_set.abort_all();
-                        break;
+                    if timeline_fits_duration(kind, &doc, normalized.duration_secs) {
+                        let is_top_word = kind == LyricsProviderKind::LrcRed
+                            && doc.sync_type == LyricSyncType::WordSynced;
+                        candidates.push((kind, doc));
+                        // Short-circuit immediately when top-priority LRC_RED returns word-synced TTML.
+                        if is_top_word {
+                            join_set.abort_all();
+                            break;
+                        }
                     }
                 }
                 // If prefer_syllable_sync is disabled and we already have any synced result,

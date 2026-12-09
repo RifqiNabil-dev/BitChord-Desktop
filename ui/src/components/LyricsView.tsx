@@ -42,11 +42,13 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
 
   const lines = doc?.lines ?? [];
   const isSynced = doc?.syncType === 'wordSynced' || doc?.syncType === 'lineSynced';
+  // Slight +80ms visual lead while playing compensates for WASAPI output buffer latency.
+  const lyricClockMs = status === 'playing' ? positionMs + 80 : positionMs;
 
   const activeIndex = useMemo(() => {
-    if (!isSynced || lines.length === 0) return -1;
-    return findActiveLineIndex(lines, positionMs);
-  }, [isSynced, lines, positionMs]);
+    if (!isSynced || lines.length === 0 || status === 'stopped') return -1;
+    return findActiveLineIndex(lines, lyricClockMs);
+  }, [isSynced, lines, lyricClockMs, status]);
 
   // Interlude indicator when gap before next line is > 4 seconds and current line ended.
   const showInterlude = useMemo(() => {
@@ -54,8 +56,8 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
     const cur = lines[activeIndex];
     const next = lines[activeIndex + 1];
     if (!cur?.endMs || !next?.startMs) return false;
-    return positionMs > cur.endMs + 400 && next.startMs - positionMs > 1200;
-  }, [isSynced, activeIndex, lines, positionMs]);
+    return lyricClockMs > cur.endMs + 400 && next.startMs - lyricClockMs > 1200;
+  }, [isSynced, activeIndex, lines, lyricClockMs]);
 
   // Auto-scroll active line into center unless user manually scrolled.
   useEffect(() => {
@@ -134,8 +136,12 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
     return (
       <div className="flex h-full flex-col items-center justify-center px-6 text-center text-[var(--systemTertiary)]">
         <Mic2 className="mb-3 h-8 w-8 opacity-50" />
-        <div className="text-[14px] font-semibold text-[var(--systemSecondary)]">Lyrics Unavailable</div>
-        <div className="mt-1 text-[12px]">No synced or plain lyrics found for this track.</div>
+        <div className="text-[15px] font-semibold text-[var(--systemSecondary)]">
+          Lyrics not available
+        </div>
+        <div className="mt-1 text-[12px]">
+          No matching lyrics found across free lyric platforms for this track.
+        </div>
       </div>
     );
   }
@@ -204,11 +210,11 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
                       {line.syllables.map((syl, sIdx) => {
                         const span = Math.max(1, syl.endMs - syl.startMs);
                         const progress =
-                          positionMs <= syl.startMs
+                          lyricClockMs <= syl.startMs
                             ? 0
-                            : positionMs >= syl.endMs
+                            : lyricClockMs >= syl.endMs
                               ? 1
-                              : (positionMs - syl.startMs) / span;
+                              : (lyricClockMs - syl.startMs) / span;
                         const isSinging = progress > 0 && progress < 1;
                         return (
                           <span

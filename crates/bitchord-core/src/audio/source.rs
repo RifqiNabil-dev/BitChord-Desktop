@@ -88,7 +88,8 @@ impl HttpRangeMediaSource {
     ) -> CoreResult<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(15))
             .build()?;
 
         let mut headers = HeaderMap::new();
@@ -140,40 +141,67 @@ impl HttpRangeMediaSource {
         let headers = self.headers.clone();
 
         let (bytes, parsed_total) = self.rt_handle.block_on(async move {
-            let resp = http
-                .get(&url)
-                .headers(headers)
-                .header(RANGE, range_val)
-                .send()
-                .await
-                .map_err(|e| io::Error::other(format!("HTTP range request failed: {e}")))?;
-
-            if !resp.status().is_success() {
-                return Err(io::Error::other(format!(
-                    "HTTP range request returned status {}",
-                    resp.status()
-                )));
-            }
-
-            let total_from_header = resp
-                .headers()
-                .get("content-range")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.rsplit('/').next())
-                .and_then(|n| n.parse::<u64>().ok())
-                .or_else(|| {
-                    if resp.status().as_u16() == 200 {
-                        resp.content_length()
-                    } else {
-                        None
+            let mut last_err: Option<io::Error> = None;
+            for attempt in 0u32..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(200 * (1 << (attempt - 1)))).await;
+                }
+                let resp = match http
+                    .get(&url)
+                    .headers(headers.clone())
+                    .header(RANGE, range_val.as_str())
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = Some(io::Error::other(format!(
+                            "HTTP range request failed: {e}"
+                        )));
+                        continue;
                     }
-                });
+                };
 
-            let data = resp
-                .bytes()
-                .await
-                .map_err(|e| io::Error::other(format!("HTTP body read failed: {e}")))?;
-            Ok((data.to_vec(), total_from_header))
+                if resp.status().as_u16() == 416 {
+                    // Range Not Satisfiable = reached exact EOF.
+                    return Ok((Vec::new(), None));
+                }
+
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let err = io::Error::other(format!(
+                        "HTTP range request returned status {status}"
+                    ));
+                    if status.is_server_error() || status.as_u16() == 429 {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+
+                let total_from_header = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.rsplit('/').next())
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .or_else(|| {
+                        if resp.status().as_u16() == 200 {
+                            resp.content_length()
+                        } else {
+                            None
+                        }
+                    });
+
+                match resp.bytes().await {
+                    Ok(data) => return Ok((data.to_vec(), total_from_header)),
+                    Err(e) => {
+                        last_err = Some(io::Error::other(format!("HTTP body read failed: {e}")));
+                        continue;
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| io::Error::other("HTTP range request failed")))
         })?;
 
         if let Some(total) = parsed_total {

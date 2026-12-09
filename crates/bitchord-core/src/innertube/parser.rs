@@ -11,6 +11,24 @@ pub struct HomeShelf {
     pub tracks: Vec<Track>,
 }
 
+/// A single Mood or Genre category tile from `FEmusic_moods_and_genres`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoodCategory {
+    pub title: String,
+    pub color: String,
+    pub browse_id: String,
+    pub params: Option<String>,
+}
+
+/// A titled group of Mood or Genre tiles (e.g. "Moods & moments", "Genres").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoodCategoryGroup {
+    pub title: String,
+    pub items: Vec<MoodCategory>,
+}
+
 /// Parsed response for `browse("FEmusic_home")`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -460,7 +478,76 @@ pub fn parse_home_feed(root: &Value) -> HomeFeed {
     }
 }
 
-/// Parses YouTube Music `search` JSON response into playable tracks.
+/// Converts YouTube Music's ARGB 32-bit `leftStripeColor` integer into `#RRGGBB`.
+fn stripe_color_to_hex(argb: u64) -> String {
+    let r = (argb >> 16) & 0xFF;
+    let g = (argb >> 8) & 0xFF;
+    let b = argb & 0xFF;
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Parses YouTube Music `browse("FEmusic_moods_and_genres")` into category groups.
+pub fn parse_moods_and_genres(root: &Value) -> Vec<MoodCategoryGroup> {
+    let sections = root
+        .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .and_then(Value::as_array);
+
+    let Some(sections) = sections else {
+        return Vec::new();
+    };
+
+    let mut groups = Vec::new();
+    for section in sections {
+        let Some(grid) = section.get("gridRenderer") else {
+            continue;
+        };
+        let title = grid
+            .pointer("/header/gridHeaderRenderer/title")
+            .and_then(extract_text)
+            .unwrap_or_else(|| "Browse Categories".to_string());
+
+        let mut items = Vec::new();
+        if let Some(raw_items) = grid.get("items").and_then(Value::as_array) {
+            for item in raw_items {
+                let Some(btn) = item.get("musicNavigationButtonRenderer") else {
+                    continue;
+                };
+                let Some(label) = btn.get("buttonText").and_then(extract_text) else {
+                    continue;
+                };
+                let color = btn
+                    .pointer("/solid/leftStripeColor")
+                    .and_then(Value::as_u64)
+                    .map(stripe_color_to_hex)
+                    .unwrap_or_else(|| "#5e5ce6".to_string());
+                let browse_id = btn
+                    .pointer("/clickCommand/browseEndpoint/browseId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("FEmusic_moods_and_genres_category")
+                    .to_string();
+                let params = btn
+                    .pointer("/clickCommand/browseEndpoint/params")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+
+                items.push(MoodCategory {
+                    title: label,
+                    color,
+                    browse_id,
+                    params,
+                });
+            }
+        }
+
+        if !items.is_empty() {
+            groups.push(MoodCategoryGroup { title, items });
+        }
+    }
+
+    groups
+}
+
+/// Parses YouTube Music `search` JSON response into playable audio tracks (excluding YouTube Videos).
 pub fn parse_search_results(root: &Value) -> Vec<Track> {
     let mut tracks = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
@@ -478,7 +565,7 @@ pub fn parse_search_results(root: &Value) -> Vec<Track> {
     for section in sections {
         if let Some(card) = section.get("musicCardShelfRenderer") {
             if let Some(t) = parse_card_shelf(card) {
-                if seen_ids.insert(t.video_id.clone()) {
+                if !t.is_video && seen_ids.insert(t.video_id.clone()) {
                     tracks.push(t);
                 }
             }
@@ -486,7 +573,7 @@ pub fn parse_search_results(root: &Value) -> Vec<Track> {
                 for item in contents {
                     if let Some(resp) = item.get("musicResponsiveListItemRenderer") {
                         if let Some(t) = parse_responsive_list_item(resp) {
-                            if seen_ids.insert(t.video_id.clone()) {
+                            if !t.is_video && seen_ids.insert(t.video_id.clone()) {
                                 tracks.push(t);
                             }
                         }
@@ -494,11 +581,23 @@ pub fn parse_search_results(root: &Value) -> Vec<Track> {
                 }
             }
         } else if let Some(shelf) = section.get("musicShelfRenderer") {
+            // Skip non-music shelves such as YouTube Videos, Podcasts, or Episodes.
+            let shelf_title = shelf
+                .get("title")
+                .and_then(extract_text)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if shelf_title.contains("video")
+                || shelf_title.contains("podcast")
+                || shelf_title.contains("episode")
+            {
+                continue;
+            }
             if let Some(contents) = shelf.get("contents").and_then(Value::as_array) {
                 for item in contents {
                     if let Some(resp) = item.get("musicResponsiveListItemRenderer") {
                         if let Some(t) = parse_responsive_list_item(resp) {
-                            if seen_ids.insert(t.video_id.clone()) {
+                            if !t.is_video && seen_ids.insert(t.video_id.clone()) {
                                 tracks.push(t);
                             }
                         }
@@ -507,7 +606,7 @@ pub fn parse_search_results(root: &Value) -> Vec<Track> {
             }
         } else if let Some(resp) = section.get("musicResponsiveListItemRenderer") {
             if let Some(t) = parse_responsive_list_item(resp) {
-                if seen_ids.insert(t.video_id.clone()) {
+                if !t.is_video && seen_ids.insert(t.video_id.clone()) {
                     tracks.push(t);
                 }
             }

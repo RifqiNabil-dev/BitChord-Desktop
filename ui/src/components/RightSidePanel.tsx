@@ -1,5 +1,6 @@
 import { Disc3, ListOrdered, Mic2, Trash2, X } from 'lucide-react';
 import { LyricsView } from '@/components/LyricsView';
+import { sizedArtwork } from '@/lib/artwork';
 import { formatTimeMs, type QueueTier, type Track } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -33,7 +34,12 @@ export function QueueListView({ compact = false }: { compact?: boolean }) {
     >
       <div className="h-9 w-9 shrink-0 overflow-hidden rounded-[5px] bg-[var(--systemQuaternary)]">
         {track.thumbnailUrl ? (
-          <img src={track.thumbnailUrl} alt={track.title} className="h-full w-full object-cover" />
+          <img
+            src={sizedArtwork(track.thumbnailUrl, 60) ?? track.thumbnailUrl}
+            alt={track.title}
+            referrerPolicy="no-referrer"
+            className="h-full w-full object-cover"
+          />
         ) : (
           <div className="flex h-full w-full items-center justify-center">
             <Disc3 className="h-4 w-4 text-[var(--systemTertiary)]" />
@@ -80,8 +86,9 @@ export function QueueListView({ compact = false }: { compact?: boolean }) {
             <div className="h-10 w-10 shrink-0 overflow-hidden rounded-[5px] bg-[var(--systemQuaternary)]">
               {currentTrack.thumbnailUrl ? (
                 <img
-                  src={currentTrack.thumbnailUrl}
+                  src={sizedArtwork(currentTrack.thumbnailUrl, 60) ?? currentTrack.thumbnailUrl}
                   alt={currentTrack.title}
+                  referrerPolicy="no-referrer"
                   className="h-full w-full object-cover"
                 />
               ) : (

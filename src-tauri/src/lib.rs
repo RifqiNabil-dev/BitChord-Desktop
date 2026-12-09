@@ -109,17 +109,17 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&toggle_item, &quit_item])?;
 
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id("bitchord-tray")
         .menu(&menu)
         .tooltip("BitChord")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "toggle" => {
-                if let Some(win) = app.get_webview_window("main") {
+                for (_label, win) in app.webview_windows() {
                     if win.is_visible().unwrap_or(false) {
                         let _ = win.hide();
                     } else {
-                        let _ = win.show();
                         let _ = win.unminimize();
+                        let _ = win.show();
                         let _ = win.set_focus();
                     }
                 }
@@ -136,23 +136,113 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                if let Some(win) = tray.app_handle().get_webview_window("main") {
-                    if win.is_visible().unwrap_or(false) {
-                        let _ = win.hide();
-                    } else {
-                        let _ = win.show();
-                        let _ = win.unminimize();
-                        let _ = win.set_focus();
-                    }
+                for (_label, win) in tray.app_handle().webview_windows() {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
                 }
             }
         });
 
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    } else {
+        tracing::warn!("default_window_icon() returned None; tray icon may not have an image");
     }
-    builder.build(app)?;
-    Ok(())
+
+    match builder.build(app) {
+        Ok(_) => {
+            tracing::info!("Windows System Tray icon created successfully");
+            Ok(())
+        }
+        Err(err) => {
+            tracing::error!(%err, "Failed to create Windows System Tray icon");
+            Err(err)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win32_show_and_diagnose(hwnd_raw: isize) {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::{HANDLE, HWND, RECT};
+    use windows::Win32::System::StationsAndDesktops::{
+        GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+    };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetWindowLongW, GetWindowRect, IsWindowVisible, SetForegroundWindow,
+        ShowWindow, GWL_EXSTYLE, GWL_STYLE, SW_RESTORE, SW_SHOWNORMAL,
+    };
+
+    unsafe {
+        let mut desktop_name = String::from("<unknown>");
+        if let Ok(desk) = GetThreadDesktop(GetCurrentThreadId()) {
+            let mut buf = [0u16; 256];
+            let mut needed = 0u32;
+            if GetUserObjectInformationW(
+                HANDLE(desk.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                (buf.len() * 2) as u32,
+                Some(&mut needed),
+            )
+            .is_ok()
+            {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                desktop_name = String::from_utf16_lossy(&buf[..len]);
+            }
+        }
+
+        let mut winsta_name = String::from("<unknown>");
+        if let Ok(winsta) = GetProcessWindowStation() {
+            let mut buf = [0u16; 256];
+            let mut needed = 0u32;
+            if GetUserObjectInformationW(
+                HANDLE(winsta.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                (buf.len() * 2) as u32,
+                Some(&mut needed),
+            )
+            .is_ok()
+            {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                winsta_name = String::from_utf16_lossy(&buf[..len]);
+            }
+        }
+
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+
+        tracing::info!(
+            winsta = %winsta_name,
+            desktop = %desktop_name,
+            hwnd = format_args!("0x{:X}", hwnd_raw),
+            visible,
+            rect = format_args!("({},{},{},{})", rect.left, rect.top, rect.right, rect.bottom),
+            style = format_args!("0x{:08X}", style),
+            ex_style = format_args!("0x{:08X}", ex_style),
+            "Win32 main window state verified"
+        );
+
+        if !desktop_name.eq_ignore_ascii_case("Default") {
+            tracing::warn!(
+                winsta = %winsta_name,
+                desktop = %desktop_name,
+                "Process is running on an isolated Windows desktop (not WinSta0\\Default); launch from a normal Windows Terminal / Explorer session so the window, taskbar, and tray icon appear on your interactive desktop"
+            );
+        }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -170,21 +260,36 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             let mut smtc_controller: Option<Arc<smtc::SmtcController>> = None;
 
-            if let Some(window) = app.get_webview_window("main") {
+            let windows = app.webview_windows();
+            tracing::info!(window_count = windows.len(), "Configuring Tauri webview windows");
+
+            for (label, window) in windows {
+                tracing::info!(%label, "Showing and focusing webview window");
+                let _ = window.set_decorations(false);
                 #[cfg(target_os = "windows")]
                 {
-                    if window_vibrancy::apply_mica(&window, Some(true)).is_err() {
-                        let _ = window_vibrancy::apply_acrylic(&window, Some((18, 18, 20, 180)));
-                    }
-                    match window.hwnd() {
-                        Ok(hwnd) => match smtc::SmtcController::attach(hwnd.0 as isize, Arc::clone(&engine)) {
-                            Ok(ctrl) => smtc_controller = Some(Arc::new(ctrl)),
-                            Err(err) => tracing::warn!(%err, "Failed to attach Windows SMTC"),
-                        },
-                        Err(err) => tracing::warn!(%err, "Failed to read main window HWND for SMTC"),
-                    }
+                    let _ = window_vibrancy::apply_mica(&window, Some(true));
                 }
-                let _ = &window;
+                let _ = window.set_skip_taskbar(false);
+                let _ = window.center();
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+
+                #[cfg(target_os = "windows")]
+                match window.hwnd() {
+                    Ok(hwnd) => {
+                        let hwnd_raw = hwnd.0 as isize;
+                        win32_show_and_diagnose(hwnd_raw);
+                        if smtc_controller.is_none() {
+                            match smtc::SmtcController::attach(hwnd_raw, Arc::clone(&engine)) {
+                                Ok(ctrl) => smtc_controller = Some(Arc::new(ctrl)),
+                                Err(err) => tracing::warn!(%err, "Failed to attach Windows SMTC"),
+                            }
+                        }
+                    }
+                    Err(err) => tracing::warn!(%err, "Failed to read window HWND"),
+                }
             }
 
             #[cfg(target_os = "windows")]
@@ -193,7 +298,9 @@ pub fn run() {
             spawn_event_bridge(app.handle().clone(), Arc::clone(&engine));
 
             app.manage(AppState { engine });
-            setup_tray(app)?;
+            if let Err(err) = setup_tray(app) {
+                tracing::error!(%err, "Continuing startup without system tray icon");
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -206,6 +313,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
             commands::get_home_feed,
+            commands::get_moods_and_genres,
             commands::search_tracks,
             commands::get_playback_state,
             commands::play_track,

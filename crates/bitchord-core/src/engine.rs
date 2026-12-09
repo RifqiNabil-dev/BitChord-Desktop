@@ -79,14 +79,23 @@ impl PlayerEngine {
                     let _ = events_cb.send(EngineEvent::QueueChanged(q));
                 }
             }
-            AudioPipelineEvent::TrackEnded => {
+            AudioPipelineEvent::TrackReplayed(state) => {
                 let _ = events_cb.send(EngineEvent::Progress {
                     position_ms: 0,
-                    duration_ms: 0,
+                    duration_ms: state.duration_ms,
                 });
+                let _ = events_cb.send(EngineEvent::StateChanged(state));
             }
-            AudioPipelineEvent::Error(msg) => {
-                tracing::warn!(%msg, "Audio pipeline reported playback error");
+            AudioPipelineEvent::TrackEnded(state) => {
+                let _ = events_cb.send(EngineEvent::Progress {
+                    position_ms: 0,
+                    duration_ms: state.duration_ms,
+                });
+                let _ = events_cb.send(EngineEvent::StateChanged(state));
+            }
+            AudioPipelineEvent::Error { message, state } => {
+                tracing::warn!(%message, "Audio pipeline reported playback error");
+                let _ = events_cb.send(EngineEvent::StateChanged(state));
             }
         });
 
@@ -210,6 +219,7 @@ impl PlayerEngine {
     }
 
     pub fn set_repeat_mode(&self, mode: RepeatMode) -> QueueTimeline {
+        self.audio.set_repeat_one(mode == RepeatMode::One);
         let snapshot = {
             let mut q = self.queue.write().expect("queue lock poisoned");
             q.set_repeat_mode(mode);
@@ -246,9 +256,24 @@ impl PlayerEngine {
 
     async fn play_resolved_track(
         &self,
-        track: Track,
+        mut track: Track,
         output_supports_lossless: bool,
     ) -> CoreResult<AudioFormatInfo> {
+        // Ensure duration_ms is populated before add-on resolution so TrackMatcher's strict ±4s
+        // duration gate always rejects sped-up / slowed / extended takes from add-ons.
+        if track.duration_ms.is_none() && !track.video_id.trim().is_empty() {
+            if let Ok(watch_q) = self.innertube.next(&track.video_id).await {
+                if let Some(first) = watch_q.tracks.into_iter().next() {
+                    if first.duration_ms.is_some() {
+                        track.duration_ms = first.duration_ms;
+                    }
+                    if track.album_name.is_none() && first.album_name.is_some() {
+                        track.album_name = first.album_name;
+                    }
+                }
+            }
+        }
+
         let _ = self.events.send(EngineEvent::TrackChanged(Some(track.clone())));
 
         let spec = self

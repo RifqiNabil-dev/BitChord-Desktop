@@ -10,11 +10,21 @@ const VERSION_MARKERS: &[&str] = &[
     "instrumental",
     "karaoke",
     "sped",
+    "speed",
+    "speedup",
+    "spedup",
+    "fast",
     "slowed",
+    "slow",
     "reverb",
     "nightcore",
     "cover",
     "acapella",
+    "pitched",
+    "8d",
+    "chopped",
+    "screwed",
+    "extended",
 ];
 
 /// Neutral packaging phrases that do not veto a match.
@@ -153,16 +163,26 @@ fn extract_versions_from_words(words: &[String], versions: &mut BTreeSet<String>
         if w == "a" || w == "cappella" {
             continue;
         }
+        if matches!(w.as_str(), "sped" | "speed" | "speedup" | "spedup" | "fast") {
+            versions.insert("sped".to_string());
+            continue;
+        }
+        if matches!(w.as_str(), "slowed" | "slow") {
+            versions.insert("slowed".to_string());
+            continue;
+        }
         for &marker in VERSION_MARKERS {
             if w == marker || (marker == "acapella" && w == "acappella") {
                 versions.insert(marker.to_string());
             }
         }
     }
-    // Check two-word "a cappella" / "sped up"
+    // Check two-word "a cappella" / "sped up" / "speed up"
     for pair in words.windows(2) {
         if pair[0] == "a" && (pair[1] == "cappella" || pair[1] == "capella") {
             versions.insert("acapella".to_string());
+        } else if (pair[0] == "sped" || pair[0] == "speed") && pair[1] == "up" {
+            versions.insert("sped".to_string());
         }
     }
 }
@@ -430,6 +450,22 @@ impl TrackMatcher {
         } else {
             0
         };
+
+        // Hard Gate 2b: Reject sped-up / slowed / remix / nightcore / karaoke / instrumental
+        // versions disguised only in the candidate's album title (common on Tidal/Qobuz singles).
+        if !candidate.album.trim().is_empty() {
+            let cand_album_parsed = parse_title(&candidate.album);
+            let target_album_versions = target
+                .album_name
+                .as_deref()
+                .map(|a| parse_title(a).versions)
+                .unwrap_or_default();
+            for v in &cand_album_parsed.versions {
+                if !target_title.versions.contains(v) && !target_album_versions.contains(v) {
+                    return None;
+                }
+            }
+        }
 
         // Optional tie-breakers: album & context.
         let mut score = 100 + artist_score + duration_score;

@@ -105,6 +105,8 @@ pub struct DecodedDeck {
     /// Residual interleaved output-rate f32 samples not yet consumed by the mixer/ringbuf.
     pending_out: Vec<f32>,
     pending_offset: usize,
+    /// Fractional frame accumulator for drift-free sample-rate conversion (e.g. 44.1kHz -> 48kHz).
+    resample_frac_accum: f64,
     pub eof: bool,
 }
 
@@ -173,6 +175,7 @@ impl DecodedDeck {
             sample_buf: None,
             pending_out: Vec::new(),
             pending_offset: 0,
+            resample_frac_accum: 0.0,
             eof: false,
         })
     }
@@ -212,6 +215,7 @@ impl DecodedDeck {
         self.decoder.reset();
         self.pending_out.clear();
         self.pending_offset = 0;
+        self.resample_frac_accum = 0.0;
         self.eof = false;
         self.decoded_frames = seeked.actual_ts;
         let actual_ms = if self.source_sample_rate > 0 {
@@ -331,6 +335,7 @@ impl DecodedDeck {
                 self.source_sample_rate,
                 target_channels.max(1),
                 target_sample_rate.max(1),
+                &mut self.resample_frac_accum,
                 &mut self.pending_out,
             );
             return Ok(true);
@@ -338,14 +343,15 @@ impl DecodedDeck {
     }
 }
 
-/// Adapts channel count and sample rate (fast linear interpolation when rates differ;
-/// zero-touch copy when source format already matches output device format).
+/// Adapts channel count and sample rate (drift-free fractional linear interpolation when rates
+/// differ; zero-touch copy when source format already matches output device format).
 fn adapt_interleaved_pcm(
     src: &[f32],
     src_ch: usize,
     src_rate: u32,
     dst_ch: usize,
     dst_rate: u32,
+    frac_accum: &mut f64,
     dst: &mut Vec<f32>,
 ) {
     if src_ch == dst_ch && src_rate == dst_rate {
@@ -375,7 +381,9 @@ fn adapt_interleaved_pcm(
     }
 
     let ratio = src_rate as f64 / dst_rate as f64;
-    let dst_frames = ((src_frames as f64) / ratio).round().max(1.0) as usize;
+    let exact_dst_frames = (src_frames as f64) / ratio + *frac_accum;
+    let dst_frames = exact_dst_frames.floor().max(1.0) as usize;
+    *frac_accum = exact_dst_frames - dst_frames as f64;
     dst.reserve(dst_frames * dst_ch);
 
     for df in 0..dst_frames {

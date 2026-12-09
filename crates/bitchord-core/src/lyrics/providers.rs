@@ -24,6 +24,94 @@ pub struct BiniIdentifyResult {
     pub doc: Option<LyricDocument>,
 }
 
+/// Normalizes a title or artist string to lowercase ASCII/Unicode alphanumeric tokens for matching.
+fn norm_tokens(raw: &str) -> Vec<String> {
+    raw.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Validates optional provider-returned metadata (`title`, `artist`, `duration`) against the
+/// requested track so wrong-song or wrong-artist covers (e.g. original vs cover) are rejected.
+pub(crate) fn metadata_matches_query(val: &Value, q: &NormalizedLyricsQuery) -> bool {
+    let meta = val
+        .get("metadata")
+        .or_else(|| val.get("track"))
+        .or_else(|| val.pointer("/data/metadata"))
+        .unwrap_or(val);
+
+    let ret_title = meta
+        .get("title")
+        .or_else(|| meta.get("trackName"))
+        .or_else(|| meta.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let ret_artist = meta
+        .get("artist")
+        .or_else(|| meta.get("artistName"))
+        .or_else(|| meta.get("artists"))
+        .or_else(|| meta.pointer("/agents/v1/name"))
+        .and_then(|v| {
+            v.as_str().map(ToString::to_string).or_else(|| {
+                v.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| {
+                            x.as_str()
+                                .or_else(|| x.get("name").and_then(Value::as_str))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+            })
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let ret_dur = meta
+        .get("duration")
+        .or_else(|| meta.get("durationMs"))
+        .or_else(|| meta.get("totalDuration"))
+        .or_else(|| meta.get("length"))
+        .and_then(Value::as_f64)
+        .filter(|&d| d > 0.0)
+        .map(|d| if d > 10_000.0 { d / 1000.0 } else { d });
+
+    if let Some(rt) = ret_title {
+        let q_toks = norm_tokens(&q.title);
+        let r_toks = norm_tokens(rt);
+        if !q_toks.is_empty() && !r_toks.is_empty() {
+            let overlap = q_toks.iter().filter(|t| r_toks.contains(t)).count();
+            let min_len = q_toks.len().min(r_toks.len());
+            if overlap == 0 || (min_len >= 2 && overlap * 2 < min_len) {
+                return false;
+            }
+        }
+    }
+
+    if let Some(ra) = ret_artist.as_deref() {
+        let q_toks = norm_tokens(&q.artist);
+        let r_toks = norm_tokens(ra);
+        if !q_toks.is_empty() && !r_toks.is_empty() {
+            let shared = q_toks.iter().any(|t| t.len() >= 2 && r_toks.contains(t));
+            if !shared {
+                return false;
+            }
+        }
+    }
+
+    if let (Some(target_dur), Some(hit_secs)) = (q.duration_secs, ret_dur) {
+        if (hit_secs - target_dur as f64).abs() > 8.0 {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Parses a JSON response that may carry Apple TTML, Enhanced LRC, LyricsPlus JSON, or plain text.
 fn parse_generic_lyrics_payload(val: &Value, provider: &str) -> Option<LyricDocument> {
     // Direct TTML field (`ttml`, `lyrics` containing `<tt` / `<p`)
@@ -274,6 +362,9 @@ pub async fn fetch_bini_lyrics(
     };
 
     if let Ok(val) = serde_json::from_str::<Value>(&text) {
+        if !metadata_matches_query(&val, q) {
+            return BiniIdentifyResult::default();
+        }
         let isrc = val
             .get("isrc")
             .or_else(|| val.pointer("/metadata/isrc"))
@@ -342,6 +433,9 @@ async fn fetch_boidu_endpoint(
     }
     let body = resp.text().await.ok()?;
     if let Ok(val) = serde_json::from_str::<Value>(&body) {
+        if !metadata_matches_query(&val, q) {
+            return None;
+        }
         return parse_generic_lyrics_payload(&val, provider);
     }
     parse_text_auto(&body, provider)
@@ -371,8 +465,8 @@ pub async fn fetch_lyrics_plus(
         params.push(("isrc", isrc.to_string()));
     }
 
-    let f0 = fetch_single_lyrics_plus(http, MIRRORS[0], &params);
-    let f1 = fetch_single_lyrics_plus(http, MIRRORS[1], &params);
+    let f0 = fetch_single_lyrics_plus(http, MIRRORS[0], &params, q);
+    let f1 = fetch_single_lyrics_plus(http, MIRRORS[1], &params, q);
     let (r0, r1) = tokio::join!(f0, f1);
     r0.or(r1)
 }
@@ -381,12 +475,16 @@ async fn fetch_single_lyrics_plus(
     http: &reqwest::Client,
     url: &str,
     params: &[(&str, String)],
+    q: &NormalizedLyricsQuery,
 ) -> Option<LyricDocument> {
     let resp = http.get(url).query(params).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let val: Value = resp.json().await.ok()?;
+    if !metadata_matches_query(&val, q) {
+        return None;
+    }
     parse_generic_lyrics_payload(&val, "lyrics_plus")
 }
 
@@ -417,6 +515,9 @@ pub async fn fetch_unison(
     }
     let body = resp.text().await.ok()?;
     if let Ok(val) = serde_json::from_str::<Value>(&body) {
+        if !metadata_matches_query(&val, q) {
+            return None;
+        }
         if let Some(doc) = parse_generic_lyrics_payload(&val, "unison") {
             return Some(doc);
         }

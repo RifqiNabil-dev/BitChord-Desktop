@@ -43,6 +43,8 @@ export function TitleBar() {
         <span data-tauri-drag-region>BitChord</span>
       </div>
 
+      <div data-tauri-drag-region className="h-full flex-1" />
+
       <div className="flex h-full items-center">
         <button
           type="button"

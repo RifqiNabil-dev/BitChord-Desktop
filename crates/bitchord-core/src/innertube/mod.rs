@@ -13,7 +13,10 @@ use sha1::{Digest, Sha1};
 use crate::error::{CoreError, CoreResult};
 use crate::models::Track;
 
-pub use parser::{parse_home_feed, parse_search_results, parse_watch_queue, HomeFeed, HomeShelf, WatchQueue};
+pub use parser::{
+    parse_home_feed, parse_moods_and_genres, parse_search_results, parse_watch_queue, HomeFeed,
+    HomeShelf, MoodCategory, MoodCategoryGroup, WatchQueue,
+};
 pub use stream::{
     compute_probe_range, select_best_audio_format, PlayerClientKind, ResolvedInnerTubeStream,
     StreamResolver, AUTH_BOUNDARY_BYTES, EXCLUDE_TTL, PROBE_BYTES, UNPLAYABLE_TTL, URL_TTL,
@@ -33,6 +36,8 @@ pub const WEB_REMIX_FALLBACK_VERSION: &str = "1.20250101.01.00";
 pub const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 /// Home feed browseId.
 pub const BROWSE_HOME_ID: &str = "FEmusic_home";
+/// Moods & genres browseId.
+pub const BROWSE_MOODS_AND_GENRES_ID: &str = "FEmusic_moods_and_genres";
 
 /// Search filter scopes matching YouTube Music `SearchFilter` `params`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,13 +295,26 @@ impl InnerTubeClient {
         Ok(parse_home_feed(&raw))
     }
 
+    /// Fetches and parses YouTube Music's Moods & Genres (`FEmusic_moods_and_genres`).
+    pub async fn browse_moods_and_genres(&self) -> CoreResult<Vec<MoodCategoryGroup>> {
+        let raw = self.browse(BROWSE_MOODS_AND_GENRES_ID, None).await?;
+        Ok(parse_moods_and_genres(&raw))
+    }
+
     /// Searches YouTube Music catalog (`POST /youtubei/v1/search`) with `SearchFilter`.
+    /// Defaults to music-only results (YouTube Videos are filtered out).
     pub async fn search(&self, query: &str, filter: SearchFilter) -> CoreResult<Vec<Track>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        if filter.requires_auth()
+        // Always route music searches away from YouTube Videos.
+        let effective_filter = if filter == SearchFilter::Videos {
+            SearchFilter::Songs
+        } else {
+            filter
+        };
+        if effective_filter.requires_auth()
             && self.auth.read().expect("auth lock poisoned").is_none()
         {
             return Err(CoreError::InnerTube(
@@ -306,14 +324,16 @@ impl InnerTubeClient {
 
         let mut body = serde_json::Map::new();
         body.insert("query".to_string(), json!(trimmed));
-        if let Some(params) = filter.params() {
+        if let Some(params) = effective_filter.params() {
             body.insert("params".to_string(), json!(params));
         }
 
         let raw = self
-            .post_music("search", body, !filter.requires_auth(), true)
+            .post_music("search", body, !effective_filter.requires_auth(), true)
             .await?;
-        Ok(parse_search_results(&raw))
+        let mut results = parse_search_results(&raw);
+        results.retain(|t| !t.is_video);
+        Ok(results)
     }
 
     /// Fetches the watch queue / radio (`POST /youtubei/v1/next`) for `video_id`.

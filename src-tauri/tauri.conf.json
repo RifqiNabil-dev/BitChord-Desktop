@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.bitchord.desktop",
   "build": {
-    "beforeDevCommand": "npm --prefix ui run dev",
-    "beforeBuildCommand": "npm --prefix ui run build",
-    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://localhost:1420",
     "frontendDist": "../ui/dist"
   },
   "app": {
@@ -14,12 +14,14 @@
       {
         "label": "main",
         "title": "BitChord",
-        "width": 1280,
-        "height": 820,
+        "width": 1200,
+        "height": 760,
         "minWidth": 900,
         "minHeight": 600,
         "decorations": false,
-        "transparent": true,
+        "transparent": false,
+        "visible": true,
+        "skipTaskbar": false,
         "center": true
       }
     ],

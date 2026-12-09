@@ -171,12 +171,17 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
   applyStateChanged: (next) => {
     const now = performance.now();
-    set((state) => ({
-      playback: next,
-      displayPositionMs: state.isScrubbing ? state.displayPositionMs : next.positionMs,
-      lastProgressAnchorMs: next.positionMs,
-      lastProgressAnchorAt: now,
-    }));
+    set((state) => {
+      const stopped = next.status === 'stopped';
+      const pos = stopped ? 0 : next.positionMs;
+      return {
+        playback: next,
+        isScrubbing: stopped ? false : state.isScrubbing,
+        displayPositionMs: !stopped && state.isScrubbing ? state.displayPositionMs : pos,
+        lastProgressAnchorMs: pos,
+        lastProgressAnchorAt: now,
+      };
+    });
   },
 
   applyTrackChanged: (track) => {
@@ -205,6 +210,9 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   applyProgress: (positionMs, durationMs) => {
     const now = performance.now();
     set((state) => {
+      if (state.playback.status === 'stopped' && positionMs > 0) {
+        return state;
+      }
       const effectiveDuration = durationMs > 0 ? durationMs : state.playback.durationMs;
       return {
         playback: {

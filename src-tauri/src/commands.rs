@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use bitchord_core::innertube::{HomeFeed, SearchFilter};
+use bitchord_core::innertube::{HomeFeed, MoodCategoryGroup, SearchFilter};
 use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
     AddonConfig, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState, QueueTimeline,
@@ -55,6 +55,18 @@ pub async fn get_home_feed(state: State<'_, AppState>) -> Result<HomeFeed, IpcEr
 }
 
 #[tauri::command]
+pub async fn get_moods_and_genres(
+    state: State<'_, AppState>,
+) -> Result<Vec<MoodCategoryGroup>, IpcError> {
+    state
+        .engine
+        .innertube
+        .browse_moods_and_genres()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn search_tracks(
     state: State<'_, AppState>,
     query: String,
@@ -63,7 +75,7 @@ pub async fn search_tracks(
     state
         .engine
         .innertube
-        .search(&query, filter.unwrap_or(SearchFilter::All))
+        .search(&query, filter.unwrap_or(SearchFilter::Songs))
         .await
         .map_err(Into::into)
 }
@@ -99,8 +111,15 @@ pub async fn play_video_id(
 }
 
 #[tauri::command]
-pub fn toggle_playback(state: State<'_, AppState>) -> PlaybackState {
-    state.engine.toggle_playback()
+pub async fn toggle_playback(state: State<'_, AppState>) -> Result<PlaybackState, IpcError> {
+    let current = state.engine.playback_state();
+    if current.status == bitchord_core::models::PlaybackStatus::Stopped {
+        if let Some(track) = current.current_track {
+            let _ = state.engine.play_track(track, true).await?;
+            return Ok(state.engine.playback_state());
+        }
+    }
+    Ok(state.engine.toggle_playback())
 }
 
 #[tauri::command]

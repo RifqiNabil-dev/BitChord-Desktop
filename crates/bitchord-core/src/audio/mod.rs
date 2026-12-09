@@ -3,7 +3,7 @@ pub mod dsp;
 pub mod output;
 pub mod source;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -67,8 +67,12 @@ pub enum AudioPipelineEvent {
         track: Track,
         format: AudioFormatInfo,
     },
-    TrackEnded,
-    Error(String),
+    TrackReplayed(PlaybackState),
+    TrackEnded(PlaybackState),
+    Error {
+        message: String,
+        state: PlaybackState,
+    },
 }
 
 enum DecoderCommand {
@@ -116,6 +120,7 @@ pub struct AudioEngine {
     atomics: Arc<RealtimeAudioAtomics>,
     seek_base_ms: Arc<AtomicU64>,
     output_sample_rate: Arc<AtomicU64>,
+    repeat_one: Arc<AtomicBool>,
     runtime: Mutex<Option<ActiveRuntime>>,
     event_callback: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
 }
@@ -127,9 +132,15 @@ impl AudioEngine {
             atomics: Arc::new(RealtimeAudioAtomics::new()),
             seek_base_ms: Arc::new(AtomicU64::new(0)),
             output_sample_rate: Arc::new(AtomicU64::new(48_000)),
+            repeat_one: Arc::new(AtomicBool::new(false)),
             runtime: Mutex::new(None),
             event_callback: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Enables or disables seamless single-track looping when the active deck reaches EOF.
+    pub fn set_repeat_one(&self, enabled: bool) {
+        self.repeat_one.store(enabled, Ordering::Relaxed);
     }
 
     /// Registers an optional listener for gapless track promotion / end-of-track events.
@@ -162,6 +173,7 @@ impl AudioEngine {
         let state = Arc::clone(&self.state);
         let atomics = Arc::clone(&self.atomics);
         let seek_base_ms = Arc::clone(&self.seek_base_ms);
+        let repeat_one = Arc::clone(&self.repeat_one);
         let event_cb = Arc::clone(&self.event_callback);
         let initial_crossfade = self.playback_state().crossfade_seconds;
 
@@ -175,6 +187,7 @@ impl AudioEngine {
                     state,
                     atomics,
                     seek_base_ms,
+                    repeat_one,
                     event_cb,
                     initial_crossfade,
                 );
@@ -210,6 +223,7 @@ impl AudioEngine {
             st.duration_ms = track.duration_ms.unwrap_or(0);
         }
         self.atomics.is_paused.store(true, Ordering::Relaxed);
+        self.atomics.flush_requested.store(true, Ordering::Release);
         self.atomics.played_frames.store(0, Ordering::Relaxed);
         self.seek_base_ms.store(0, Ordering::Relaxed);
 
@@ -328,6 +342,7 @@ impl AudioEngine {
 
     pub fn stop(&self) -> PlaybackState {
         self.atomics.is_paused.store(true, Ordering::Relaxed);
+        self.atomics.flush_requested.store(true, Ordering::Release);
         self.atomics.played_frames.store(0, Ordering::Relaxed);
         self.seek_base_ms.store(0, Ordering::Relaxed);
         if let Some(rt) = self.runtime.lock().expect("audio runtime lock poisoned").as_ref() {
@@ -355,12 +370,9 @@ impl AudioEngine {
                 PlaybackStatus::Paused
             }
             PlaybackStatus::Stopped => {
-                if guard.current_track.is_some() {
-                    self.atomics.is_paused.store(false, Ordering::Relaxed);
-                    PlaybackStatus::Playing
-                } else {
-                    PlaybackStatus::Stopped
-                }
+                // Do not enter a silent Playing state when no active deck is loaded;
+                // callers should re-load the track via `play_track`.
+                PlaybackStatus::Stopped
             }
         };
         guard.clone()
@@ -428,6 +440,7 @@ impl AudioEngine {
             }
         };
 
+        self.atomics.flush_requested.store(true, Ordering::Release);
         self.seek_base_ms.store(actual_ms, Ordering::Relaxed);
         self.atomics.played_frames.store(0, Ordering::Relaxed);
 
@@ -463,6 +476,7 @@ fn run_dual_deck_decoder_loop(
     state: Arc<RwLock<PlaybackState>>,
     atomics: Arc<RealtimeAudioAtomics>,
     seek_base_ms: Arc<AtomicU64>,
+    repeat_one: Arc<AtomicBool>,
     event_cb: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
     initial_crossfade: f32,
 ) {
@@ -658,17 +672,51 @@ fn run_dual_deck_decoder_loop(
                         track: next_track,
                         format: next_format,
                     });
+                } else if repeat_one.load(Ordering::Relaxed) {
+                    // Wait until the ring buffer drains, then seamlessly loop the current track.
+                    if producer.occupied_len() == 0 {
+                        if deck.seek_ms(0).is_ok() {
+                            atomics.played_frames.store(0, Ordering::Relaxed);
+                            seek_base_ms.store(0, Ordering::Relaxed);
+                            let st_snapshot = {
+                                let mut st = state.write().expect("playback state lock poisoned");
+                                st.position_ms = 0;
+                                st.status = PlaybackStatus::Playing;
+                                st.clone()
+                            };
+                            emit(AudioPipelineEvent::TrackReplayed(st_snapshot));
+                        } else {
+                            active_deck = None;
+                            crossfade_active = false;
+                            atomics.is_paused.store(true, Ordering::Relaxed);
+                            atomics.played_frames.store(0, Ordering::Relaxed);
+                            seek_base_ms.store(0, Ordering::Relaxed);
+                            let st_snapshot = {
+                                let mut st = state.write().expect("playback state lock poisoned");
+                                st.status = PlaybackStatus::Stopped;
+                                st.position_ms = 0;
+                                st.clone()
+                            };
+                            emit(AudioPipelineEvent::TrackEnded(st_snapshot));
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
                 } else {
                     // Wait until the ring buffer drains to the speaker before marking Stopped.
                     if producer.occupied_len() == 0 {
                         active_deck = None;
                         crossfade_active = false;
                         atomics.is_paused.store(true, Ordering::Relaxed);
-                        {
+                        atomics.played_frames.store(0, Ordering::Relaxed);
+                        seek_base_ms.store(0, Ordering::Relaxed);
+                        let st_snapshot = {
                             let mut st = state.write().expect("playback state lock poisoned");
                             st.status = PlaybackStatus::Stopped;
-                        }
-                        emit(AudioPipelineEvent::TrackEnded);
+                            st.position_ms = 0;
+                            st.clone()
+                        };
+                        emit(AudioPipelineEvent::TrackEnded(st_snapshot));
                     } else {
                         thread::sleep(Duration::from_millis(10));
                     }
@@ -717,11 +765,18 @@ fn run_dual_deck_decoder_loop(
                 active_deck = None;
                 crossfade_active = false;
                 atomics.is_paused.store(true, Ordering::Relaxed);
-                {
+                atomics.played_frames.store(0, Ordering::Relaxed);
+                seek_base_ms.store(0, Ordering::Relaxed);
+                let st_snapshot = {
                     let mut st = state.write().expect("playback state lock poisoned");
                     st.status = PlaybackStatus::Stopped;
-                }
-                emit(AudioPipelineEvent::Error(e.to_string()));
+                    st.position_ms = 0;
+                    st.clone()
+                };
+                emit(AudioPipelineEvent::Error {
+                    message: e.to_string(),
+                    state: st_snapshot,
+                });
             }
         }
     }

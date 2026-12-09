@@ -20,7 +20,19 @@ export interface ArtistRef {
 
 export type QueueTier = 'USER_QUEUE' | 'CONTEXT' | 'AUTOPLAY';
 export type RepeatMode = 'off' | 'all' | 'one';
-export type SearchFilter = 'all' | 'songs' | 'videos' | 'albums' | 'artists' | 'playlists' | 'library';
+export type SearchFilter = 'all' | 'songs' | 'albums' | 'artists' | 'playlists' | 'library';
+
+export interface MoodCategory {
+  title: string;
+  color: string;
+  browseId: string;
+  params: string | null;
+}
+
+export interface MoodCategoryGroup {
+  title: string;
+  items: MoodCategory[];
+}
 
 export interface Track {
   videoId: string;
@@ -244,7 +256,14 @@ export async function getHomeFeed(): Promise<HomeFeed> {
   return invoke<HomeFeed>('get_home_feed');
 }
 
-export async function searchTracks(query: string, filter: SearchFilter = 'all'): Promise<Track[]> {
+export async function getMoodsAndGenres(): Promise<MoodCategoryGroup[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<MoodCategoryGroup[]>('get_moods_and_genres');
+}
+
+export async function searchTracks(query: string, filter: SearchFilter = 'songs'): Promise<Track[]> {
   if (!isTauriRuntime()) {
     return [];
   }

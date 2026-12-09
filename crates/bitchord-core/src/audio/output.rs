@@ -25,6 +25,7 @@ pub struct RealtimeAudioAtomics {
     pub played_frames: AtomicU64,
     pub is_paused: AtomicBool,
     pub is_muted: AtomicBool,
+    pub flush_requested: AtomicBool,
     pub volume_bits: AtomicU32,
 }
 
@@ -34,6 +35,7 @@ impl RealtimeAudioAtomics {
             played_frames: AtomicU64::new(0),
             is_paused: AtomicBool::new(true),
             is_muted: AtomicBool::new(false),
+            flush_requested: AtomicBool::new(false),
             volume_bits: AtomicU32::new(1.0_f32.to_bits()),
         }
     }
@@ -147,6 +149,9 @@ fn build_cpal_stream(
             &config,
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                 // 100% Real-Time Safe: zero allocs, zero mutex locks, zero I/O.
+                if atomics.flush_requested.swap(false, Ordering::AcqRel) {
+                    consumer.clear();
+                }
                 if atomics.is_paused.load(Ordering::Relaxed) {
                     data.fill(0.0);
                     return;
@@ -176,6 +181,9 @@ fn build_cpal_stream(
         SampleFormat::I16 => device.build_output_stream(
             &config,
             move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                if atomics.flush_requested.swap(false, Ordering::AcqRel) {
+                    consumer.clear();
+                }
                 if atomics.is_paused.load(Ordering::Relaxed) {
                     data.fill(0);
                     return;
@@ -203,6 +211,9 @@ fn build_cpal_stream(
         SampleFormat::U16 => device.build_output_stream(
             &config,
             move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                if atomics.flush_requested.swap(false, Ordering::AcqRel) {
+                    consumer.clear();
+                }
                 if atomics.is_paused.load(Ordering::Relaxed) {
                     data.fill(u16::MAX / 2);
                     return;

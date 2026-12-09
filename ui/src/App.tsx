@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AlertCircle, Library, ListMusic, X } from 'lucide-react';
 import { AddonManagerModal } from '@/components/AddonManagerModal';
 import { HomeView } from '@/components/HomeView';
@@ -12,6 +13,7 @@ import { StatsForNerdsPopover } from '@/components/StatsForNerdsPopover';
 import { TitleBar } from '@/components/TitleBar';
 import { useAppInfoQuery } from '@/hooks/useMusicQueries';
 import {
+  isTauriRuntime,
   listenAudioFormatChanged,
   listenPaletteChanged,
   listenPlaybackState,
@@ -73,8 +75,14 @@ export function App() {
     return () => mq.removeEventListener('change', handler);
   }, [theme]);
 
-  // Hydrate state + subscribe to all Tauri EngineEvent channels
+  // Hydrate state + ensure window is visible/focused + subscribe to all Tauri EngineEvent channels
   useEffect(() => {
+    if (isTauriRuntime()) {
+      const win = getCurrentWindow();
+      win.show().catch(() => {});
+      win.setFocus().catch(() => {});
+    }
+
     const store = usePlayerStore.getState();
     store.hydrate();
 
@@ -183,7 +191,11 @@ export function App() {
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <Sidebar addonCount={appInfo?.installedAddons ?? 0} />
 
-        <main className="relative min-w-0 flex-1 overflow-y-auto px-[var(--body-gutter)] pt-7 pb-28">
+        <main
+          className={`relative min-w-0 flex-1 overflow-y-auto px-[var(--body-gutter)] pb-28 ${
+            activeSection === 'search' ? 'pt-0' : 'pt-7'
+          }`}
+        >
           {playbackError && (
             <div className="mb-5 flex items-center justify-between rounded-[10px] border border-[var(--systemRed)]/35 bg-[var(--systemRed)]/10 px-4 py-2.5 text-[13px]">
               <div className="flex items-center gap-2">
