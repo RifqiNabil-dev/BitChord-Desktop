@@ -12,7 +12,7 @@ use crate::lyrics::{LyricsManager, LyricsQuery};
 use crate::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState,
     PlaybackStatus, QueueTier, QueueTimeline, RepeatMode, StoredAuthSession, Track,
-    YouTubeAuthStatus,
+    YouTubeAccountSummary, YouTubeAuthStatus,
 };
 use crate::palette::extract_palette_from_url;
 use crate::storage::Database;
@@ -30,6 +30,26 @@ pub enum EngineEvent {
     AudioFormatChanged(Option<AudioFormatInfo>),
     PaletteChanged(Option<PaletteColors>),
     QueueChanged(QueueTimeline),
+    YouTubeAuthChanged(YouTubeAuthStatus),
+}
+
+fn derive_youtube_account_id(
+    email: Option<&str>,
+    display_name: Option<&str>,
+    auth_user: &str,
+    sapisid: &str,
+) -> String {
+    if let Some(em) = email.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("{YOUTUBE_AUTH_PROVIDER}:{}:{auth_user}", em.to_ascii_lowercase());
+    }
+    if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!(
+            "{YOUTUBE_AUTH_PROVIDER}:{}:{auth_user}",
+            name.to_ascii_lowercase()
+        );
+    }
+    let short = &sapisid[..sapisid.len().min(10)];
+    format!("{YOUTUBE_AUTH_PROVIDER}:acct_{short}:{auth_user}")
 }
 
 /// Top-level pure Rust facade coordinating storage, InnerTube, add-ons, queue, audio, and lyrics.
@@ -816,7 +836,8 @@ impl PlayerEngine {
     }
 
     /// Saves a YouTube Music session cookie, verifies it via `account/account_menu`,
-    /// persists it to SQLite (`auth_sessions`), and activates authenticated InnerTube requests.
+    /// persists it to SQLite (`auth_sessions`) as the active account without overwriting
+    /// other saved accounts, and activates authenticated InnerTube requests.
     pub async fn set_youtube_auth(
         &self,
         cookie_header: String,
@@ -844,45 +865,175 @@ impl PlayerEngine {
             auth_user: Some(effective_auth_user.clone()),
         }));
 
-        let (display_name, avatar_url) = match self.innertube.get_account_profile().await {
-            Ok(Some(profile)) => (profile.display_name, profile.avatar_url),
-            Ok(None) => (None, None),
+        let (display_name, email, avatar_url) = match self.innertube.get_account_profile().await {
+            Ok(Some(profile)) => (profile.display_name, profile.email, profile.avatar_url),
+            Ok(None) => (None, None, None),
             Err(err) => {
                 tracing::warn!(%err, "account/account_menu lookup failed after setting YouTube cookies");
-                (None, None)
+                (None, None, None)
             }
         };
 
+        let account_id = derive_youtube_account_id(
+            email.as_deref(),
+            display_name.as_deref(),
+            &effective_auth_user,
+            &sapisid,
+        );
+
         let record = StoredAuthSession {
+            account_id: account_id.clone(),
             provider: YOUTUBE_AUTH_PROVIDER.to_string(),
             cookie_header: trimmed_cookie,
             sapisid,
             auth_user: effective_auth_user.clone(),
             display_name: display_name.clone(),
+            email: email.clone(),
             avatar_url: avatar_url.clone(),
+            is_active: true,
             updated_at: chrono::Utc::now().timestamp(),
         };
         self.db.upsert_auth_session(&record)?;
 
-        Ok(YouTubeAuthStatus {
+        let status = YouTubeAuthStatus {
             signed_in: true,
+            account_id: Some(account_id),
             display_name,
+            email,
             avatar_url,
             auth_user: effective_auth_user,
-        })
+        };
+        let _ = self
+            .events
+            .send(EngineEvent::YouTubeAuthChanged(status.clone()));
+        Ok(status)
     }
 
-    /// Clears the active YouTube Music session from memory and SQLite.
+    /// Lists all saved YouTube Music accounts ordered with the active account first.
+    pub fn list_youtube_accounts(&self) -> CoreResult<Vec<YouTubeAccountSummary>> {
+        let sessions = self.db.list_auth_sessions(YOUTUBE_AUTH_PROVIDER)?;
+        Ok(sessions
+            .into_iter()
+            .map(|s| YouTubeAccountSummary {
+                account_id: s.account_id,
+                display_name: s.display_name,
+                email: s.email,
+                avatar_url: s.avatar_url,
+                auth_user: s.auth_user,
+                is_active: s.is_active,
+                updated_at: s.updated_at,
+            })
+            .collect())
+    }
+
+    /// Switches the active YouTube Music account to `account_id`, reloads profile metadata
+    /// via `account/account_menu`, and emits `EngineEvent::YouTubeAuthChanged`.
+    pub async fn switch_youtube_account(&self, account_id: &str) -> CoreResult<YouTubeAuthStatus> {
+        let trimmed = account_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "account_id cannot be empty".to_string(),
+            ));
+        }
+
+        let Some(session) = self
+            .db
+            .set_active_auth_session(YOUTUBE_AUTH_PROVIDER, trimmed)?
+        else {
+            return Err(CoreError::InvalidInput(format!(
+                "YouTube Music account not found: {trimmed}"
+            )));
+        };
+
+        self.innertube.set_auth(Some(InnerTubeAuth {
+            cookie: session.cookie_header.clone(),
+            data_sync_id: None,
+            page_id: None,
+            auth_user: Some(session.auth_user.clone()),
+        }));
+
+        let (display_name, email, avatar_url) = match self.innertube.get_account_profile().await {
+            Ok(Some(profile)) => {
+                let _ = self.db.update_auth_profile(
+                    &session.account_id,
+                    profile.display_name.as_deref(),
+                    profile.email.as_deref(),
+                    profile.avatar_url.as_deref(),
+                );
+                (
+                    profile.display_name.or(session.display_name),
+                    profile.email.or(session.email),
+                    profile.avatar_url.or(session.avatar_url),
+                )
+            }
+            Ok(None) | Err(_) => (session.display_name, session.email, session.avatar_url),
+        };
+
+        let status = YouTubeAuthStatus {
+            signed_in: true,
+            account_id: Some(session.account_id),
+            display_name,
+            email,
+            avatar_url,
+            auth_user: session.auth_user,
+        };
+        let _ = self
+            .events
+            .send(EngineEvent::YouTubeAuthChanged(status.clone()));
+        Ok(status)
+    }
+
+    /// Removes a single saved YouTube Music account. If the removed account was active,
+    /// automatically switches to the next remaining account (or signs out if none remain).
+    pub async fn remove_youtube_account(&self, account_id: &str) -> CoreResult<YouTubeAuthStatus> {
+        let trimmed = account_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "account_id cannot be empty".to_string(),
+            ));
+        }
+
+        let was_active = self
+            .db
+            .get_auth_session_by_id(trimmed)?
+            .is_some_and(|s| s.is_active);
+        let _ = self.db.delete_auth_session_by_id(trimmed)?;
+
+        if was_active {
+            let remaining = self.db.list_auth_sessions(YOUTUBE_AUTH_PROVIDER)?;
+            if let Some(next_session) = remaining.into_iter().next() {
+                return self.switch_youtube_account(&next_session.account_id).await;
+            }
+            self.innertube.set_auth(None);
+            let status = YouTubeAuthStatus::default();
+            let _ = self
+                .events
+                .send(EngineEvent::YouTubeAuthChanged(status.clone()));
+            return Ok(status);
+        }
+
+        let status = self.get_youtube_auth_status().await?;
+        let _ = self
+            .events
+            .send(EngineEvent::YouTubeAuthChanged(status.clone()));
+        Ok(status)
+    }
+
+    /// Clears all stored YouTube Music sessions from memory and SQLite.
     pub fn clear_youtube_auth(&self) -> CoreResult<YouTubeAuthStatus> {
         self.innertube.set_auth(None);
         let _ = self.db.delete_auth_session(YOUTUBE_AUTH_PROVIDER)?;
-        Ok(YouTubeAuthStatus::default())
+        let status = YouTubeAuthStatus::default();
+        let _ = self
+            .events
+            .send(EngineEvent::YouTubeAuthChanged(status.clone()));
+        Ok(status)
     }
 
-    /// Verifies the stored YouTube Music session via `account/account_menu` and returns
-    /// the current `YouTubeAuthStatus` (`display_name`, `avatar_url`).
+    /// Verifies the active YouTube Music session via `account/account_menu` and returns
+    /// the current `YouTubeAuthStatus` (`display_name`, `email`, `avatar_url`).
     pub async fn get_youtube_auth_status(&self) -> CoreResult<YouTubeAuthStatus> {
-        let Some(session) = self.db.get_auth_session(YOUTUBE_AUTH_PROVIDER)? else {
+        let Some(session) = self.db.get_active_auth_session(YOUTUBE_AUTH_PROVIDER)? else {
             self.innertube.set_auth(None);
             return Ok(YouTubeAuthStatus::default());
         };
@@ -904,21 +1055,44 @@ impl PlayerEngine {
         match self.innertube.get_account_profile().await {
             Ok(Some(profile)) => {
                 let _ = self.db.update_auth_profile(
-                    YOUTUBE_AUTH_PROVIDER,
+                    &session.account_id,
                     profile.display_name.as_deref(),
+                    profile.email.as_deref(),
                     profile.avatar_url.as_deref(),
                 );
                 Ok(YouTubeAuthStatus {
                     signed_in: true,
+                    account_id: Some(session.account_id),
                     display_name: profile.display_name.or(session.display_name),
+                    email: profile.email.or(session.email),
                     avatar_url: profile.avatar_url.or(session.avatar_url),
                     auth_user: session.auth_user,
                 })
             }
             Ok(None) => {
                 // Server returned an unauthenticated menu; session has expired.
+                let _ = self.db.delete_auth_session_by_id(&session.account_id);
+                let remaining = self.db.list_auth_sessions(YOUTUBE_AUTH_PROVIDER)?;
+                if let Some(next_session) = remaining.into_iter().next() {
+                    let _ = self
+                        .db
+                        .set_active_auth_session(YOUTUBE_AUTH_PROVIDER, &next_session.account_id);
+                    self.innertube.set_auth(Some(InnerTubeAuth {
+                        cookie: next_session.cookie_header,
+                        data_sync_id: None,
+                        page_id: None,
+                        auth_user: Some(next_session.auth_user.clone()),
+                    }));
+                    return Ok(YouTubeAuthStatus {
+                        signed_in: true,
+                        account_id: Some(next_session.account_id),
+                        display_name: next_session.display_name,
+                        email: next_session.email,
+                        avatar_url: next_session.avatar_url,
+                        auth_user: next_session.auth_user,
+                    });
+                }
                 self.innertube.set_auth(None);
-                let _ = self.db.delete_auth_session(YOUTUBE_AUTH_PROVIDER);
                 Ok(YouTubeAuthStatus::default())
             }
             Err(err) => {
@@ -926,7 +1100,9 @@ impl PlayerEngine {
                 tracing::warn!(%err, "Unable to verify YouTube Music session online; returning cached profile");
                 Ok(YouTubeAuthStatus {
                     signed_in: true,
+                    account_id: Some(session.account_id),
                     display_name: session.display_name,
+                    email: session.email,
                     avatar_url: session.avatar_url,
                     auth_user: session.auth_user,
                 })

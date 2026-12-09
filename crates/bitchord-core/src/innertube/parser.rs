@@ -1686,11 +1686,12 @@ pub fn parse_watch_queue(root: &Value) -> WatchQueue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountProfile {
     pub display_name: Option<String>,
+    pub email: Option<String>,
     pub avatar_url: Option<String>,
 }
 
 /// Parses `POST /youtubei/v1/account/account_menu` to verify an active signed-in session
-/// and extract the account's `display_name` and `avatar_url`.
+/// and extract the account's `display_name`, `email` / handle, and `avatar_url`.
 ///
 /// Returns `None` if `activeAccountHeaderRenderer` is absent (session expired / anonymous).
 pub fn parse_account_menu(root: &Value) -> Option<AccountProfile> {
@@ -1711,10 +1712,15 @@ pub fn parse_account_menu(root: &Value) -> Option<AccountProfile> {
         })?;
 
     let display_name = header.get("accountName").and_then(extract_text);
+    let email = header
+        .get("email")
+        .or_else(|| header.get("channelHandle"))
+        .and_then(extract_text);
     let avatar_url = header.get("accountPhoto").and_then(extract_best_thumbnail);
 
     Some(AccountProfile {
         display_name,
+        email,
         avatar_url,
     })
 }
@@ -2161,6 +2167,7 @@ mod tests {
                             "header": {
                                 "activeAccountHeaderRenderer": {
                                     "accountName": { "runs": [{ "text": "Jane Doe" }] },
+                                    "email": { "simpleText": "jane@example.com" },
                                     "accountPhoto": {
                                         "thumbnails": [
                                             { "url": "https://lh3.googleusercontent.com/a/small", "width": 88 },
@@ -2176,6 +2183,7 @@ mod tests {
         });
         let profile = parse_account_menu(&menu_resp).expect("account profile");
         assert_eq!(profile.display_name.as_deref(), Some("Jane Doe"));
+        assert_eq!(profile.email.as_deref(), Some("jane@example.com"));
         assert_eq!(
             profile.avatar_url.as_deref(),
             Some("https://lh3.googleusercontent.com/a/large")

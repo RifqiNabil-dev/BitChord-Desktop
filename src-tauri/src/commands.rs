@@ -12,7 +12,7 @@ use bitchord_core::innertube::{
 use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState,
-    QueueTimeline, RepeatMode, Track, YouTubeAuthStatus,
+    QueueTimeline, RepeatMode, Track, YouTubeAccountSummary, YouTubeAuthStatus,
 };
 use bitchord_core::CORE_VERSION;
 
@@ -21,6 +21,8 @@ use crate::state::{AppState, IpcError};
 const YTM_LOGIN_WINDOW_LABEL: &str = "ytm-login";
 const YTM_LOGIN_URL: &str =
     "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
+const YTM_ADD_ACCOUNT_URL: &str =
+    "https://accounts.google.com/AddSession?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 const YTM_MUSIC_URL: &str = "https://music.youtube.com";
 const YTM_WWW_URL: &str = "https://www.youtube.com";
 const AUTH_CHANGED_EVENT: &str = "auth://youtube-changed";
@@ -462,23 +464,41 @@ pub async fn switch_current_track_to_youtube(
 pub async fn open_youtube_login(
     app: AppHandle,
     state: State<'_, AppState>,
+    add_account: Option<bool>,
 ) -> Result<(), IpcError> {
+    let is_add = add_account.unwrap_or(false);
     if let Some(existing) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
-        let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        return Ok(());
+        if is_add {
+            let _ = existing.close();
+        } else {
+            let _ = existing.unminimize();
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            return Ok(());
+        }
     }
 
-    let login_url = Url::parse(YTM_LOGIN_URL).map_err(|e| IpcError {
+    let target_url_str = if is_add {
+        YTM_ADD_ACCOUNT_URL
+    } else {
+        YTM_LOGIN_URL
+    };
+    let login_url = Url::parse(target_url_str).map_err(|e| IpcError {
         code: "INVALID_INPUT".to_string(),
         message: format!("Invalid login URL: {e}"),
     })?;
 
+    // Use an isolated incognito WebView2 profile so adding another Google account
+    // always starts with a clean cookie jar without clobbering saved sessions in SQLite.
     WebviewWindowBuilder::new(&app, YTM_LOGIN_WINDOW_LABEL, WebviewUrl::External(login_url))
-        .title("Sign in to YouTube Music")
+        .title(if is_add {
+            "Add YouTube Music Account"
+        } else {
+            "Sign in to YouTube Music"
+        })
         .inner_size(520.0, 720.0)
         .decorations(true)
+        .incognito(true)
         .center()
         .user_agent(WEB_USER_AGENT)
         .build()
@@ -558,6 +578,35 @@ pub async fn get_youtube_auth_status(
         .get_youtube_auth_status()
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn list_youtube_accounts(
+    state: State<'_, AppState>,
+) -> Result<Vec<YouTubeAccountSummary>, IpcError> {
+    state.engine.list_youtube_accounts().map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn switch_youtube_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<YouTubeAuthStatus, IpcError> {
+    let status = state.engine.switch_youtube_account(&account_id).await?;
+    let _ = app.emit(AUTH_CHANGED_EVENT, &status);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn remove_youtube_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<YouTubeAuthStatus, IpcError> {
+    let status = state.engine.remove_youtube_account(&account_id).await?;
+    let _ = app.emit(AUTH_CHANGED_EVENT, &status);
+    Ok(status)
 }
 
 #[tauri::command]

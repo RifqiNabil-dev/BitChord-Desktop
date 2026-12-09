@@ -19,15 +19,18 @@ import {
   getYouTubeAuthStatus,
   installAddon,
   listAddons,
+  listYouTubeAccounts,
   logoutYouTube,
   openYouTubeLogin,
   removeAddon,
+  removeYouTubeAccount,
   reorderAddons,
   searchCatalog,
   searchTracks,
   setAddonQuality,
   setAddonResolutionMode,
   setTrackLiked,
+  switchYouTubeAccount,
   toggleAddon,
   type AddonResolutionMode,
   type SearchFilter,
@@ -230,27 +233,53 @@ export function useYouTubeAuthQuery() {
   });
 }
 
+export function useYouTubeAccountsQuery() {
+  return useQuery({
+    queryKey: ['youtube-accounts'],
+    queryFn: listYouTubeAccounts,
+    staleTime: 60_000,
+    retry: 1,
+  });
+}
+
 export function useYouTubeAuthMutations() {
   const qc = useQueryClient();
 
+  const invalidateAccountCaches = (status?: Awaited<ReturnType<typeof getYouTubeAuthStatus>>) => {
+    if (status) {
+      qc.setQueryData(['youtube-auth'], status);
+    } else {
+      qc.invalidateQueries({ queryKey: ['youtube-auth'] });
+    }
+    qc.invalidateQueries({ queryKey: ['youtube-accounts'] });
+    qc.invalidateQueries({ queryKey: ['home-feed'] });
+    qc.invalidateQueries({ queryKey: ['user-playlists'] });
+    qc.invalidateQueries({ queryKey: ['liked-songs'] });
+    qc.invalidateQueries({ queryKey: ['library-albums'] });
+    qc.invalidateQueries({ queryKey: ['library-artists'] });
+    qc.invalidateQueries({ queryKey: ['playlist-tracks'] });
+  };
+
   const signIn = useMutation({
-    mutationFn: openYouTubeLogin,
+    mutationFn: (addAccount?: boolean) => openYouTubeLogin(Boolean(addAccount)),
+  });
+
+  const switchAccount = useMutation({
+    mutationFn: (accountId: string) => switchYouTubeAccount(accountId),
+    onSuccess: (status) => invalidateAccountCaches(status),
+  });
+
+  const removeAccount = useMutation({
+    mutationFn: (accountId: string) => removeYouTubeAccount(accountId),
+    onSuccess: (status) => invalidateAccountCaches(status),
   });
 
   const signOut = useMutation({
     mutationFn: logoutYouTube,
-    onSuccess: (status) => {
-      qc.setQueryData(['youtube-auth'], status);
-      qc.invalidateQueries({ queryKey: ['home-feed'] });
-      qc.invalidateQueries({ queryKey: ['user-playlists'] });
-      qc.invalidateQueries({ queryKey: ['liked-songs'] });
-      qc.invalidateQueries({ queryKey: ['library-albums'] });
-      qc.invalidateQueries({ queryKey: ['library-artists'] });
-      qc.invalidateQueries({ queryKey: ['playlist-tracks'] });
-    },
+    onSuccess: (status) => invalidateAccountCaches(status),
   });
 
-  return { signIn, signOut };
+  return { signIn, switchAccount, removeAccount, signOut };
 }
 
 export function useUserPlaylistsQuery(enabled: boolean) {

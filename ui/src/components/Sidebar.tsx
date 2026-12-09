@@ -1,4 +1,18 @@
-import { Heart, ListMusic, LogIn, LogOut, Puzzle, Settings, User } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Check,
+  ChevronsUpDown,
+  Heart,
+  ListMusic,
+  Loader2,
+  LogIn,
+  LogOut,
+  Puzzle,
+  Settings,
+  User,
+  UserPlus,
+} from 'lucide-react';
 import { LogoMark } from '@/components/icons/LogoMark';
 import {
   AlbumsIcon,
@@ -17,6 +31,7 @@ import {
   useAddonsQuery,
   useLikedSongsQuery,
   useUserPlaylistsQuery,
+  useYouTubeAccountsQuery,
   useYouTubeAuthMutations,
   useYouTubeAuthQuery,
 } from '@/hooks/useMusicQueries';
@@ -69,10 +84,58 @@ export function Sidebar({ addonCount }: SidebarProps) {
 
   const { data: addons } = useAddonsQuery();
   const { data: authStatus } = useYouTubeAuthQuery();
-  const { signIn, signOut } = useYouTubeAuthMutations();
+  const { data: accounts = [] } = useYouTubeAccountsQuery();
+  const { signIn, switchAccount, removeAccount } = useYouTubeAuthMutations();
   const signedIn = Boolean(authStatus?.signedIn);
   const { data: userPlaylists = [] } = useUserPlaylistsQuery(signedIn);
   const { data: likedSongs = [] } = useLikedSongsQuery(signedIn);
+
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [switcherPos, setSwitcherPos] = useState<{ left: number; bottom: number } | null>(null);
+  const profileBtnRef = useRef<HTMLButtonElement>(null);
+  const switcherMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!switcherOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        switcherMenuRef.current &&
+        !switcherMenuRef.current.contains(target) &&
+        profileBtnRef.current &&
+        !profileBtnRef.current.contains(target)
+      ) {
+        setSwitcherOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSwitcherOpen(false);
+    };
+    const onResize = () => setSwitcherOpen(false);
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [switcherOpen]);
+
+  const toggleSwitcher = () => {
+    if (switcherOpen) {
+      setSwitcherOpen(false);
+      return;
+    }
+    const rect = profileBtnRef.current?.getBoundingClientRect();
+    if (rect) {
+      setSwitcherPos({
+        left: Math.max(12, rect.left),
+        bottom: window.innerHeight - rect.top + 8,
+      });
+    }
+    setSwitcherOpen(true);
+  };
 
   const sidebarPlaylists = userPlaylists.filter((pl) => pl.id !== 'VLLM');
   const likedCount = signedIn && likedSongs.length > 0 ? likedSongs.length : favoriteTracks.length;
@@ -222,7 +285,15 @@ export function Sidebar({ addonCount }: SidebarProps) {
       {/* Bottom Desktop Controls: Account Profile Card + Add-on Manager Trigger + Footer/Settings */}
       <div className="relative z-1 flex shrink-0 flex-col gap-2 border-t border-[var(--labelDivider)]/50 px-3 pt-2.5 pb-4">
         {signedIn ? (
-          <div className="flex items-center gap-2.5 rounded-[11px] border border-[var(--labelDivider)]/70 bg-[var(--systemQuinary)] px-2.5 py-2">
+          <button
+            ref={profileBtnRef}
+            type="button"
+            onClick={toggleSwitcher}
+            aria-expanded={switcherOpen}
+            aria-haspopup="menu"
+            title="Switch YouTube Music account"
+            className="flex w-full items-center gap-2.5 rounded-[11px] border border-[var(--labelDivider)]/70 bg-[var(--systemQuinary)] px-2.5 py-2 text-left transition-colors hover:bg-[var(--systemQuaternary)]/70"
+          >
             {authStatus?.avatarUrl ? (
               <img
                 src={authStatus.avatarUrl}
@@ -240,24 +311,19 @@ export function Sidebar({ addonCount }: SidebarProps) {
                 {authStatus?.displayName || 'YouTube Music'}
               </div>
               <div className="truncate text-[10.5px] leading-[13px] text-[var(--systemSecondary)]">
-                YouTube Music
+                {authStatus?.email || 'Switch account'}
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => signOut.mutate()}
-              disabled={signOut.isPending}
-              title="Sign out"
-              aria-label="Sign out"
-              className="grid size-7 flex-none place-items-center rounded-[8px] text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)] hover:text-[var(--systemPrimary)] disabled:opacity-50"
-            >
-              <LogOut size={14} strokeWidth={2} />
-            </button>
-          </div>
+            <ChevronsUpDown
+              size={14}
+              strokeWidth={2}
+              className="shrink-0 text-[var(--systemSecondary)]"
+            />
+          </button>
         ) : (
           <button
             type="button"
-            onClick={() => signIn.mutate()}
+            onClick={() => signIn.mutate(false)}
             disabled={signIn.isPending}
             className="flex h-9 w-full items-center justify-center gap-2 rounded-[11px] bg-[var(--keyColor)]/15 px-3 text-[12.5px] font-semibold text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25 disabled:opacity-50"
           >
@@ -303,6 +369,120 @@ export function Sidebar({ addonCount }: SidebarProps) {
           </button>
         </div>
       </div>
+
+      {switcherOpen &&
+        switcherPos &&
+        createPortal(
+          <div
+            ref={switcherMenuRef}
+            role="menu"
+            aria-label="Switch Account"
+            style={{ left: `${switcherPos.left}px`, bottom: `${switcherPos.bottom}px` }}
+            className="glass-pill animate-menu-in fixed z-50 w-[264px] rounded-[14px] p-1.5 text-[12.5px] text-[var(--systemPrimary)]"
+          >
+            <div className="px-2.5 pt-1.5 pb-1 text-[10.5px] font-semibold tracking-[0.08em] text-[var(--systemTertiary)] uppercase">
+              Switch Account
+            </div>
+
+            <div className="max-h-[240px] space-y-0.5 overflow-y-auto">
+              {accounts.map((acc) => {
+                const isSwitchingThis =
+                  switchAccount.isPending && switchAccount.variables === acc.accountId;
+                const isRemovingThis =
+                  removeAccount.isPending && removeAccount.variables === acc.accountId;
+                return (
+                  <div
+                    key={acc.accountId}
+                    className={`flex items-center gap-2 rounded-[9px] px-2 py-1.5 transition-colors ${
+                      acc.isActive ? 'bg-white/10' : 'hover:bg-white/8'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={switchAccount.isPending || removeAccount.isPending}
+                      onClick={() => {
+                        if (!acc.isActive) {
+                          switchAccount.mutate(acc.accountId, {
+                            onSuccess: () => setSwitcherOpen(false),
+                          });
+                        } else {
+                          setSwitcherOpen(false);
+                        }
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left disabled:opacity-60"
+                    >
+                      {acc.avatarUrl ? (
+                        <img
+                          src={acc.avatarUrl}
+                          alt={acc.displayName ?? 'YouTube Music'}
+                          referrerPolicy="no-referrer"
+                          className="size-7 shrink-0 rounded-full object-cover"
+                        />
+                      ) : (
+                        <div className="grid size-7 shrink-0 place-items-center rounded-full bg-[var(--keyColor)]/20 text-[var(--keyColor)]">
+                          <User size={13} strokeWidth={2.2} />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[12.5px] leading-[16px] font-semibold text-[var(--systemPrimary)]">
+                          {acc.displayName || 'YouTube Music'}
+                        </div>
+                        <div className="truncate text-[10.5px] leading-[13px] text-[var(--systemSecondary)]">
+                          {acc.email || `AuthUser ${acc.authUser}`}
+                        </div>
+                      </div>
+                      {isSwitchingThis ? (
+                        <Loader2 size={14} className="shrink-0 animate-spin text-[var(--keyColor)]" />
+                      ) : acc.isActive ? (
+                        <Check size={14} strokeWidth={2.5} className="shrink-0 text-[var(--keyColor)]" />
+                      ) : null}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={removeAccount.isPending || switchAccount.isPending}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeAccount.mutate(acc.accountId, {
+                          onSuccess: (next) => {
+                            if (!next.signedIn) setSwitcherOpen(false);
+                          },
+                        });
+                      }}
+                      title={`Sign out ${acc.displayName || 'account'}`}
+                      aria-label={`Remove ${acc.displayName || 'account'}`}
+                      className="grid size-6 shrink-0 place-items-center rounded-[6px] text-[var(--systemTertiary)] transition-colors hover:bg-white/10 hover:text-[#ff6961] disabled:opacity-50"
+                    >
+                      {isRemovingThis ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <LogOut size={12} strokeWidth={2} />
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="my-1 border-t border-[var(--vibrantDivider)]" />
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={signIn.isPending}
+              onClick={() => {
+                setSwitcherOpen(false);
+                signIn.mutate(true);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left font-semibold text-[var(--keyColor)] transition-colors hover:bg-white/10 disabled:opacity-50"
+            >
+              <UserPlus size={14} strokeWidth={2.2} />
+              <span>Add another account</span>
+            </button>
+          </div>,
+          document.body,
+        )}
     </nav>
   );
 }

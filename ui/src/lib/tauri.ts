@@ -250,9 +250,21 @@ export interface PaletteColors {
 
 export interface YouTubeAuthStatus {
   signedIn: boolean;
+  accountId: string | null;
   displayName: string | null;
+  email: string | null;
   avatarUrl: string | null;
   authUser: string;
+}
+
+export interface YouTubeAccountSummary {
+  accountId: string;
+  displayName: string | null;
+  email: string | null;
+  avatarUrl: string | null;
+  authUser: string;
+  isActive: boolean;
+  updatedAt: number;
 }
 
 export const FALLBACK_BACKDROP: BackdropTrio = {
@@ -655,16 +667,18 @@ export async function switchCurrentTrackToYoutube(): Promise<AudioFormatInfo> {
   return invoke<AudioFormatInfo>('switch_current_track_to_youtube');
 }
 
-export async function openYouTubeLogin(): Promise<void> {
+export async function openYouTubeLogin(addAccount = false): Promise<void> {
   if (!isTauriRuntime()) return;
-  return invoke<void>('open_youtube_login');
+  return invoke<void>('open_youtube_login', { addAccount });
 }
 
 export async function getYouTubeAuthStatus(): Promise<YouTubeAuthStatus> {
   if (!isTauriRuntime()) {
     return {
       signedIn: false,
+      accountId: null,
       displayName: null,
+      email: null,
       avatarUrl: null,
       authUser: '0',
     };
@@ -672,11 +686,32 @@ export async function getYouTubeAuthStatus(): Promise<YouTubeAuthStatus> {
   return invoke<YouTubeAuthStatus>('get_youtube_auth_status');
 }
 
+export async function listYouTubeAccounts(): Promise<YouTubeAccountSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<YouTubeAccountSummary[]>('list_youtube_accounts');
+}
+
+export async function switchYouTubeAccount(accountId: string): Promise<YouTubeAuthStatus> {
+  if (!isTauriRuntime()) {
+    return getYouTubeAuthStatus();
+  }
+  return invoke<YouTubeAuthStatus>('switch_youtube_account', { accountId });
+}
+
+export async function removeYouTubeAccount(accountId: string): Promise<YouTubeAuthStatus> {
+  if (!isTauriRuntime()) {
+    return getYouTubeAuthStatus();
+  }
+  return invoke<YouTubeAuthStatus>('remove_youtube_account', { accountId });
+}
+
 export async function logoutYouTube(): Promise<YouTubeAuthStatus> {
   if (!isTauriRuntime()) {
     return {
       signedIn: false,
+      accountId: null,
       displayName: null,
+      email: null,
       avatarUrl: null,
       authUser: '0',
     };

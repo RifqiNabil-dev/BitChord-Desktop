@@ -10,7 +10,7 @@ use crate::models::{
     StoredAuthSession,
 };
 
-const CURRENT_SCHEMA_VERSION: i32 = 2;
+const CURRENT_SCHEMA_VERSION: i32 = 3;
 pub const SETTING_ADDON_RESOLUTION_MODE: &str = "addon_resolution_mode";
 
 /// Thread-safe SQLite persistence layer backed by `rusqlite` (`bundled`).
@@ -168,7 +168,7 @@ impl Database {
                 "#,
             )?;
         }
-        if version < CURRENT_SCHEMA_VERSION {
+        if version < 2 {
             conn.execute_batch(
                 r#"
                 CREATE TABLE IF NOT EXISTS auth_sessions (
@@ -182,6 +182,54 @@ impl Database {
                 );
 
                 PRAGMA user_version = 2;
+                "#,
+            )?;
+        }
+        if version < CURRENT_SCHEMA_VERSION {
+            // Safe v2 -> v3 migration preserving existing single-account sessions while
+            // upgrading auth_sessions to support multiple accounts per provider.
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS auth_sessions_v3 (
+                    account_id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL DEFAULT 'youtube_music',
+                    cookie_header TEXT NOT NULL,
+                    sapisid TEXT NOT NULL,
+                    auth_user TEXT NOT NULL,
+                    display_name TEXT,
+                    email TEXT,
+                    avatar_url TEXT,
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL
+                );
+
+                INSERT OR IGNORE INTO auth_sessions_v3 (
+                    account_id, provider, cookie_header, sapisid, auth_user,
+                    display_name, email, avatar_url, is_active, updated_at
+                )
+                SELECT
+                    CASE
+                        WHEN display_name IS NOT NULL AND trim(display_name) != ''
+                            THEN provider || ':' || lower(trim(display_name)) || ':' || auth_user
+                        ELSE provider || ':default:' || auth_user
+                    END,
+                    provider,
+                    cookie_header,
+                    sapisid,
+                    auth_user,
+                    display_name,
+                    NULL,
+                    avatar_url,
+                    1,
+                    updated_at
+                FROM auth_sessions;
+
+                DROP TABLE auth_sessions;
+                ALTER TABLE auth_sessions_v3 RENAME TO auth_sessions;
+                CREATE INDEX IF NOT EXISTS idx_auth_sessions_provider_active
+                    ON auth_sessions(provider, is_active DESC, updated_at DESC);
+
+                PRAGMA user_version = 3;
                 "#,
             )?;
         }
@@ -494,84 +542,206 @@ impl Database {
         Ok(())
     }
 
-    /// Reads a persisted authentication session for `provider` (e.g. `"youtube_music"`).
-    pub fn get_auth_session(&self, provider: &str) -> CoreResult<Option<StoredAuthSession>> {
+    fn map_auth_session_row(row: &Row<'_>) -> rusqlite::Result<StoredAuthSession> {
+        Ok(StoredAuthSession {
+            account_id: row.get(0)?,
+            provider: row.get(1)?,
+            cookie_header: row.get(2)?,
+            sapisid: row.get(3)?,
+            auth_user: row.get(4)?,
+            display_name: row.get(5)?,
+            email: row.get(6)?,
+            avatar_url: row.get(7)?,
+            is_active: row.get::<_, i64>(8)? != 0,
+            updated_at: row.get(9)?,
+        })
+    }
+
+    /// Lists all persisted authentication sessions for `provider`, active account first.
+    pub fn list_auth_sessions(&self, provider: &str) -> CoreResult<Vec<StoredAuthSession>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT account_id, provider, cookie_header, sapisid, auth_user,
+                   display_name, email, avatar_url, is_active, updated_at
+            FROM auth_sessions
+            WHERE provider = ?1
+            ORDER BY is_active DESC, updated_at DESC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![provider], Self::map_auth_session_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Reads the currently active authentication session for `provider` (or most recent fallback).
+    pub fn get_active_auth_session(&self, provider: &str) -> CoreResult<Option<StoredAuthSession>> {
         let conn = self.conn.lock().expect("database mutex poisoned");
         let row = conn
             .query_row(
                 r#"
-                SELECT provider, cookie_header, sapisid, auth_user, display_name, avatar_url, updated_at
+                SELECT account_id, provider, cookie_header, sapisid, auth_user,
+                       display_name, email, avatar_url, is_active, updated_at
                 FROM auth_sessions
                 WHERE provider = ?1
+                ORDER BY is_active DESC, updated_at DESC
+                LIMIT 1
                 "#,
                 params![provider],
-                |row| {
-                    Ok(StoredAuthSession {
-                        provider: row.get(0)?,
-                        cookie_header: row.get(1)?,
-                        sapisid: row.get(2)?,
-                        auth_user: row.get(3)?,
-                        display_name: row.get(4)?,
-                        avatar_url: row.get(5)?,
-                        updated_at: row.get(6)?,
-                    })
-                },
+                Self::map_auth_session_row,
             )
             .optional()?;
         Ok(row)
     }
 
-    /// Inserts or replaces an authentication session in `auth_sessions`.
+    /// Backward-compatible alias returning the active session for `provider`.
+    pub fn get_auth_session(&self, provider: &str) -> CoreResult<Option<StoredAuthSession>> {
+        self.get_active_auth_session(provider)
+    }
+
+    /// Fetches a single stored session by its `account_id`.
+    pub fn get_auth_session_by_id(&self, account_id: &str) -> CoreResult<Option<StoredAuthSession>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT account_id, provider, cookie_header, sapisid, auth_user,
+                       display_name, email, avatar_url, is_active, updated_at
+                FROM auth_sessions
+                WHERE account_id = ?1
+                "#,
+                params![account_id],
+                Self::map_auth_session_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Inserts or updates an authentication session in `auth_sessions`.
+    /// When `session.is_active` is `true`, all other accounts for the same provider are deactivated.
     pub fn upsert_auth_session(&self, session: &StoredAuthSession) -> CoreResult<()> {
         let now = if session.updated_at > 0 {
             session.updated_at
         } else {
             Utc::now().timestamp()
         };
-        let conn = self.conn.lock().expect("database mutex poisoned");
-        conn.execute(
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        if session.is_active {
+            tx.execute(
+                "UPDATE auth_sessions SET is_active = 0 WHERE provider = ?1 AND account_id != ?2",
+                params![session.provider, session.account_id],
+            )?;
+        }
+        tx.execute(
             r#"
             INSERT INTO auth_sessions (
-                provider, cookie_header, sapisid, auth_user, display_name, avatar_url, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-            ON CONFLICT(provider) DO UPDATE SET
+                account_id, provider, cookie_header, sapisid, auth_user,
+                display_name, email, avatar_url, is_active, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(account_id) DO UPDATE SET
+                provider = excluded.provider,
                 cookie_header = excluded.cookie_header,
                 sapisid = excluded.sapisid,
                 auth_user = excluded.auth_user,
                 display_name = excluded.display_name,
+                email = COALESCE(excluded.email, auth_sessions.email),
                 avatar_url = excluded.avatar_url,
+                is_active = excluded.is_active,
                 updated_at = excluded.updated_at
             "#,
             params![
+                session.account_id,
                 session.provider,
                 session.cookie_header,
                 session.sapisid,
                 session.auth_user,
                 session.display_name,
+                session.email,
                 session.avatar_url,
+                i64::from(session.is_active),
                 now,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Updates cached profile metadata (`display_name`, `avatar_url`) for an existing session.
-    pub fn update_auth_profile(
+    /// Marks `account_id` as the sole active account for `provider` and returns it.
+    pub fn set_active_auth_session(
         &self,
         provider: &str,
+        account_id: &str,
+    ) -> CoreResult<Option<StoredAuthSession>> {
+        let now = Utc::now().timestamp();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM auth_sessions WHERE provider = ?1 AND account_id = ?2",
+            params![provider, account_id],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE auth_sessions SET is_active = 0 WHERE provider = ?1",
+            params![provider],
+        )?;
+        tx.execute(
+            "UPDATE auth_sessions SET is_active = 1, updated_at = ?1 WHERE provider = ?2 AND account_id = ?3",
+            params![now, provider, account_id],
+        )?;
+        let active = tx
+            .query_row(
+                r#"
+                SELECT account_id, provider, cookie_header, sapisid, auth_user,
+                       display_name, email, avatar_url, is_active, updated_at
+                FROM auth_sessions
+                WHERE account_id = ?1
+                "#,
+                params![account_id],
+                Self::map_auth_session_row,
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(active)
+    }
+
+    /// Updates cached profile metadata (`display_name`, `email`, `avatar_url`) for an existing account.
+    pub fn update_auth_profile(
+        &self,
+        account_id: &str,
         display_name: Option<&str>,
+        email: Option<&str>,
         avatar_url: Option<&str>,
     ) -> CoreResult<bool> {
         let now = Utc::now().timestamp();
         let conn = self.conn.lock().expect("database mutex poisoned");
         let changed = conn.execute(
-            "UPDATE auth_sessions SET display_name = ?1, avatar_url = ?2, updated_at = ?3 WHERE provider = ?4",
-            params![display_name, avatar_url, now, provider],
+            r#"
+            UPDATE auth_sessions
+            SET display_name = COALESCE(?1, display_name),
+                email = COALESCE(?2, email),
+                avatar_url = COALESCE(?3, avatar_url),
+                updated_at = ?4
+            WHERE account_id = ?5
+            "#,
+            params![display_name, email, avatar_url, now, account_id],
         )?;
         Ok(changed > 0)
     }
 
-    /// Deletes a stored authentication session by provider.
+    /// Deletes a single stored authentication session by `account_id`.
+    pub fn delete_auth_session_by_id(&self, account_id: &str) -> CoreResult<bool> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let deleted = conn.execute(
+            "DELETE FROM auth_sessions WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Deletes all stored authentication sessions for `provider`.
     pub fn delete_auth_session(&self, provider: &str) -> CoreResult<bool> {
         let conn = self.conn.lock().expect("database mutex poisoned");
         let deleted = conn.execute(
@@ -712,28 +882,64 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         assert!(db.get_auth_session("youtube_music").unwrap().is_none());
 
-        let session = StoredAuthSession {
+        let alice = StoredAuthSession {
+            account_id: "youtube_music:alice@example.com:0".to_string(),
             provider: "youtube_music".to_string(),
             cookie_header: "SID=abc; SAPISID=xyz".to_string(),
             sapisid: "xyz".to_string(),
             auth_user: "0".to_string(),
             display_name: Some("Alice".to_string()),
-            avatar_url: Some("https://lh3.googleusercontent.com/a/avatar".to_string()),
+            email: Some("alice@example.com".to_string()),
+            avatar_url: Some("https://lh3.googleusercontent.com/a/alice".to_string()),
+            is_active: true,
             updated_at: 1_700_000_000,
         };
-        db.upsert_auth_session(&session).unwrap();
+        let bob = StoredAuthSession {
+            account_id: "youtube_music:bob@example.com:0".to_string(),
+            provider: "youtube_music".to_string(),
+            cookie_header: "SID=def; SAPISID=uvw".to_string(),
+            sapisid: "uvw".to_string(),
+            auth_user: "0".to_string(),
+            display_name: Some("Bob".to_string()),
+            email: Some("bob@example.com".to_string()),
+            avatar_url: Some("https://lh3.googleusercontent.com/a/bob".to_string()),
+            is_active: true,
+            updated_at: 1_700_000_100,
+        };
 
-        let loaded = db.get_auth_session("youtube_music").unwrap().unwrap();
-        assert_eq!(loaded.sapisid, "xyz");
-        assert_eq!(loaded.display_name.as_deref(), Some("Alice"));
-        assert_eq!(loaded.auth_user, "0");
+        db.upsert_auth_session(&alice).unwrap();
+        db.upsert_auth_session(&bob).unwrap();
+
+        let all = db.list_auth_sessions("youtube_music").unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].account_id, bob.account_id);
+        assert!(all[0].is_active);
+        assert!(!all[1].is_active);
+
+        let switched = db
+            .set_active_auth_session("youtube_music", &alice.account_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(switched.account_id, alice.account_id);
+        assert!(switched.is_active);
 
         assert!(db
-            .update_auth_profile("youtube_music", Some("Alice B."), Some("https://example.com/a.jpg"))
+            .update_auth_profile(
+                &alice.account_id,
+                Some("Alice B."),
+                Some("alice@example.com"),
+                Some("https://example.com/a.jpg"),
+            )
             .unwrap());
-        let updated = db.get_auth_session("youtube_music").unwrap().unwrap();
+        let updated = db
+            .get_auth_session_by_id(&alice.account_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(updated.display_name.as_deref(), Some("Alice B."));
-        assert_eq!(updated.avatar_url.as_deref(), Some("https://example.com/a.jpg"));
+        assert_eq!(updated.email.as_deref(), Some("alice@example.com"));
+
+        assert!(db.delete_auth_session_by_id(&alice.account_id).unwrap());
+        assert_eq!(db.list_auth_sessions("youtube_music").unwrap().len(), 1);
 
         assert!(db.delete_auth_session("youtube_music").unwrap());
         assert!(db.get_auth_session("youtube_music").unwrap().is_none());

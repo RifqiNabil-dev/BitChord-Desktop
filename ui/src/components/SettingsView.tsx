@@ -1,8 +1,24 @@
-import { LogIn, LogOut, Monitor, Moon, Puzzle, Sliders, Sparkles, Sun, User } from 'lucide-react';
+import { useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  Loader2,
+  LogIn,
+  LogOut,
+  Monitor,
+  Moon,
+  Puzzle,
+  Sliders,
+  Sparkles,
+  Sun,
+  User,
+  UserPlus,
+} from 'lucide-react';
 import {
   useAddonResolutionModeQuery,
   useAppInfoQuery,
   useSetAddonResolutionModeMutation,
+  useYouTubeAccountsQuery,
   useYouTubeAuthMutations,
   useYouTubeAuthQuery,
 } from '@/hooks/useMusicQueries';
@@ -45,9 +61,11 @@ export function SettingsView() {
   const setAddonModalOpen = usePlayerStore((s) => s.setAddonModalOpen);
   const { data: appInfo } = useAppInfoQuery();
   const { data: authStatus } = useYouTubeAuthQuery();
-  const { signIn, signOut } = useYouTubeAuthMutations();
+  const { data: accounts = [] } = useYouTubeAccountsQuery();
+  const { signIn, switchAccount, removeAccount, signOut } = useYouTubeAuthMutations();
   const { data: resolutionMode = 'beforePlay' } = useAddonResolutionModeQuery();
   const setResolutionModeMutation = useSetAddonResolutionModeMutation();
+  const [switcherOpen, setSwitcherOpen] = useState(false);
   const signedIn = Boolean(authStatus?.signedIn);
 
   return (
@@ -68,38 +86,134 @@ export function SettingsView() {
         </div>
         <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-5">
           {signedIn ? (
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex min-w-0 items-center gap-3.5">
-                {authStatus?.avatarUrl ? (
-                  <img
-                    src={authStatus.avatarUrl}
-                    alt={authStatus.displayName ?? 'YouTube Music'}
-                    referrerPolicy="no-referrer"
-                    className="size-11 shrink-0 rounded-full object-cover"
-                  />
-                ) : (
-                  <div className="grid size-11 shrink-0 place-items-center rounded-full bg-[var(--keyColor)]/20 text-[var(--keyColor)]">
-                    <User className="h-5 w-5" />
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-4">
+                <button
+                  type="button"
+                  onClick={() => setSwitcherOpen((v) => !v)}
+                  aria-expanded={switcherOpen}
+                  className="flex min-w-0 flex-1 items-center gap-3.5 rounded-[10px] p-1 -m-1 text-left transition-colors hover:bg-[var(--systemQuaternary)]/50"
+                >
+                  {authStatus?.avatarUrl ? (
+                    <img
+                      src={authStatus.avatarUrl}
+                      alt={authStatus.displayName ?? 'YouTube Music'}
+                      referrerPolicy="no-referrer"
+                      className="size-11 shrink-0 rounded-full object-cover"
+                    />
+                  ) : (
+                    <div className="grid size-11 shrink-0 place-items-center rounded-full bg-[var(--keyColor)]/20 text-[var(--keyColor)]">
+                      <User className="h-5 w-5" />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[15px] font-semibold text-[var(--systemPrimary)]">
+                        {authStatus?.displayName || 'YouTube Music Account'}
+                      </span>
+                      <ChevronDown
+                        className={`h-4 w-4 shrink-0 text-[var(--systemSecondary)] transition-transform ${
+                          switcherOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </div>
+                    <div className="truncate text-[12px] text-[var(--systemSecondary)]">
+                      {authStatus?.email
+                        ? `${authStatus.email} · ${accounts.length} saved account${accounts.length === 1 ? '' : 's'}`
+                        : `Signed in to YouTube Music · ${accounts.length} saved account${accounts.length === 1 ? '' : 's'}`}
+                    </div>
                   </div>
-                )}
-                <div className="min-w-0">
-                  <div className="truncate text-[15px] font-semibold text-[var(--systemPrimary)]">
-                    {authStatus?.displayName || 'YouTube Music Account'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => signIn.mutate(true)}
+                  disabled={signIn.isPending}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--keyColor)]/15 px-3.5 py-1.5 text-[12px] font-semibold text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25 disabled:opacity-50"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  <span>Add account</span>
+                </button>
+              </div>
+
+              {switcherOpen && (
+                <div className="space-y-1.5 border-t border-[var(--labelDivider)] pt-3.5">
+                  <div className="text-[11px] font-semibold tracking-[0.08em] text-[var(--systemTertiary)] uppercase">
+                    Switch Account
                   </div>
-                  <div className="text-[12px] text-[var(--systemSecondary)]">
-                    Signed in to YouTube Music · Synced Home, Liked Music &amp; Playlists
+                  <div className="space-y-1">
+                    {accounts.map((acc) => {
+                      const isSwitchingThis =
+                        switchAccount.isPending && switchAccount.variables === acc.accountId;
+                      const isRemovingThis =
+                        removeAccount.isPending && removeAccount.variables === acc.accountId;
+                      return (
+                        <div
+                          key={acc.accountId}
+                          className={`flex items-center gap-2 rounded-[10px] border px-3 py-2 transition-colors ${
+                            acc.isActive
+                              ? 'border-[var(--keyColor)]/40 bg-[var(--keyColor)]/10'
+                              : 'border-[var(--labelDivider)] bg-transparent hover:bg-[var(--systemQuaternary)]/40'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            disabled={switchAccount.isPending || removeAccount.isPending}
+                            onClick={() => {
+                              if (!acc.isActive) {
+                                switchAccount.mutate(acc.accountId);
+                              }
+                            }}
+                            className="flex min-w-0 flex-1 items-center gap-3 text-left disabled:opacity-60"
+                          >
+                            {acc.avatarUrl ? (
+                              <img
+                                src={acc.avatarUrl}
+                                alt={acc.displayName ?? 'YouTube Music'}
+                                referrerPolicy="no-referrer"
+                                className="size-8 shrink-0 rounded-full object-cover"
+                              />
+                            ) : (
+                              <div className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--keyColor)]/20 text-[var(--keyColor)]">
+                                <User className="h-4 w-4" />
+                              </div>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[13px] font-semibold text-[var(--systemPrimary)]">
+                                {acc.displayName || 'YouTube Music'}
+                              </div>
+                              <div className="truncate text-[11px] text-[var(--systemSecondary)]">
+                                {acc.email || `AuthUser ${acc.authUser}`}
+                              </div>
+                            </div>
+                            {isSwitchingThis ? (
+                              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--keyColor)]" />
+                            ) : acc.isActive ? (
+                              <Check className="h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+                            ) : null}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={removeAccount.isPending || switchAccount.isPending}
+                            onClick={() => removeAccount.mutate(acc.accountId)}
+                            title={`Sign out ${acc.displayName || 'account'}`}
+                            aria-label={`Remove ${acc.displayName || 'account'}`}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--labelDivider)] px-2.5 py-1 text-[11px] font-semibold text-[var(--systemSecondary)] transition-colors hover:border-[#ff6961]/50 hover:text-[#ff6961] disabled:opacity-50"
+                          >
+                            {isRemovingThis ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <LogOut className="h-3 w-3" />
+                            )}
+                            <span>Remove</span>
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => signOut.mutate()}
-                disabled={signOut.isPending}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--labelDivider)] bg-transparent px-4 py-1.5 text-[12px] font-semibold text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)] disabled:opacity-50"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                <span>Sign out</span>
-              </button>
+              )}
             </div>
           ) : (
             <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
@@ -114,7 +228,7 @@ export function SettingsView() {
               </div>
               <button
                 type="button"
-                onClick={() => signIn.mutate()}
+                onClick={() => signIn.mutate(false)}
                 disabled={signIn.isPending}
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--button-pill-bg)] px-4 py-2 text-[12px] font-semibold text-[var(--button-pill-color)] transition-transform active:scale-95 disabled:opacity-50"
               >
@@ -123,9 +237,11 @@ export function SettingsView() {
               </button>
             </div>
           )}
-          {(signIn.isError || signOut.isError) && (
+          {(signIn.isError || switchAccount.isError || removeAccount.isError || signOut.isError) && (
             <p className="mt-3 text-[11px] text-[#ff6961]">
-              {extractErrorMessage(signIn.error ?? signOut.error)}
+              {extractErrorMessage(
+                signIn.error ?? switchAccount.error ?? removeAccount.error ?? signOut.error,
+              )}
             </p>
           )}
         </div>

@@ -103,6 +103,9 @@ fn spawn_event_bridge(
                     EngineEvent::QueueChanged(payload) => {
                         let _ = app_for_events.emit("player://queue-changed", payload);
                     }
+                    EngineEvent::YouTubeAuthChanged(payload) => {
+                        let _ = app_for_events.emit("auth://youtube-changed", payload);
+                    }
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::debug!(skipped, "Event bridge lagged behind EngineEvent channel");
@@ -347,6 +350,9 @@ pub fn run() {
             commands::get_app_info,
             commands::open_youtube_login,
             commands::get_youtube_auth_status,
+            commands::list_youtube_accounts,
+            commands::switch_youtube_account,
+            commands::remove_youtube_account,
             commands::logout_youtube,
             commands::get_user_playlists,
             commands::get_liked_songs,

@@ -96,6 +96,7 @@ export function App() {
       listenQueueChanged((q) => usePlayerStore.getState().applyQueueChanged(q)),
       listenYouTubeAuthChanged((status) => {
         queryClient.setQueryData(['youtube-auth'], status);
+        queryClient.invalidateQueries({ queryKey: ['youtube-accounts'] });
         queryClient.invalidateQueries({ queryKey: ['home-feed'] });
         queryClient.invalidateQueries({ queryKey: ['user-playlists'] });
         queryClient.invalidateQueries({ queryKey: ['liked-songs'] });

@@ -750,7 +750,9 @@ pub struct PaletteColors {
 #[serde(rename_all = "camelCase")]
 pub struct YouTubeAuthStatus {
     pub signed_in: bool,
+    pub account_id: Option<String>,
     pub display_name: Option<String>,
+    pub email: Option<String>,
     pub avatar_url: Option<String>,
     pub auth_user: String,
 }
@@ -759,22 +761,40 @@ impl Default for YouTubeAuthStatus {
     fn default() -> Self {
         Self {
             signed_in: false,
+            account_id: None,
             display_name: None,
+            email: None,
             avatar_url: None,
             auth_user: "0".to_string(),
         }
     }
 }
 
+/// Summary of a saved YouTube Music account (without raw cookies) for multi-account switching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YouTubeAccountSummary {
+    pub account_id: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub avatar_url: Option<String>,
+    pub auth_user: String,
+    pub is_active: bool,
+    pub updated_at: i64,
+}
+
 /// Persisted authentication session row stored in SQLite (`auth_sessions`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredAuthSession {
+    pub account_id: String,
     pub provider: String,
     pub cookie_header: String,
     pub sapisid: String,
     pub auth_user: String,
     pub display_name: Option<String>,
+    pub email: Option<String>,
     pub avatar_url: Option<String>,
+    pub is_active: bool,
     pub updated_at: i64,
 }
