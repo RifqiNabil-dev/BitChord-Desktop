@@ -1,0 +1,30 @@
+# Rust & Cargo
+target/
+Cargo.lock
+
+# Reference Android Repository (local-only, git-ignored)
+reference/
+
+# Frontend / Node
+ui/node_modules/
+ui/dist/
+ui/.vite/
+
+# Tauri Generated Artifacts
+src-tauri/gen/
+
+# SQLite Databases & Local State
+*.db
+*.db-wal
+*.db-shm
+
+# Environment & Secrets
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/

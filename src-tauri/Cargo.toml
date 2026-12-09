@@ -1,0 +1,31 @@
+[package]
+name = "bitchord-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "BitChord Desktop (Windows Native) - Tauri v2 adapter"
+
+[lib]
+name = "bitchord_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "bitchord-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+bitchord-core.workspace = true
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+window-vibrancy = "0.5"
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Media", "Foundation", "Storage_Streams"] }

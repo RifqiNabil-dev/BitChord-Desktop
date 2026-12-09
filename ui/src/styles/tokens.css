@@ -1,0 +1,62 @@
+:root {
+  --font-sans: 'DM Sans', system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+
+  /* Light Palette */
+  --pageBG: rgba(255, 255, 255, 0.84);
+  --systemPrimary: rgba(0, 0, 0, 0.88);
+  --systemSecondary: rgba(0, 0, 0, 0.56);
+  --systemTertiary: rgba(0, 0, 0, 0.48);
+  --systemQuaternary: rgba(0, 0, 0, 0.1);
+  --systemQuinary: rgba(0, 0, 0, 0.05);
+
+  --keyColor: #d60017;
+  --keyColorBG: #d60017;
+  --selectionColor: #d60017;
+  --systemRed: #ff3b30;
+  --systemGreen: #28cd41;
+  --systemBlue: #007aff;
+
+  --labelDivider: rgba(0, 0, 0, 0.15);
+  --glassMaterialBackground: rgba(245, 245, 247, 0.72);
+  --glassMaterialShadowColor: rgba(0, 0, 0, 0.1);
+  --glassMaterialInnerStroke: rgba(0, 0, 0, 0.06);
+  --navSidebarSelectedState: rgba(60, 60, 67, 0.1);
+  --tracklistHoverColor: rgba(0, 0, 0, 0.06);
+
+  /* Layout & Radii */
+  --titlebar-height: 36px;
+  --sidebar-width: 260px;
+  --player-pill-height: 56px;
+  --radius-artwork-small: 5px;
+  --radius-artwork-medium: 7px;
+  --radius-artwork-large: 10px;
+  --radius-nav-item: 8px;
+  --radius-modal: 14px;
+  --radius-pill: 1000px;
+
+  /* Motion */
+  --ease-out-panel: cubic-bezier(0.215, 0.61, 0.355, 1);
+}
+
+:root[data-theme='dark'] {
+  --pageBG: rgba(22, 22, 24, 0.52);
+  --systemPrimary: rgba(255, 255, 255, 0.92);
+  --systemSecondary: rgba(255, 255, 255, 0.64);
+  --systemTertiary: rgba(255, 255, 255, 0.4);
+  --systemQuaternary: rgba(255, 255, 255, 0.1);
+  --systemQuinary: rgba(255, 255, 255, 0.05);
+
+  --keyColor: #fa586a;
+  --keyColorBG: #fa233b;
+  --selectionColor: #c11b2e;
+  --systemRed: #ff453a;
+  --systemGreen: #32d74b;
+  --systemBlue: #0a84ff;
+
+  --labelDivider: rgba(255, 255, 255, 0.08);
+  --glassMaterialBackground: rgba(38, 38, 40, 0.6);
+  --glassMaterialShadowColor: rgba(0, 0, 0, 0.25);
+  --glassMaterialInnerStroke: rgba(255, 255, 255, 0.16);
+  --navSidebarSelectedState: rgba(255, 255, 255, 0.08);
+  --tracklistHoverColor: rgba(255, 255, 255, 0.06);
+}
