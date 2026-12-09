@@ -11,7 +11,7 @@ use crate::innertube::InnerTubeClient;
 use crate::lyrics::{LyricsManager, LyricsQuery};
 use crate::models::{
     AddonConfig, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState, QueueTier,
-    QueueTimeline, Track,
+    QueueTimeline, RepeatMode, Track,
 };
 use crate::palette::extract_palette_from_url;
 use crate::storage::Database;
@@ -25,6 +25,7 @@ pub enum EngineEvent {
     Progress { position_ms: u64, duration_ms: u64 },
     AudioFormatChanged(Option<AudioFormatInfo>),
     PaletteChanged(Option<PaletteColors>),
+    QueueChanged(QueueTimeline),
 }
 
 /// Top-level pure Rust facade coordinating storage, InnerTube, add-ons, queue, audio, and lyrics.
@@ -66,11 +67,17 @@ impl PlayerEngine {
         let queue_cb = Arc::clone(&queue);
         audio.set_event_callback(move |ev| match ev {
             AudioPipelineEvent::TrackPromoted { track, format } => {
-                if let Ok(mut q) = queue_cb.write() {
+                let snapshot = if let Ok(mut q) = queue_cb.write() {
                     let _ = q.advance_next();
-                }
+                    Some(q.clone())
+                } else {
+                    None
+                };
                 let _ = events_cb.send(EngineEvent::TrackChanged(Some(track)));
                 let _ = events_cb.send(EngineEvent::AudioFormatChanged(Some(format)));
+                if let Some(q) = snapshot {
+                    let _ = events_cb.send(EngineEvent::QueueChanged(q));
+                }
             }
             AudioPipelineEvent::TrackEnded => {
                 let _ = events_cb.send(EngineEvent::Progress {
@@ -162,18 +169,64 @@ impl PlayerEngine {
             .clone()
     }
 
-    pub fn play_next(&self, track: Track) {
-        self.queue
-            .write()
-            .expect("queue lock poisoned")
-            .play_next(track);
+    pub fn play_next(&self, track: Track) -> QueueTimeline {
+        let snapshot = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            q.play_next(track);
+            q.clone()
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot.clone()));
+        snapshot
     }
 
-    pub fn add_to_queue(&self, track: Track) {
-        self.queue
-            .write()
-            .expect("queue lock poisoned")
-            .add_to_queue(track);
+    pub fn add_to_queue(&self, track: Track) -> QueueTimeline {
+        let snapshot = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            q.add_to_queue(track);
+            q.clone()
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot.clone()));
+        snapshot
+    }
+
+    pub fn remove_queue_item(&self, queue_entry_id: &str) -> QueueTimeline {
+        let snapshot = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            q.remove_item(queue_entry_id);
+            q.clone()
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot.clone()));
+        snapshot
+    }
+
+    pub fn clear_user_queue(&self) -> QueueTimeline {
+        let snapshot = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            q.clear_user_queue();
+            q.clone()
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot.clone()));
+        snapshot
+    }
+
+    pub fn set_repeat_mode(&self, mode: RepeatMode) -> QueueTimeline {
+        let snapshot = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            q.set_repeat_mode(mode);
+            q.clone()
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot.clone()));
+        snapshot
+    }
+
+    pub fn toggle_shuffle(&self) -> QueueTimeline {
+        let snapshot = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            q.toggle_shuffle();
+            q.clone()
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot.clone()));
+        snapshot
     }
 
     pub fn start_context_queue(
@@ -182,22 +235,20 @@ impl PlayerEngine {
         selected_index: usize,
         source_title: Option<&str>,
     ) -> Option<Track> {
-        let mut q = self.queue.write().expect("queue lock poisoned");
-        q.start_context(tracks, selected_index, source_title);
-        q.current_track().cloned()
+        let (current, snapshot) = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            q.start_context(tracks, selected_index, source_title);
+            (q.current_track().cloned(), q.clone())
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot));
+        current
     }
 
-    /// Resolves a `Track` (add-ons first -> automatic InnerTube fallback), starts WASAPI
-    /// audio playback, and broadcasts `TrackChanged`, `AudioFormatChanged`, and `StateChanged`.
-    pub async fn play_track(
+    async fn play_resolved_track(
         &self,
         track: Track,
         output_supports_lossless: bool,
     ) -> CoreResult<AudioFormatInfo> {
-        {
-            let mut q = self.queue.write().expect("queue lock poisoned");
-            q.start_one_off(track.clone(), track.playback_source.as_deref());
-        }
         let _ = self.events.send(EngineEvent::TrackChanged(Some(track.clone())));
 
         let spec = self
@@ -219,6 +270,83 @@ impl PlayerEngine {
         });
         let _ = self.events.send(EngineEvent::StateChanged(state));
         Ok(format_info)
+    }
+
+    /// Resolves a `Track` (add-ons first -> automatic InnerTube fallback), starts WASAPI
+    /// audio playback, and broadcasts `TrackChanged`, `AudioFormatChanged`, `QueueChanged`, and `StateChanged`.
+    pub async fn play_track(
+        &self,
+        track: Track,
+        output_supports_lossless: bool,
+    ) -> CoreResult<AudioFormatInfo> {
+        let snapshot = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            q.start_one_off(track.clone(), track.playback_source.as_deref());
+            q.clone()
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot));
+        self.play_resolved_track(track, output_supports_lossless).await
+    }
+
+    /// Advances the queue to the next track and starts playback if available.
+    pub async fn play_next_in_queue(
+        &self,
+        output_supports_lossless: bool,
+    ) -> CoreResult<Option<AudioFormatInfo>> {
+        let (next, snapshot) = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            let next = q.advance_next().cloned();
+            (next, q.clone())
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot));
+        match next {
+            Some(track) => Ok(Some(
+                self.play_resolved_track(track, output_supports_lossless)
+                    .await?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Moves to the previous track in the queue and starts playback if available.
+    pub async fn play_previous_in_queue(
+        &self,
+        output_supports_lossless: bool,
+    ) -> CoreResult<Option<AudioFormatInfo>> {
+        let (prev, snapshot) = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            let prev = q.advance_previous().cloned();
+            (prev, q.clone())
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot));
+        match prev {
+            Some(track) => Ok(Some(
+                self.play_resolved_track(track, output_supports_lossless)
+                    .await?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Jumps to a specific queue index enforcing 3-tier invariants and plays that track.
+    pub async fn jump_to_queue_index(
+        &self,
+        index: usize,
+        output_supports_lossless: bool,
+    ) -> CoreResult<Option<AudioFormatInfo>> {
+        let (target, snapshot) = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            let target = q.jump_to(index).cloned();
+            (target, q.clone())
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot));
+        match target {
+            Some(track) => Ok(Some(
+                self.play_resolved_track(track, output_supports_lossless)
+                    .await?,
+            )),
+            None => Ok(None),
+        }
     }
 
     /// Resolves and plays a YouTube Music `video_id` directly to Windows speakers via WASAPI.
@@ -372,6 +500,14 @@ impl PlayerEngine {
 
     pub fn reorder_addons(&self, ordered_ids: &[String]) -> CoreResult<()> {
         self.addons.reorder(ordered_ids)
+    }
+
+    pub fn set_addon_quality(
+        &self,
+        addon_id: &str,
+        picked_quality: Option<&str>,
+    ) -> CoreResult<bool> {
+        self.addons.set_picked_quality(addon_id, picked_quality)
     }
 
     pub fn remove_addon(&self, addon_id: &str) -> CoreResult<bool> {

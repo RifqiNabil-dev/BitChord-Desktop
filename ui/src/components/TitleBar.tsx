@@ -1,10 +1,16 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Copy, Minus, Square, X } from 'lucide-react';
 import { isTauriRuntime } from '@/lib/tauri';
 
 export function TitleBar() {
   const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const win = getCurrentWindow();
+    win.isMaximized().then(setMaximized).catch(() => {});
+  }, []);
 
   const handleMinimize = async () => {
     if (!isTauriRuntime()) return;
@@ -26,11 +32,15 @@ export function TitleBar() {
   return (
     <header
       data-tauri-drag-region
-      className="flex h-9 shrink-0 items-center justify-between border-b border-[var(--labelDivider)] pl-4 select-none"
+      onDoubleClick={handleToggleMaximize}
+      className="z-30 flex h-[var(--titlebar-height)] shrink-0 items-center justify-between border-b border-[var(--labelDivider)] bg-transparent pl-4 select-none"
     >
-      <div data-tauri-drag-region className="flex items-center gap-2 text-xs font-semibold tracking-tight text-[var(--systemSecondary)]">
-        <span className="inline-block h-2 w-2 rounded-full bg-[var(--keyColor)]" />
-        <span>BitChord</span>
+      <div
+        data-tauri-drag-region
+        className="flex items-center gap-2 text-[12px] font-semibold tracking-tight text-[var(--systemSecondary)]"
+      >
+        <span className="inline-block h-2 w-2 rounded-full bg-[var(--keyColor)] shadow-[0_0_8px_var(--keyColor)]" />
+        <span data-tauri-drag-region>BitChord</span>
       </div>
 
       <div className="flex h-full items-center">
@@ -38,7 +48,7 @@ export function TitleBar() {
           type="button"
           onClick={handleMinimize}
           aria-label="Minimize"
-          className="flex h-full w-11 items-center justify-center text-[var(--systemSecondary)] transition-colors hover:bg-white/10 hover:text-[var(--systemPrimary)]"
+          className="flex h-[36px] w-[46px] items-center justify-center text-[var(--systemSecondary)] transition-colors hover:bg-white/10 hover:text-[var(--systemPrimary)]"
         >
           <Minus className="h-3.5 w-3.5" />
         </button>
@@ -46,7 +56,7 @@ export function TitleBar() {
           type="button"
           onClick={handleToggleMaximize}
           aria-label={maximized ? 'Restore' : 'Maximize'}
-          className="flex h-full w-11 items-center justify-center text-[var(--systemSecondary)] transition-colors hover:bg-white/10 hover:text-[var(--systemPrimary)]"
+          className="flex h-[36px] w-[46px] items-center justify-center text-[var(--systemSecondary)] transition-colors hover:bg-white/10 hover:text-[var(--systemPrimary)]"
         >
           {maximized ? <Copy className="h-3 w-3" /> : <Square className="h-3 w-3" />}
         </button>
@@ -54,7 +64,8 @@ export function TitleBar() {
           type="button"
           onClick={handleClose}
           aria-label="Close"
-          className="flex h-full w-11 items-center justify-center text-[var(--systemSecondary)] transition-colors hover:bg-[#c42b1c] hover:text-white"
+          title="Minimize to System Tray"
+          className="flex h-[36px] w-[46px] items-center justify-center text-[var(--systemSecondary)] transition-colors hover:bg-[#c42b1c] hover:text-white"
         >
           <X className="h-3.5 w-3.5" />
         </button>

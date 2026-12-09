@@ -1,0 +1,149 @@
+import { Monitor, Moon, Puzzle, Sliders, Sun } from 'lucide-react';
+import { useAppInfoQuery } from '@/hooks/useMusicQueries';
+import { usePlayerStore, type ThemeMode } from '@/stores/usePlayerStore';
+
+const THEME_OPTIONS: Array<{ id: ThemeMode; label: string; icon: typeof Moon }> = [
+  { id: 'dark', label: 'Dark', icon: Moon },
+  { id: 'light', label: 'Light', icon: Sun },
+  { id: 'system', label: 'System', icon: Monitor },
+];
+
+export function SettingsView() {
+  const crossfadeSeconds = usePlayerStore((s) => s.playback.crossfadeSeconds);
+  const changeCrossfade = usePlayerStore((s) => s.changeCrossfade);
+  const theme = usePlayerStore((s) => s.theme);
+  const setTheme = usePlayerStore((s) => s.setTheme);
+  const setAddonModalOpen = usePlayerStore((s) => s.setAddonModalOpen);
+  const { data: appInfo } = useAppInfoQuery();
+
+  return (
+    <div className="max-w-2xl space-y-8">
+      <div className="border-b border-[var(--labelDivider)] pb-4">
+        <h1 className="text-[34px] leading-[40px] font-bold tracking-[-0.02em] text-[var(--systemPrimary)]">
+          Settings
+        </h1>
+        <p className="mt-1 text-[13px] text-[var(--systemSecondary)]">
+          Audio DSP pipeline, appearance, and external lossless add-ons.
+        </p>
+      </div>
+
+      {/* Audio Pipeline */}
+      <section className="space-y-3">
+        <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+          Audio Playback &amp; DSP
+        </div>
+        <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-5 space-y-4">
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <Sliders className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+              <div>
+                <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                  Equal-Power Crossfade
+                </div>
+                <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                  Smooth constant-power transition between tracks (0s = bit-exact gapless bypass).
+                </p>
+              </div>
+            </div>
+            <span className="tabular-nums shrink-0 rounded-full bg-[var(--systemQuaternary)] px-2.5 py-1 text-[12px] font-semibold text-[var(--systemPrimary)]">
+              {crossfadeSeconds === 0 ? 'Off' : `${crossfadeSeconds.toFixed(1)}s`}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-3 pt-1">
+            <span className="tabular-nums text-[11px] text-[var(--systemTertiary)]">0s</span>
+            <input
+              type="range"
+              min={0}
+              max={12}
+              step={0.5}
+              value={crossfadeSeconds}
+              onChange={(e) => changeCrossfade(parseFloat(e.target.value))}
+              aria-label="Equal-Power Crossfade duration in seconds"
+              className="h-1.5 flex-1 cursor-pointer accent-[var(--keyColor)]"
+            />
+            <span className="tabular-nums text-[11px] text-[var(--systemTertiary)]">12s</span>
+          </div>
+        </div>
+      </section>
+
+      {/* Appearance */}
+      <section className="space-y-3">
+        <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+          Appearance
+        </div>
+        <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-5">
+          <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">Theme</div>
+          <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+            Layered frosted glass adapts over Windows 11 Mica / Acrylic vibrancy.
+          </p>
+
+          <div className="mt-4 grid grid-cols-3 gap-2.5">
+            {THEME_OPTIONS.map(({ id, label, icon: Icon }) => {
+              const active = theme === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTheme(id)}
+                  className={`flex items-center justify-center gap-2 rounded-[10px] border px-3 py-2.5 text-[13px] font-semibold transition-colors ${
+                    active
+                      ? 'border-[var(--keyColor)] bg-[var(--keyColor)]/15 text-[var(--systemPrimary)]'
+                      : 'border-[var(--labelDivider)] bg-transparent text-[var(--systemSecondary)] hover:bg-[var(--systemQuinary)] hover:text-[var(--systemPrimary)]'
+                  }`}
+                >
+                  <Icon className={`h-4 w-4 ${active ? 'text-[var(--keyColor)]' : ''}`} />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* Add-ons & Engine Info */}
+      <section className="space-y-3">
+        <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+          Sources &amp; Runtime
+        </div>
+        <div className="divide-y divide-[var(--labelDivider)] rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]">
+          <div className="flex items-center justify-between p-4">
+            <div className="flex items-center gap-3">
+              <Puzzle className="h-4 w-4 text-[var(--keyColor)]" />
+              <div>
+                <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                  External Lossless Add-ons
+                </div>
+                <div className="text-[12px] text-[var(--systemSecondary)]">
+                  {appInfo?.installedAddons ?? 0} installed HTTP/JSON manifest add-on(s)
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAddonModalOpen(true)}
+              className="rounded-full bg-[var(--button-pill-bg)] px-4 py-1.5 text-[12px] font-semibold text-[var(--button-pill-color)] transition-transform active:scale-95"
+            >
+              Manage Add-ons
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-4 p-4 text-[12px]">
+            <div>
+              <div className="text-[var(--systemTertiary)]">Core Engine</div>
+              <div className="tabular-nums mt-0.5 font-semibold text-[var(--systemPrimary)]">
+                bitchord-core v{appInfo?.coreVersion ?? '0.1.0'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[var(--systemTertiary)]">InnerTube Client</div>
+              <div className="tabular-nums mt-0.5 font-semibold text-[var(--systemPrimary)]">
+                WEB_REMIX {appInfo?.innertubeClientVersion ?? '1.20250101.01.00'}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}

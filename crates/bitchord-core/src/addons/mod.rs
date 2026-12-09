@@ -636,6 +636,14 @@ impl AddonManager {
         self.db.reorder_addons(ordered_ids)
     }
 
+    pub fn set_picked_quality(
+        &self,
+        addon_id: &str,
+        picked_quality: Option<&str>,
+    ) -> CoreResult<bool> {
+        self.db.set_addon_picked_quality(addon_id, picked_quality)
+    }
+
     pub fn remove(&self, addon_id: &str) -> CoreResult<bool> {
         self.db.remove_addon(addon_id)
     }

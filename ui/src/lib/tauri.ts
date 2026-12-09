@@ -1,11 +1,58 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
+export interface IpcError {
+  code: string;
+  message: string;
+}
+
 export interface AppInfo {
   name: string;
   coreVersion: string;
   innertubeClientVersion: string;
   installedAddons: number;
+}
+
+export interface ArtistRef {
+  name: string;
+  browseId: string | null;
+}
+
+export type QueueTier = 'USER_QUEUE' | 'CONTEXT' | 'AUTOPLAY';
+export type RepeatMode = 'off' | 'all' | 'one';
+export type SearchFilter = 'all' | 'songs' | 'videos' | 'albums' | 'artists' | 'playlists' | 'library';
+
+export interface Track {
+  videoId: string;
+  title: string;
+  artist: string;
+  artists: ArtistRef[];
+  albumId: string | null;
+  albumName: string | null;
+  durationMs: number | null;
+  thumbnailUrl: string | null;
+  isVideo: boolean;
+  isExplicit: boolean | null;
+  queueTier: QueueTier;
+  queueEntryId: string | null;
+  playbackSource: string | null;
+}
+
+export interface QueueTimeline {
+  tracks: Track[];
+  currentIndex: number | null;
+  repeatMode: RepeatMode;
+  shuffleEnabled: boolean;
+}
+
+export interface HomeShelf {
+  title: string;
+  tracks: Track[];
+}
+
+export interface HomeFeed {
+  shelves: HomeShelf[];
+  continuation: string | null;
 }
 
 export interface AudioFormatInfo {
@@ -17,15 +64,6 @@ export interface AudioFormatInfo {
   sourceName: string;
   isLossless: boolean;
   isHiRes: boolean;
-}
-
-export interface Track {
-  videoId: string;
-  title: string;
-  artist: string;
-  albumName: string | null;
-  durationMs: number | null;
-  thumbnailUrl: string | null;
 }
 
 export type PlaybackStatus = 'playing' | 'paused' | 'buffering' | 'stopped';
@@ -41,9 +79,151 @@ export interface PlaybackState {
   audioFormat: AudioFormatInfo | null;
 }
 
+export interface ProgressPayload {
+  positionMs: number;
+  durationMs: number;
+}
+
+export interface PlayVideoIdResponse {
+  track: Track;
+  audioFormat: AudioFormatInfo;
+}
+
+export interface AddonCapabilityFlags {
+  allowDownloads: boolean;
+  checkValidLossless: boolean;
+  bitchordAuth: boolean;
+}
+
+export interface AddonQualityOption {
+  value?: string | number | boolean | null;
+  label?: string | number | boolean | null;
+}
+
+export interface AddonConfig {
+  id: string;
+  name: string;
+  baseUrl: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  priority: number;
+  capabilities: AddonCapabilityFlags;
+  qualityOptionsJson: string;
+  pickedQuality: string | null;
+}
+
+export interface LyricSyllable {
+  text: string;
+  startMs: number;
+  endMs: number;
+}
+
+export interface LyricLine {
+  text: string;
+  startMs: number | null;
+  endMs: number | null;
+  syllables: LyricSyllable[];
+  isBacking: boolean;
+  agent: string | null;
+}
+
+export type LyricSyncType = 'wordSynced' | 'lineSynced' | 'plain';
+
+export interface LyricDocument {
+  provider: string;
+  syncType: LyricSyncType;
+  lines: LyricLine[];
+  rawTtml: string | null;
+}
+
+export interface FetchLyricsRequest {
+  title: string;
+  artist: string;
+  album?: string | null;
+  durationMs?: number | null;
+  videoId?: string | null;
+  isrc?: string | null;
+}
+
+export interface RgbColor {
+  r: number;
+  g: number;
+  b: number;
+}
+
+export interface BackdropTrio {
+  deep: RgbColor;
+  prim: RgbColor;
+  acc: RgbColor;
+}
+
+export interface PaletteColors {
+  colors: RgbColor[];
+  hexColors: string[];
+  backdrop: BackdropTrio;
+}
+
+export const FALLBACK_BACKDROP: BackdropTrio = {
+  deep: { r: 0x12, g: 0x12, b: 0x16 },
+  prim: { r: 0x29, g: 0x29, b: 0x30 },
+  acc: { r: 0x47, g: 0x47, b: 0x54 },
+};
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
+
+export function formatAudioBadge(format: AudioFormatInfo | null): string {
+  if (!format) return 'Ready';
+  if (format.isLossless) {
+    if (format.bitDepth && format.sampleRateHz) {
+      const khz = (format.sampleRateHz / 1000).toFixed(1).replace(/\.0$/, '');
+      return `${format.codec.toUpperCase()} ${format.bitDepth}-bit/${khz}kHz`;
+    }
+    return format.isHiRes ? `Hi-Res ${format.codec.toUpperCase()}` : `${format.codec.toUpperCase()} Lossless`;
+  }
+  if (format.bitrateKbps) {
+    return `${format.codec.toUpperCase()} ${format.bitrateKbps}kbps`;
+  }
+  return format.codec.toUpperCase();
+}
+
+export function formatTimeMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return '0:00';
+  const totalSecs = Math.floor(ms / 1000);
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+export function parseAddonQualityOptions(json: string): Array<{ value: string; label: string }> {
+  try {
+    const parsed = JSON.parse(json) as AddonQualityOption[];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((opt) => {
+        const value = opt.value != null ? String(opt.value) : '';
+        const label = opt.label != null ? String(opt.label) : value;
+        return { value, label };
+      })
+      .filter((o) => o.value.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function extractErrorMessage(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object') {
+    const e = err as Partial<IpcError> & { message?: string };
+    if (e.code && e.message) return `${e.code}: ${e.message}`;
+    if (e.message) return e.message;
+  }
+  return 'Unexpected error occurred';
+}
+
+/* ── IPC Commands ─────────────────────────────────────────────────────────── */
 
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
@@ -55,6 +235,20 @@ export async function getAppInfo(): Promise<AppInfo> {
     };
   }
   return invoke<AppInfo>('get_app_info');
+}
+
+export async function getHomeFeed(): Promise<HomeFeed> {
+  if (!isTauriRuntime()) {
+    return { shelves: [], continuation: null };
+  }
+  return invoke<HomeFeed>('get_home_feed');
+}
+
+export async function searchTracks(query: string, filter: SearchFilter = 'all'): Promise<Track[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<Track[]>('search_tracks', { query, filter });
 }
 
 export async function getPlaybackState(): Promise<PlaybackState> {
@@ -73,20 +267,188 @@ export async function getPlaybackState(): Promise<PlaybackState> {
   return invoke<PlaybackState>('get_playback_state');
 }
 
-export async function togglePlayback(): Promise<PlaybackState> {
+export async function playTrack(track: Track, outputSupportsLossless = true): Promise<AudioFormatInfo> {
   if (!isTauriRuntime()) {
-    return getPlaybackState();
+    return {
+      codec: 'FLAC',
+      sampleRateHz: 96000,
+      bitDepth: 24,
+      bitrateKbps: 2800,
+      channels: 2,
+      sourceName: 'Browser Preview',
+      isLossless: true,
+      isHiRes: true,
+    };
   }
+  return invoke<AudioFormatInfo>('play_track', { track, outputSupportsLossless });
+}
+
+export async function playVideoId(videoId: string): Promise<PlayVideoIdResponse> {
+  return invoke<PlayVideoIdResponse>('play_video_id', { videoId });
+}
+
+export async function togglePlayback(): Promise<PlaybackState> {
+  if (!isTauriRuntime()) return getPlaybackState();
   return invoke<PlaybackState>('toggle_playback');
 }
+
+export async function seekTo(positionMs: number): Promise<PlaybackState> {
+  if (!isTauriRuntime()) return getPlaybackState();
+  return invoke<PlaybackState>('seek_to', { positionMs: Math.max(0, Math.round(positionMs)) });
+}
+
+export async function setVolume(volume: number): Promise<PlaybackState> {
+  if (!isTauriRuntime()) return getPlaybackState();
+  return invoke<PlaybackState>('set_volume', { volume: Math.min(1, Math.max(0, volume)) });
+}
+
+export async function setMuted(muted: boolean): Promise<PlaybackState> {
+  if (!isTauriRuntime()) return getPlaybackState();
+  return invoke<PlaybackState>('set_muted', { muted });
+}
+
+export async function setCrossfadeSeconds(seconds: number): Promise<PlaybackState> {
+  if (!isTauriRuntime()) return getPlaybackState();
+  return invoke<PlaybackState>('set_crossfade_seconds', { seconds: Math.min(12, Math.max(0, seconds)) });
+}
+
+export async function getQueue(): Promise<QueueTimeline> {
+  if (!isTauriRuntime()) {
+    return { tracks: [], currentIndex: null, repeatMode: 'off', shuffleEnabled: false };
+  }
+  return invoke<QueueTimeline>('get_queue');
+}
+
+export async function enqueueNext(track: Track): Promise<QueueTimeline> {
+  if (!isTauriRuntime()) return getQueue();
+  return invoke<QueueTimeline>('enqueue_next', { track });
+}
+
+export async function enqueueEnd(track: Track): Promise<QueueTimeline> {
+  if (!isTauriRuntime()) return getQueue();
+  return invoke<QueueTimeline>('enqueue_end', { track });
+}
+
+export async function removeQueueItem(queueEntryId: string): Promise<QueueTimeline> {
+  if (!isTauriRuntime()) return getQueue();
+  return invoke<QueueTimeline>('remove_queue_item', { queueEntryId });
+}
+
+export async function clearUserQueue(): Promise<QueueTimeline> {
+  if (!isTauriRuntime()) return getQueue();
+  return invoke<QueueTimeline>('clear_user_queue');
+}
+
+export async function setRepeatMode(mode: RepeatMode): Promise<QueueTimeline> {
+  if (!isTauriRuntime()) return getQueue();
+  return invoke<QueueTimeline>('set_repeat_mode', { mode });
+}
+
+export async function toggleShuffle(): Promise<QueueTimeline> {
+  if (!isTauriRuntime()) return getQueue();
+  return invoke<QueueTimeline>('toggle_shuffle');
+}
+
+export async function playNextTrack(): Promise<AudioFormatInfo | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<AudioFormatInfo | null>('play_next_track');
+}
+
+export async function playPreviousTrack(): Promise<AudioFormatInfo | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<AudioFormatInfo | null>('play_previous_track');
+}
+
+export async function jumpToQueueIndex(index: number): Promise<AudioFormatInfo | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<AudioFormatInfo | null>('jump_to_queue_index', { index });
+}
+
+export async function fetchLyrics(request: FetchLyricsRequest): Promise<LyricDocument | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<LyricDocument | null>('fetch_lyrics', { request });
+}
+
+export async function extractTrackPalette(artworkUrl: string): Promise<PaletteColors> {
+  if (!isTauriRuntime()) {
+    return {
+      colors: [FALLBACK_BACKDROP.deep, FALLBACK_BACKDROP.prim, FALLBACK_BACKDROP.acc],
+      hexColors: ['#121216', '#292930', '#474754'],
+      backdrop: FALLBACK_BACKDROP,
+    };
+  }
+  return invoke<PaletteColors>('extract_track_palette', { artworkUrl });
+}
+
+export async function listAddons(): Promise<AddonConfig[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<AddonConfig[]>('list_addons');
+}
+
+export async function installAddon(manifestUrl: string): Promise<AddonConfig> {
+  return invoke<AddonConfig>('install_addon', { manifestUrl });
+}
+
+export async function toggleAddon(addonId: string, enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return enabled;
+  return invoke<boolean>('toggle_addon', { addonId, enabled });
+}
+
+export async function reorderAddons(orderedIds: string[]): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('reorder_addons', { orderedIds });
+}
+
+export async function removeAddon(addonId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return invoke<boolean>('remove_addon', { addonId });
+}
+
+export async function setAddonQuality(addonId: string, quality: string | null): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return invoke<boolean>('set_addon_quality', { addonId, quality });
+}
+
+/* ── Tauri Event Listeners ────────────────────────────────────────────────── */
 
 export async function listenPlaybackState(
   handler: (state: PlaybackState) => void,
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
-    return () => {};
-  }
-  return listen<PlaybackState>('player://state-changed', (event) => {
-    handler(event.payload);
-  });
+  if (!isTauriRuntime()) return () => {};
+  return listen<PlaybackState>('player://state-changed', (e) => handler(e.payload));
+}
+
+export async function listenTrackChanged(
+  handler: (track: Track | null) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<Track | null>('player://track-changed', (e) => handler(e.payload));
+}
+
+export async function listenProgress(
+  handler: (payload: ProgressPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<ProgressPayload>('player://progress', (e) => handler(e.payload));
+}
+
+export async function listenAudioFormatChanged(
+  handler: (format: AudioFormatInfo | null) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<AudioFormatInfo | null>('player://audio-format-changed', (e) => handler(e.payload));
+}
+
+export async function listenPaletteChanged(
+  handler: (palette: PaletteColors | null) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<PaletteColors | null>('player://palette-changed', (e) => handler(e.payload));
+}
+
+export async function listenQueueChanged(
+  handler: (queue: QueueTimeline) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<QueueTimeline>('player://queue-changed', (e) => handler(e.payload));
 }

@@ -1,0 +1,407 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  Disc3,
+  ListOrdered,
+  Mic2,
+  Pause,
+  Play,
+  Repeat,
+  Repeat1,
+  Shuffle,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { LyricsView } from '@/components/LyricsView';
+import { QueueListView } from '@/components/RightSidePanel';
+import { formatAudioBadge, formatTimeMs, type BackdropTrio, type RgbColor } from '@/lib/tauri';
+import { usePlayerStore } from '@/stores/usePlayerStore';
+
+function rgbStr(c: RgbColor, alpha = 1): string {
+  return `rgba(${c.r}, ${c.g}, ${c.b}, ${alpha})`;
+}
+
+/**
+ * 3-pool Ambient Mesh Gradient canvas driven by `BackdropTrio` (`deep`, `prim`, `acc`).
+ * Capped at 30 FPS and automatically halts when paused, hidden, or reduced-motion is enabled.
+ */
+function AmbientMeshBackdrop({
+  backdrop,
+  active,
+}: {
+  backdrop: BackdropTrio;
+  active: boolean;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const phaseRef = useRef(0);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const w = 320;
+    const h = 180;
+    canvas.width = w;
+    canvas.height = h;
+
+    const drawFrame = (t: number) => {
+      ctx.fillStyle = rgbStr(backdrop.deep, 1);
+      ctx.fillRect(0, 0, w, h);
+
+      const pools: Array<{ color: RgbColor; x: number; y: number; r: number; alpha: number }> = [
+        {
+          color: backdrop.prim,
+          x: w * (0.28 + Math.sin(t * 0.09) * 0.14),
+          y: h * (0.32 + Math.cos(t * 0.07) * 0.15),
+          r: w * 0.62,
+          alpha: 0.85,
+        },
+        {
+          color: backdrop.acc,
+          x: w * (0.74 + Math.cos(t * 0.08) * 0.14),
+          y: h * (0.64 + Math.sin(t * 0.1) * 0.14),
+          r: w * 0.56,
+          alpha: 0.72,
+        },
+        {
+          color: backdrop.prim,
+          x: w * (0.5 + Math.sin(t * 0.05 + 2.1) * 0.2),
+          y: h * (0.85 + Math.cos(t * 0.06 + 1.2) * 0.12),
+          r: w * 0.5,
+          alpha: 0.55,
+        },
+      ];
+
+      for (const p of pools) {
+        const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r);
+        grad.addColorStop(0, rgbStr(p.color, p.alpha));
+        grad.addColorStop(1, rgbStr(p.color, 0));
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+      }
+    };
+
+    drawFrame(phaseRef.current);
+
+    if (!active || reducedMotion) return;
+
+    let rafId = 0;
+    let lastRender = performance.now();
+    const minFrameMs = 1000 / 30; // Max 30 FPS
+
+    const loop = (now: number) => {
+      if (!document.hidden && now - lastRender >= minFrameMs) {
+        const dt = Math.min(0.1, (now - lastRender) / 1000);
+        phaseRef.current += dt;
+        drawFrame(phaseRef.current);
+        lastRender = now;
+      }
+      rafId = window.requestAnimationFrame(loop);
+    };
+
+    rafId = window.requestAnimationFrame(loop);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [backdrop, active]);
+
+  return (
+    <div
+      className="pointer-events-none absolute inset-0 overflow-hidden transition-colors duration-[900ms] ease-out"
+      style={{ backgroundColor: rgbStr(backdrop.deep, 1) }}
+    >
+      <canvas
+        ref={canvasRef}
+        className="h-full w-full scale-110 object-cover blur-[56px] saturate-[1.25] transition-opacity duration-[800ms] ease-out"
+      />
+      <div
+        className="absolute inset-0"
+        style={{
+          background:
+            'linear-gradient(180deg, rgba(0,0,0,0.22) 0%, rgba(0,0,0,0.34) 55%, rgba(0,0,0,0.56) 100%)',
+        }}
+      />
+    </div>
+  );
+}
+
+export function NowPlayingView() {
+  const nowPlayingOpen = usePlayerStore((s) => s.nowPlayingOpen);
+  const setNowPlayingOpen = usePlayerStore((s) => s.setNowPlayingOpen);
+  const setStatsOpen = usePlayerStore((s) => s.setStatsOpen);
+
+  const playback = usePlayerStore((s) => s.playback);
+  const queue = usePlayerStore((s) => s.queue);
+  const backdrop = usePlayerStore((s) => s.backdrop);
+  const displayPositionMs = usePlayerStore((s) => s.displayPositionMs);
+
+  const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
+  const nextTrack = usePlayerStore((s) => s.nextTrack);
+  const previousTrack = usePlayerStore((s) => s.previousTrack);
+  const seek = usePlayerStore((s) => s.seek);
+  const changeVolume = usePlayerStore((s) => s.changeVolume);
+  const toggleMute = usePlayerStore((s) => s.toggleMute);
+  const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
+  const toggleQueueShuffle = usePlayerStore((s) => s.toggleQueueShuffle);
+
+  const [rightPane, setRightPane] = useState<'lyrics' | 'queue' | null>('lyrics');
+
+  if (!nowPlayingOpen) return null;
+
+  const track = playback.currentTrack;
+  const isPlaying = playback.status === 'playing';
+  const durationMs = playback.durationMs || track?.durationMs || 0;
+  const progressRatio = durationMs > 0 ? Math.min(1, Math.max(0, displayPositionMs / durationMs)) : 0;
+  const qualityBadge = formatAudioBadge(playback.audioFormat);
+
+  const handleScrub = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (durationMs <= 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    seek(ratio * durationMs);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-40 flex flex-col overflow-hidden text-white"
+      role="dialog"
+      aria-label="Full-Screen Now Playing"
+    >
+      <AmbientMeshBackdrop backdrop={backdrop} active={isPlaying} />
+
+      {/* Top Bar */}
+      <div className="relative z-10 flex h-14 shrink-0 items-center justify-between px-6">
+        <button
+          type="button"
+          onClick={() => setNowPlayingOpen(false)}
+          aria-label="Minimize Now Playing"
+          className="liquid-glass-thin flex h-9 items-center gap-1.5 rounded-full px-3.5 text-[13px] font-semibold text-white/90 transition-transform hover:scale-[1.02] active:scale-95"
+        >
+          <ChevronDown className="h-4 w-4" />
+          <span>Close</span>
+        </button>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setRightPane((p) => (p === 'lyrics' ? null : 'lyrics'))}
+            aria-pressed={rightPane === 'lyrics'}
+            className={`liquid-glass-thin flex h-9 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold transition-colors ${
+              rightPane === 'lyrics' ? 'bg-white/25 text-white' : 'text-white/75 hover:text-white'
+            }`}
+          >
+            <Mic2 className="h-3.5 w-3.5" />
+            <span>Lyrics</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setRightPane((p) => (p === 'queue' ? null : 'queue'))}
+            aria-pressed={rightPane === 'queue'}
+            className={`liquid-glass-thin flex h-9 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold transition-colors ${
+              rightPane === 'queue' ? 'bg-white/25 text-white' : 'text-white/75 hover:text-white'
+            }`}
+          >
+            <ListOrdered className="h-3.5 w-3.5" />
+            <span>Up Next</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Main Content: 1-Column Centered or 2-Column Split */}
+      <div
+        className={`relative z-10 mx-auto grid min-h-0 w-full max-w-[1380px] flex-1 items-center gap-10 px-8 pb-8 transition-all duration-[620ms] ${
+          rightPane ? 'grid-cols-1 lg:grid-cols-[minmax(340px,460px)_1fr]' : 'grid-cols-1 place-items-center'
+        }`}
+        style={{ transitionTimingFunction: 'var(--ease-out-panel)' }}
+      >
+        {/* Left Column: Artwork + Scrubber + Quality Pill + Controls */}
+        <div className="flex w-full max-w-[440px] flex-col items-center">
+          {/* Cover Art with Play/Pause Scale Animation (1.0 -> 0.92) & Radiosity Glow */}
+          <div className="relative mb-7 w-full max-w-[380px] aspect-square">
+            <div
+              className="pointer-events-none absolute inset-4 rounded-[20px] opacity-65 blur-[36px] transition-transform duration-[450ms]"
+              style={{
+                background: rgbStr(backdrop.acc, 0.7),
+                transform: isPlaying ? 'scale(1.02)' : 'scale(0.86)',
+                transitionTimingFunction: 'var(--spring-cover)',
+              }}
+            />
+            <div
+              className="relative h-full w-full overflow-hidden rounded-[12px] bg-white/10 shadow-[0_24px_60px_rgba(0,0,0,0.48)] transition-transform duration-[450ms]"
+              style={{
+                transform: isPlaying ? 'scale(1)' : 'scale(0.92)',
+                transitionTimingFunction: 'var(--spring-cover)',
+              }}
+            >
+              {track?.thumbnailUrl ? (
+                <img
+                  src={track.thumbnailUrl}
+                  alt={track.title}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center">
+                  <Disc3 className="h-20 w-20 text-white/40" />
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Track Metadata */}
+          <div className="w-full space-y-1 text-left">
+            <h2 className="truncate text-[22px] leading-[28px] font-bold tracking-[-0.015em] text-white">
+              {track ? track.title : 'Nothing Playing'}
+            </h2>
+            <p className="truncate text-[15px] leading-[20px] text-white/70">
+              {track
+                ? `${track.artist}${track.albumName ? ` — ${track.albumName}` : ''}`
+                : 'Select a track from Home or Search'}
+            </p>
+          </div>
+
+          {/* Interactive Scrubber (4px -> 8px hover) */}
+          <div className="group/scrub mt-5 w-full space-y-1.5">
+            <div
+              role="slider"
+              aria-label="Seek position"
+              aria-valuemin={0}
+              aria-valuemax={durationMs}
+              aria-valuenow={Math.round(displayPositionMs)}
+              tabIndex={0}
+              onClick={handleScrub}
+              className="flex h-4 cursor-pointer items-center"
+            >
+              <div className="h-[4px] w-full overflow-hidden rounded-full bg-white/25 transition-[height] duration-150 group-hover/scrub:h-[8px]">
+                <div
+                  className="h-full rounded-full bg-white transition-[width] duration-75"
+                  style={{ width: `${progressRatio * 100}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between">
+              <span className="tabular-nums text-[11px] font-semibold text-white/65">
+                {formatTimeMs(displayPositionMs)}
+              </span>
+
+              <button
+                type="button"
+                onClick={() => setStatsOpen(true)}
+                className="tabular-nums rounded-full bg-white/15 px-2.5 py-0.5 text-[10px] font-bold tracking-wide text-white/95 transition-colors hover:bg-white/25"
+              >
+                {qualityBadge}
+              </button>
+
+              <span className="tabular-nums text-[11px] font-semibold text-white/65">
+                -{formatTimeMs(Math.max(0, durationMs - displayPositionMs))}
+              </span>
+            </div>
+          </div>
+
+          {/* Transport Controls */}
+          <div className="mt-5 flex w-full max-w-[315px] items-center justify-between">
+            <button
+              type="button"
+              onClick={toggleQueueShuffle}
+              aria-label="Shuffle"
+              className={`rounded-full p-2 transition-colors ${
+                queue.shuffleEnabled ? 'text-[var(--keyColor)]' : 'text-white/70 hover:text-white'
+              }`}
+            >
+              <Shuffle className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={previousTrack}
+              aria-label="Previous"
+              className="rounded-full p-2 text-white/90 transition-transform hover:scale-105 active:scale-95"
+            >
+              <SkipBack className="h-7 w-7 fill-current" />
+            </button>
+
+            <button
+              type="button"
+              onClick={togglePlayPause}
+              aria-label={isPlaying ? 'Pause' : 'Play'}
+              className="flex h-13 w-13 items-center justify-center rounded-full bg-white text-black shadow-lg transition-transform hover:scale-105 active:scale-95"
+            >
+              {isPlaying ? (
+                <Pause className="h-6 w-6 fill-current" />
+              ) : (
+                <Play className="ml-0.5 h-6 w-6 fill-current" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={nextTrack}
+              aria-label="Next"
+              className="rounded-full p-2 text-white/90 transition-transform hover:scale-105 active:scale-95"
+            >
+              <SkipForward className="h-7 w-7 fill-current" />
+            </button>
+
+            <button
+              type="button"
+              onClick={cycleRepeat}
+              aria-label="Repeat"
+              className={`rounded-full p-2 transition-colors ${
+                queue.repeatMode !== 'off' ? 'text-[var(--keyColor)]' : 'text-white/70 hover:text-white'
+              }`}
+            >
+              {queue.repeatMode === 'one' ? (
+                <Repeat1 className="h-4 w-4" />
+              ) : (
+                <Repeat className="h-4 w-4" />
+              )}
+            </button>
+          </div>
+
+          {/* Volume Bar */}
+          <div className="mt-5 flex w-full max-w-[315px] items-center gap-3">
+            <button
+              type="button"
+              onClick={toggleMute}
+              aria-label={playback.muted ? 'Unmute' : 'Mute'}
+              className="text-white/70 hover:text-white"
+            >
+              {playback.muted || playback.volume === 0 ? (
+                <VolumeX className="h-4 w-4" />
+              ) : (
+                <Volume2 className="h-4 w-4" />
+              )}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={playback.muted ? 0 : playback.volume}
+              onChange={(e) => changeVolume(parseFloat(e.target.value))}
+              aria-label="Volume"
+              className="h-1 flex-1 cursor-pointer accent-white"
+            />
+          </div>
+        </div>
+
+        {/* Right Column: Karaoke Lyrics or 3-Tier Queue */}
+        {rightPane && (
+          <div className="hidden h-full max-h-[78vh] min-h-0 flex-col overflow-hidden rounded-[16px] lg:flex">
+            {rightPane === 'lyrics' ? (
+              <LyricsView variant="fullscreen" />
+            ) : (
+              <div className="liquid-glass h-full overflow-hidden rounded-[16px]">
+                <QueueListView />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,13 +1,14 @@
 :root {
   --font-sans: 'DM Sans', system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --font-lyrics: 'SF Pro Display', 'DM Sans', system-ui, -apple-system, sans-serif;
 
-  /* Light Palette */
+  /* Light Theme Tokens (docs/DESIGN_SYSTEM.md) */
   --pageBG: rgba(255, 255, 255, 0.84);
-  --systemPrimary: rgba(0, 0, 0, 0.88);
-  --systemSecondary: rgba(0, 0, 0, 0.56);
-  --systemTertiary: rgba(0, 0, 0, 0.48);
-  --systemQuaternary: rgba(0, 0, 0, 0.1);
-  --systemQuinary: rgba(0, 0, 0, 0.05);
+  --systemPrimary: #000000e0;
+  --systemSecondary: #0000008f;
+  --systemTertiary: #0000007a;
+  --systemQuaternary: #0000001a;
+  --systemQuinary: #0000000d;
 
   --keyColor: #d60017;
   --keyColorBG: #d60017;
@@ -16,35 +17,65 @@
   --systemGreen: #28cd41;
   --systemBlue: #007aff;
 
-  --labelDivider: rgba(0, 0, 0, 0.15);
-  --glassMaterialBackground: rgba(245, 245, 247, 0.72);
-  --glassMaterialShadowColor: rgba(0, 0, 0, 0.1);
-  --glassMaterialInnerStroke: rgba(0, 0, 0, 0.06);
-  --navSidebarSelectedState: rgba(60, 60, 67, 0.1);
-  --tracklistHoverColor: rgba(0, 0, 0, 0.06);
+  --labelDivider: #00000026;
+  --vibrantDivider: #3c3c434a;
+
+  --glassMaterialBackground: #f5f5f78c;
+  --glassMaterialShadowColor: #0000001a;
+  --glassMaterialInnerStroke: rgba(0, 0, 0, 0.05);
+  --systemStandardThinMaterialSover: #f6f6f67a;
+  --systemStandardThickMaterialSover: #f6f6f6b8;
+
+  --navSidebarSelectedState: #3c3c431a;
+  --tracklistHoverColor: #0000000f;
+  --lockupHoverBGColor: #3333334d;
+  --modalScrimColor: #00000073;
+  --button-pill-color: #ffffff;
+  --button-pill-bg: #000000;
+
+  --solidSurfacePrimary: #ffffff;
+  --solidSurfaceSecondary: #f2f2f2;
 
   /* Layout & Radii */
   --titlebar-height: 36px;
   --sidebar-width: 260px;
+  --sidepanel-width: 300px;
+  --body-gutter: 40px;
   --player-pill-height: 56px;
+  --player-pill-max-width: 668px;
+
   --radius-artwork-small: 5px;
+  --radius-artwork-lcd: 6px;
   --radius-artwork-medium: 7px;
-  --radius-artwork-large: 10px;
   --radius-nav-item: 8px;
+  --radius-artwork-large: 10px;
   --radius-modal: 14px;
   --radius-pill: 1000px;
 
-  /* Motion */
+  /* Motion Curves */
+  --global-transition: opacity 0.1s ease-in;
   --ease-out-panel: cubic-bezier(0.215, 0.61, 0.355, 1);
+  --spring-cover: cubic-bezier(0.34, 1.3, 0.64, 1);
+  --spring-hero: linear(
+    0, 0.009, 0.035 2.1%, 0.141, 0.281 6.7%, 0.723 12.9%, 0.938 16.7%, 1.017,
+    1.077, 1.121, 1.149 24.3%, 1.159, 1.163, 1.161, 1.154 29.9%, 1.129 32.8%,
+    1.051 39.6%, 1.017 43.1%, 0.991, 0.977 51%, 0.974 53.8%, 0.975 57.1%,
+    0.997 69.8%, 1.003 76.9%, 1.004 83.8%, 1
+  );
+  --spring-soft: linear(
+    0, 0.012, 0.048 2.4%, 0.185 5.6%, 0.612 12.5%, 0.875 18.2%, 0.985 23.6%,
+    1.008 28.4%, 1.007 34.1%, 1.002 44.8%, 1 65%, 1
+  );
+  --spring-close: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 :root[data-theme='dark'] {
-  --pageBG: rgba(22, 22, 24, 0.52);
-  --systemPrimary: rgba(255, 255, 255, 0.92);
-  --systemSecondary: rgba(255, 255, 255, 0.64);
-  --systemTertiary: rgba(255, 255, 255, 0.4);
-  --systemQuaternary: rgba(255, 255, 255, 0.1);
-  --systemQuinary: rgba(255, 255, 255, 0.05);
+  --pageBG: rgba(22, 22, 24, 0.72);
+  --systemPrimary: #ffffffeb;
+  --systemSecondary: #ffffffa3;
+  --systemTertiary: #ffffff66;
+  --systemQuaternary: #ffffff1a;
+  --systemQuinary: #ffffff0d;
 
   --keyColor: #fa586a;
   --keyColorBG: #fa233b;
@@ -53,10 +84,28 @@
   --systemGreen: #32d74b;
   --systemBlue: #0a84ff;
 
-  --labelDivider: rgba(255, 255, 255, 0.08);
-  --glassMaterialBackground: rgba(38, 38, 40, 0.6);
-  --glassMaterialShadowColor: rgba(0, 0, 0, 0.25);
-  --glassMaterialInnerStroke: rgba(255, 255, 255, 0.16);
-  --navSidebarSelectedState: rgba(255, 255, 255, 0.08);
-  --tracklistHoverColor: rgba(255, 255, 255, 0.06);
+  --labelDivider: #ffffff1a;
+  --vibrantDivider: #ebebf530;
+
+  --glassMaterialBackground: #26262899;
+  --glassMaterialShadowColor: #00000033;
+  --glassMaterialInnerStroke: rgba(255, 255, 255, 0.25);
+  --systemStandardThinMaterialSover: #28282880;
+  --systemStandardThickMaterialSover: #282828b3;
+
+  --navSidebarSelectedState: #ffffff0d;
+  --tracklistHoverColor: #ffffff0f;
+  --lockupHoverBGColor: #3333334d;
+  --modalScrimColor: #00000073;
+  --button-pill-color: #000000;
+  --button-pill-bg: #ffffff;
+
+  --solidSurfacePrimary: #0e0e0e;
+  --solidSurfaceSecondary: #141414;
+}
+
+@media (max-width: 999px) {
+  :root {
+    --body-gutter: 25px;
+  }
 }

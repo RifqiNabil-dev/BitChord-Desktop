@@ -11,10 +11,16 @@ body,
   color: var(--systemPrimary);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   user-select: none;
   overflow: hidden;
 }
 
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Layer 1: Chrome Frosted Glass Surfaces */
 .glass-surface {
   background: var(--glassMaterialBackground);
   backdrop-filter: blur(24px) saturate(180%);
@@ -24,23 +30,128 @@ body,
 
 .glass-pill {
   background: var(--glassMaterialBackground);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(200%);
+  -webkit-backdrop-filter: blur(24px) saturate(200%);
   border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow:
     0 10px 40px var(--glassMaterialShadowColor),
     inset 0 0.5px 0 var(--glassMaterialInnerStroke);
 }
 
-@media (prefers-contrast: more) {
-  .glass-surface,
-  .glass-pill {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    background: #141414;
+/* Layer 2: Apple Music Liquid Glass (Specular Dome Rim + Thick Material) */
+.liquid-glass {
+  position: relative;
+  background: var(--systemStandardThickMaterialSover);
+  backdrop-filter: blur(24px) saturate(220%);
+  -webkit-backdrop-filter: blur(24px) saturate(220%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    0 12px 36px var(--glassMaterialShadowColor),
+    inset 0 0.5px 0 var(--glassMaterialInnerStroke),
+    inset 0 1px 12px rgba(255, 255, 255, 0.06);
+}
+
+.liquid-glass-thin {
+  background: var(--systemStandardThinMaterialSover);
+  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    0 6px 20px var(--glassMaterialShadowColor),
+    inset 0 0.5px 0 var(--glassMaterialInnerStroke);
+}
+
+/* Lyrics vertical fade mask */
+.lyrics-fade-mask {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 1) 11%,
+    rgba(0, 0, 0, 1) 86%,
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 1) 11%,
+    rgba(0, 0, 0, 1) 86%,
+    transparent 100%
+  );
+}
+
+/* Subtle native-feeling scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--systemQuaternary);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--systemTertiary);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+/* Interlude dots animation */
+@keyframes interludePulse {
+  0%, 80%, 100% {
+    opacity: 0.35;
+    transform: scale(0.86);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1.15);
   }
 }
 
+.interlude-dot {
+  animation: interludePulse 1.5s infinite ease-in-out;
+}
+
+.interlude-dot:nth-child(2) {
+  animation-delay: 0.22s;
+}
+
+.interlude-dot:nth-child(3) {
+  animation-delay: 0.44s;
+}
+
+/* High Contrast Accessibility */
+@media (prefers-contrast: more) {
+  .glass-surface,
+  .glass-pill,
+  .liquid-glass,
+  .liquid-glass-thin {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: var(--solidSurfaceSecondary) !important;
+    border-color: var(--labelDivider) !important;
+  }
+
+  :root[data-theme='dark'] {
+    --pageBG: #0e0e0e;
+  }
+
+  :root:not([data-theme='dark']) {
+    --pageBG: #ffffff;
+  }
+}
+
+/* Reduced Motion Accessibility */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -48,5 +159,6 @@ body,
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

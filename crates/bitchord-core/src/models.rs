@@ -303,6 +303,81 @@ impl QueueTimeline {
         }
         self.current_index.and_then(|i| self.tracks.get(i))
     }
+
+    /// Removes a track from the queue by its immutable `queue_entry_id`.
+    /// Adjusts `current_index` so playback position remains consistent.
+    pub fn remove_item(&mut self, queue_entry_id: &str) -> bool {
+        let Some(pos) = self
+            .tracks
+            .iter()
+            .position(|t| t.queue_entry_id.as_deref() == Some(queue_entry_id))
+        else {
+            return false;
+        };
+
+        self.tracks.remove(pos);
+        if let Some(cur) = self.current_index {
+            if self.tracks.is_empty() {
+                self.current_index = None;
+            } else if pos < cur {
+                self.current_index = Some(cur - 1);
+            } else if pos == cur && cur >= self.tracks.len() {
+                self.current_index = Some(self.tracks.len() - 1);
+            }
+        }
+        true
+    }
+
+    /// Removes all upcoming `UserQueue` items (entries after `current_index`).
+    pub fn clear_user_queue(&mut self) -> usize {
+        let start = self.current_index.map(|i| i + 1).unwrap_or(0);
+        if start >= self.tracks.len() {
+            return 0;
+        }
+        let before = self.tracks.len();
+        let mut idx = 0usize;
+        self.tracks.retain(|t| {
+            let keep = idx < start || t.queue_tier != QueueTier::UserQueue;
+            idx += 1;
+            keep
+        });
+        before - self.tracks.len()
+    }
+
+    /// Updates repeat mode (`Off`, `All`, `One`).
+    pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
+        self.repeat_mode = mode;
+    }
+
+    /// Toggles shuffle mode. When enabling shuffle, shuffles upcoming `Context` tracks
+    /// without disturbing `current_index` or `UserQueue` entries.
+    pub fn toggle_shuffle(&mut self) -> bool {
+        self.shuffle_enabled = !self.shuffle_enabled;
+        if self.shuffle_enabled {
+            let start = self.current_index.map(|i| i + 1).unwrap_or(0);
+            let ctx_indices: Vec<usize> = (start..self.tracks.len())
+                .filter(|&i| self.tracks[i].queue_tier == QueueTier::Context)
+                .collect();
+            if ctx_indices.len() > 1 {
+                // Lightweight xorshift64 seeded from wall-clock nanos (no extra crate needed).
+                let mut seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9E37_79B9_7F4A_7C15);
+                if seed == 0 {
+                    seed = 0x517C_C1B7_2722_0A95;
+                }
+                for i in (1..ctx_indices.len()).rev() {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let j = (seed as usize) % (i + 1);
+                    self.tracks.swap(ctx_indices[i], ctx_indices[j]);
+                }
+            }
+        }
+        self.shuffle_enabled
+    }
 }
 
 /// Playable track metadata shared across InnerTube, add-ons, and storage.
