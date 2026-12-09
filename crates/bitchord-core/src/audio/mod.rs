@@ -809,15 +809,24 @@ fn run_dual_deck_decoder_loop(
                 }
             }
             Err(e) => {
+                let played = atomics.played_frames.load(Ordering::Relaxed);
+                let sr = output_sample_rate.load(Ordering::Relaxed).max(1);
+                let base = seek_base_ms.load(Ordering::Relaxed);
+                let last_pos_ms = base.saturating_add(played.saturating_mul(1000) / sr);
+
                 active_deck = None;
                 crossfade_active = false;
                 atomics.is_paused.store(true, Ordering::Relaxed);
                 atomics.played_frames.store(0, Ordering::Relaxed);
-                seek_base_ms.store(0, Ordering::Relaxed);
+                seek_base_ms.store(last_pos_ms, Ordering::Relaxed);
                 let st_snapshot = {
                     let mut st = state.write().expect("playback state lock poisoned");
                     st.status = PlaybackStatus::Stopped;
-                    st.position_ms = 0;
+                    st.position_ms = if st.duration_ms > 0 {
+                        last_pos_ms.min(st.duration_ms)
+                    } else {
+                        last_pos_ms
+                    };
                     st.clone()
                 };
                 emit(AudioPipelineEvent::Error {

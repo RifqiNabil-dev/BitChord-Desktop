@@ -132,12 +132,18 @@ export function subscribePlaybackClock(listener: () => void): () => void {
   };
 }
 
+/**
+ * Maximum wall-clock extrapolation beyond the last backend sample-clock anchor.
+ * Backend emits `player://progress` every 250ms while audio is actually advancing;
+ * capping extrapolation prevents the timeline from drifting forward when audio stalls on network.
+ */
+const MAX_CLOCK_EXTRAPOLATION_MS = 650;
+
 /** Returns the current steered playback position in milliseconds without triggering React state. */
 export function getLivePositionMs(nowMs = performance.now()): number {
   if (playbackClock.isScrubbing) return playbackClock.scrubPreviewMs;
-  if (playbackClock.status === 'stopped') return 0;
   if (playbackClock.status !== 'playing') return playbackClock.positionMs;
-  const elapsed = Math.max(0, nowMs - playbackClock.anchorAt);
+  const elapsed = Math.min(Math.max(0, nowMs - playbackClock.anchorAt), MAX_CLOCK_EXTRAPOLATION_MS);
   const raw = playbackClock.positionMs + elapsed;
   return playbackClock.durationMs > 0 ? Math.min(raw, playbackClock.durationMs) : raw;
 }
@@ -297,7 +303,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   hydrate: async () => {
     try {
       const [playback, queue] = await Promise.all([getPlaybackState(), getQueue()]);
-      playbackClock.positionMs = playback.status === 'stopped' ? 0 : playback.positionMs;
+      playbackClock.positionMs = playback.positionMs;
       playbackClock.durationMs = playback.durationMs || playback.currentTrack?.durationMs || 0;
       playbackClock.anchorAt = performance.now();
       playbackClock.status = playback.status;
@@ -316,8 +322,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
   applyStateChanged: (next) => {
     const stopped = next.status === 'stopped';
-    const pos = stopped ? 0 : next.positionMs;
-    playbackClock.positionMs = pos;
+    playbackClock.positionMs = next.positionMs;
     playbackClock.durationMs = next.durationMs || next.currentTrack?.durationMs || playbackClock.durationMs;
     playbackClock.anchorAt = performance.now();
     playbackClock.status = next.status;

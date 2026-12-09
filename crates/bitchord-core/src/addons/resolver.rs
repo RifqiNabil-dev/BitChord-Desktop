@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::header::{RANGE, USER_AGENT};
@@ -319,6 +319,7 @@ pub struct SourceResolver {
     db: Arc<Database>,
     innertube: InnerTubeClient,
     probe_http: reqwest::Client,
+    clients: Mutex<HashMap<String, AddonClient>>,
     match_config: MatchConfig,
 }
 
@@ -331,8 +332,19 @@ impl SourceResolver {
             db,
             innertube,
             probe_http,
+            clients: Mutex::new(HashMap::new()),
             match_config: MatchConfig::default(),
         })
+    }
+
+    fn get_or_create_client(&self, base_url: &str) -> CoreResult<AddonClient> {
+        let mut guard = self.clients.lock().expect("addon clients lock poisoned");
+        if let Some(existing) = guard.get(base_url) {
+            return Ok(existing.clone());
+        }
+        let client = AddonClient::new(base_url)?;
+        guard.insert(base_url.to_string(), client.clone());
+        Ok(client)
     }
 
     /// Resolves a track across enabled add-ons in priority order without falling back to YouTube Music.
@@ -354,6 +366,8 @@ impl SourceResolver {
         }
 
         let enabled_addons = self.db.list_enabled_addons().unwrap_or_default();
+        let mut last_error: Option<CoreError> = None;
+        let mut any_clean_miss = false;
 
         for addon in enabled_addons {
             if addon.capabilities.check_valid_lossless && !output_supports_lossless {
@@ -367,11 +381,19 @@ impl SourceResolver {
             match self.try_addon(&addon, track).await {
                 Ok(Some(resolved)) => return Ok(Some(resolved)),
                 Ok(None) => {
+                    any_clean_miss = true;
                     tracing::debug!(addon_id = %addon.id, title = %track.title, "Add-on returned no matching candidate");
                 }
                 Err(err) => {
                     tracing::warn!(addon_id = %addon.id, %err, "Add-on failed; continuing to next source");
+                    last_error = Some(err);
                 }
+            }
+        }
+
+        if force_addon_lookup && !any_clean_miss {
+            if let Some(err) = last_error {
+                return Err(err);
             }
         }
 
@@ -409,7 +431,7 @@ impl SourceResolver {
         addon: &AddonConfig,
         target: &Track,
     ) -> CoreResult<Option<ResolvedSource>> {
-        let client = AddonClient::new(&addon.base_url)?;
+        let client = self.get_or_create_client(&addon.base_url)?;
         let queries = build_queries(&target.title, &target.artist);
         if queries.is_empty() {
             return Ok(None);
@@ -427,8 +449,10 @@ impl SourceResolver {
         }
 
         let mut best_match: Option<(AddonTrack, i32)> = None;
+        let mut last_search_err: Option<CoreError> = None;
+        let mut any_search_ok = false;
         for q in &queries {
-            let candidates = client
+            let candidates = match client
                 .search_with_params(
                     q,
                     Some(&target.title),
@@ -437,7 +461,18 @@ impl SourceResolver {
                     target.duration_ms,
                     &extra_params,
                 )
-                .await?;
+                .await
+            {
+                Ok(c) => {
+                    any_search_ok = true;
+                    c
+                }
+                Err(err) => {
+                    tracing::warn!(addon_id = %addon.id, query = %q, %err, "Add-on search query failed");
+                    last_search_err = Some(err);
+                    continue;
+                }
+            };
             if let Some((idx, score)) =
                 TrackMatcher::pick_best(target, &candidates, &self.match_config)
             {
@@ -448,6 +483,12 @@ impl SourceResolver {
                 if score >= 140 {
                     break;
                 }
+            }
+        }
+
+        if !any_search_ok {
+            if let Some(err) = last_search_err {
+                return Err(err);
             }
         }
 

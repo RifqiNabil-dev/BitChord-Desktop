@@ -229,7 +229,11 @@ pub async fn toggle_playback(state: State<'_, AppState>) -> Result<PlaybackState
     let current = state.engine.playback_state();
     if current.status == bitchord_core::models::PlaybackStatus::Stopped {
         if let Some(track) = current.current_track {
+            let resume_pos_ms = current.position_ms;
             let _ = state.engine.play_track(track, true).await?;
+            if resume_pos_ms > 0 {
+                let _ = state.engine.seek_to(resume_pos_ms);
+            }
             return Ok(state.engine.playback_state());
         }
     }
@@ -439,6 +443,17 @@ pub async fn upgrade_current_track_to_lossless(
     state
         .engine
         .upgrade_current_track_to_lossless(output_supports_lossless.unwrap_or(true))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn switch_current_track_to_youtube(
+    state: State<'_, AppState>,
+) -> Result<AudioFormatInfo, IpcError> {
+    state
+        .engine
+        .switch_current_track_to_youtube()
         .await
         .map_err(Into::into)
 }

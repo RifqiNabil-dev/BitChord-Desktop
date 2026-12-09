@@ -610,6 +610,65 @@ impl PlayerEngine {
         Ok(format_info)
     }
 
+    /// Manually switches the currently active track to the original YouTube Music stream
+    /// (bypassing external lossless add-ons) while preserving the current playback position.
+    pub async fn switch_current_track_to_youtube(&self) -> CoreResult<AudioFormatInfo> {
+        let initial_state = self.audio.playback_state();
+        let track = initial_state.current_track.ok_or_else(|| {
+            CoreError::InvalidInput("No track is currently active to switch".to_string())
+        })?;
+
+        if let Some(existing_fmt) = initial_state.audio_format {
+            if !existing_fmt.is_lossless
+                && existing_fmt
+                    .source_name
+                    .to_ascii_lowercase()
+                    .contains("youtube music")
+            {
+                return Ok(existing_fmt);
+            }
+        }
+
+        let resolved = self.source_resolver.resolve_innertube_only(&track).await?;
+        let spec = self.resolved_source_to_spec(&track, resolved).await?;
+
+        let latest_state = self.audio.playback_state();
+        if latest_state
+            .current_track
+            .as_ref()
+            .is_some_and(|cur| cur.video_id != track.video_id)
+        {
+            return Err(CoreError::InvalidInput(
+                "Active track changed while switching to YouTube Music".to_string(),
+            ));
+        }
+        let resume_pos_ms = latest_state.position_ms;
+        let was_paused = latest_state.status == PlaybackStatus::Paused;
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let format_info = self
+            .audio
+            .load_and_play(spec, track.clone(), Some(rt_handle))?;
+
+        if resume_pos_ms > 0 {
+            let _ = self.audio.seek_to(resume_pos_ms);
+        }
+        if was_paused {
+            let _ = self.audio.pause();
+        }
+
+        let state = self.audio.playback_state();
+        let _ = self
+            .events
+            .send(EngineEvent::AudioFormatChanged(Some(format_info.clone())));
+        let _ = self.events.send(EngineEvent::Progress {
+            position_ms: state.position_ms,
+            duration_ms: state.duration_ms,
+        });
+        let _ = self.events.send(EngineEvent::StateChanged(state));
+        Ok(format_info)
+    }
+
     async fn resolve_audio_source_spec(
         &self,
         track: &Track,

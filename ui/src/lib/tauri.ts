@@ -639,6 +639,22 @@ export async function upgradeCurrentTrackToLossless(
   });
 }
 
+export async function switchCurrentTrackToYoutube(): Promise<AudioFormatInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      codec: 'AAC',
+      sampleRateHz: 44100,
+      bitDepth: null,
+      bitrateKbps: 130,
+      channels: 2,
+      sourceName: 'YouTube Music (Preview)',
+      isLossless: false,
+      isHiRes: false,
+    };
+  }
+  return invoke<AudioFormatInfo>('switch_current_track_to_youtube');
+}
+
 export async function openYouTubeLogin(): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>('open_youtube_login');

@@ -393,6 +393,7 @@ pub fn run() {
             commands::get_addon_resolution_mode,
             commands::set_addon_resolution_mode,
             commands::upgrade_current_track_to_lossless,
+            commands::switch_current_track_to_youtube,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BitChord Desktop");

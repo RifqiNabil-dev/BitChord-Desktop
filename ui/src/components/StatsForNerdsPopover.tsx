@@ -1,9 +1,19 @@
 import { useEffect, useState } from 'react';
-import { Activity, AudioWaveform, Disc3, Loader2, ShieldCheck, Sparkles, X } from 'lucide-react';
+import {
+  Activity,
+  AudioWaveform,
+  Disc3,
+  Loader2,
+  Radio,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { useAddonsQuery } from '@/hooks/useMusicQueries';
 import {
   extractErrorMessage,
   formatAudioBadge,
+  switchCurrentTrackToYoutube,
   upgradeCurrentTrackToLossless,
   type IpcError,
 } from '@/lib/tauri';
@@ -45,15 +55,15 @@ export function StatsForNerdsPopover() {
   const playback = usePlayerStore((s) => s.playback);
   const applyAudioFormatChanged = usePlayerStore((s) => s.applyAudioFormatChanged);
   const { data: addons = [] } = useAddonsQuery();
-  const [upgrading, setUpgrading] = useState(false);
-  const [upgradeError, setUpgradeError] = useState<string | null>(null);
+  const [switchingTarget, setSwitchingTarget] = useState<'youtube' | 'lossless' | null>(null);
+  const [switchError, setSwitchError] = useState<string | null>(null);
   const [unavailableTrackId, setUnavailableTrackId] = useState<string | null>(null);
 
   const trackId = playback.currentTrack?.videoId ?? null;
   const isLossless = playback.audioFormat?.isLossless ?? false;
 
   useEffect(() => {
-    setUpgradeError(null);
+    setSwitchError(null);
   }, [statsOpen, trackId, isLossless]);
 
   useEffect(() => {
@@ -67,27 +77,40 @@ export function StatsForNerdsPopover() {
   const fmt = playback.audioFormat;
   const badge = formatAudioBadge(fmt);
   const hasEnabledAddons = addons.some((addon) => addon.enabled);
-  const canUpgradeToLossless = Boolean(
-    hasEnabledAddons && playback.currentTrack && fmt && !fmt.isLossless,
-  );
   const isUnavailableForTrack = Boolean(trackId && unavailableTrackId === trackId);
+  const isSwitching = switchingTarget !== null;
 
-  const handleUpgradeToLossless = async () => {
-    if (upgrading || isUnavailableForTrack) return;
-    setUpgrading(true);
-    setUpgradeError(null);
+  const handleSelectLossless = async () => {
+    if (isSwitching || isLossless || !hasEnabledAddons) return;
+    setSwitchingTarget('lossless');
+    setSwitchError(null);
+    setUnavailableTrackId(null);
     try {
       const upgraded = await upgradeCurrentTrackToLossless(true);
       applyAudioFormatChanged(upgraded);
       setUnavailableTrackId(null);
     } catch (err) {
       const parsed = formatUpgradeError(err);
-      setUpgradeError(parsed.message);
+      setSwitchError(parsed.message);
       if (parsed.isUnavailable && trackId) {
         setUnavailableTrackId(trackId);
       }
     } finally {
-      setUpgrading(false);
+      setSwitchingTarget(null);
+    }
+  };
+
+  const handleSelectYoutube = async () => {
+    if (isSwitching || !isLossless) return;
+    setSwitchingTarget('youtube');
+    setSwitchError(null);
+    try {
+      const switched = await switchCurrentTrackToYoutube();
+      applyAudioFormatChanged(switched);
+    } catch (err) {
+      setSwitchError(extractErrorMessage(err));
+    } finally {
+      setSwitchingTarget(null);
     }
   };
 
@@ -195,38 +218,79 @@ export function StatsForNerdsPopover() {
               </div>
             </dl>
 
-            {canUpgradeToLossless && (
-              <div className="space-y-1.5 border-t border-[var(--labelDivider)] pt-2.5">
-                <button
-                  type="button"
-                  disabled={upgrading || isUnavailableForTrack}
-                  onClick={handleUpgradeToLossless}
-                  className={
-                    isUnavailableForTrack
-                      ? 'flex w-full cursor-not-allowed items-center justify-center gap-2 rounded-[10px] bg-[var(--systemQuaternary)] px-3 py-2 text-[12px] font-semibold text-[var(--systemSecondary)] opacity-80'
-                      : 'flex w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--keyColor)] px-3 py-2 text-[12px] font-semibold text-white transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-65'
-                  }
-                >
-                  {upgrading ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      <span>Resolving Lossless…</span>
-                    </>
-                  ) : isUnavailableForTrack ? (
-                    <span>Lossless tidak tersedia</span>
-                  ) : (
-                    <>
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>Upgrade to Lossless</span>
-                    </>
-                  )}
-                </button>
-                {upgradeError && !isUnavailableForTrack && (
-                  <p className="text-[11px] leading-snug text-[#ff6961]">{upgradeError}</p>
+            {playback.currentTrack && (
+              <div className="space-y-2 border-t border-[var(--labelDivider)] pt-2.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-[var(--systemSecondary)]">
+                    Pilih Kualitas Audio
+                  </span>
+                  <span className="text-[10.5px] text-[var(--systemTertiary)]">
+                    Ganti sumber tanpa ulang lagu
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={isSwitching || !isLossless}
+                    onClick={handleSelectYoutube}
+                    aria-pressed={!isLossless}
+                    className={`flex flex-col items-start rounded-[10px] border px-3 py-2 text-left transition-colors ${
+                      !isLossless
+                        ? 'border-[var(--keyColor)] bg-[var(--keyColor)]/15 text-[var(--systemPrimary)]'
+                        : 'border-[var(--labelDivider)] bg-[var(--systemQuinary)] text-[var(--systemSecondary)] hover:border-[var(--systemTertiary)] hover:text-[var(--systemPrimary)] disabled:opacity-60'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--systemPrimary)]">
+                      {switchingTarget === 'youtube' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--keyColor)]" />
+                      ) : (
+                        <Radio className="h-3.5 w-3.5 text-[var(--keyColor)]" />
+                      )}
+                      <span>YouTube Music</span>
+                    </span>
+                    <span className="mt-0.5 text-[10.5px] text-[var(--systemSecondary)]">
+                      AAC · Versi asli
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isSwitching || isLossless || !hasEnabledAddons}
+                    onClick={handleSelectLossless}
+                    aria-pressed={isLossless}
+                    className={`flex flex-col items-start rounded-[10px] border px-3 py-2 text-left transition-colors ${
+                      isLossless
+                        ? 'border-[var(--systemGreen)] bg-[var(--systemGreen)]/15 text-[var(--systemPrimary)]'
+                        : !hasEnabledAddons
+                          ? 'cursor-not-allowed border-[var(--labelDivider)] bg-[var(--systemQuinary)]/60 text-[var(--systemTertiary)] opacity-70'
+                          : 'border-[var(--labelDivider)] bg-[var(--systemQuinary)] text-[var(--systemSecondary)] hover:border-[var(--systemTertiary)] hover:text-[var(--systemPrimary)] disabled:opacity-60'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--systemPrimary)]">
+                      {switchingTarget === 'lossless' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--systemGreen)]" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5 text-[var(--systemGreen)]" />
+                      )}
+                      <span>Lossless</span>
+                    </span>
+                    <span className="mt-0.5 text-[10.5px] text-[var(--systemSecondary)]">
+                      {!hasEnabledAddons
+                        ? 'Aktifkan add-on dulu'
+                        : isUnavailableForTrack
+                          ? 'Coba lagi · FLAC'
+                          : 'FLAC / Hi-Res'}
+                    </span>
+                  </button>
+                </div>
+
+                {switchError && !isUnavailableForTrack && (
+                  <p className="text-[11px] leading-snug text-[#ff6961]">{switchError}</p>
                 )}
-                {upgradeError && isUnavailableForTrack && (
+                {switchError && isUnavailableForTrack && (
                   <p className="text-[11px] leading-snug text-[var(--systemSecondary)]">
-                    {upgradeError}
+                    {switchError}
                   </p>
                 )}
               </div>
