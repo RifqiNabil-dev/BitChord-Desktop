@@ -15,6 +15,9 @@ pub enum CoreError {
     #[error("Add-on protocol error: {0}")]
     Addon(String),
 
+    #[error("{0}")]
+    LosslessUnavailable(String),
+
     #[error("Audio decode error: {0}")]
     AudioDecode(String),
 
@@ -41,6 +44,7 @@ impl CoreError {
             Self::Network(_) => "NETWORK_ERROR",
             Self::InnerTube(_) => "INNERTUBE_ERROR",
             Self::Addon(_) => "ADDON_ERROR",
+            Self::LosslessUnavailable(_) => "LOSSLESS_UNAVAILABLE",
             Self::AudioDecode(_) => "AUDIO_DECODE_ERROR",
             Self::AudioOutput(_) => "AUDIO_OUTPUT_ERROR",
             Self::Storage(_) => "STORAGE_ERROR",

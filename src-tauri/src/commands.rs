@@ -7,8 +7,8 @@ use bitchord_core::innertube::{
 };
 use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
-    AddonConfig, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState, QueueTimeline,
-    RepeatMode, Track,
+    AddonConfig, AddonResolutionMode, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState,
+    QueueTimeline, RepeatMode, Track,
 };
 use bitchord_core::CORE_VERSION;
 
@@ -399,5 +399,35 @@ pub fn set_addon_quality(
     state
         .engine
         .set_addon_quality(&addon_id, quality.as_deref())
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_addon_resolution_mode(
+    state: State<'_, AppState>,
+) -> Result<AddonResolutionMode, IpcError> {
+    state.engine.addon_resolution_mode().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn set_addon_resolution_mode(
+    state: State<'_, AppState>,
+    mode: AddonResolutionMode,
+) -> Result<AddonResolutionMode, IpcError> {
+    state
+        .engine
+        .set_addon_resolution_mode(mode)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn upgrade_current_track_to_lossless(
+    state: State<'_, AppState>,
+    output_supports_lossless: Option<bool>,
+) -> Result<AudioFormatInfo, IpcError> {
+    state
+        .engine
+        .upgrade_current_track_to_lossless(output_supports_lossless.unwrap_or(true))
+        .await
         .map_err(Into::into)
 }

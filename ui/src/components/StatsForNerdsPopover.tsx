@@ -1,16 +1,95 @@
-import { Activity, AudioWaveform, Disc3, ShieldCheck, X } from 'lucide-react';
-import { formatAudioBadge } from '@/lib/tauri';
+import { useEffect, useState } from 'react';
+import { Activity, AudioWaveform, Disc3, Loader2, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { useAddonsQuery } from '@/hooks/useMusicQueries';
+import {
+  extractErrorMessage,
+  formatAudioBadge,
+  upgradeCurrentTrackToLossless,
+  type IpcError,
+} from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
+
+function formatUpgradeError(err: unknown): { message: string; isUnavailable: boolean } {
+  const ipc = err && typeof err === 'object' ? (err as Partial<IpcError>) : null;
+  const raw =
+    typeof ipc?.message === 'string' && ipc.message.trim().length > 0
+      ? ipc.message
+      : extractErrorMessage(err);
+
+  const cleaned = raw
+    .replace(/^(?:ADDON_ERROR|LOSSLESS_UNAVAILABLE):\s*/i, '')
+    .replace(/^Add-on protocol error:\s*/i, '')
+    .replace(/^(?:[A-Z0-9_]+:\s*)+/, '')
+    .trim();
+
+  const lower = cleaned.toLowerCase();
+  const isUnavailable =
+    ipc?.code === 'LOSSLESS_UNAVAILABLE' ||
+    lower.includes('tidak tersedia') ||
+    lower.includes('no matching lossless') ||
+    lower.includes('not found');
+
+  return {
+    message:
+      cleaned ||
+      (isUnavailable
+        ? 'Versi lossless tidak tersedia untuk lagu ini'
+        : 'Gagal meningkatkan ke versi lossless'),
+    isUnavailable,
+  };
+}
 
 export function StatsForNerdsPopover() {
   const statsOpen = usePlayerStore((s) => s.statsOpen);
   const setStatsOpen = usePlayerStore((s) => s.setStatsOpen);
   const playback = usePlayerStore((s) => s.playback);
+  const applyAudioFormatChanged = usePlayerStore((s) => s.applyAudioFormatChanged);
+  const { data: addons = [] } = useAddonsQuery();
+  const [upgrading, setUpgrading] = useState(false);
+  const [upgradeError, setUpgradeError] = useState<string | null>(null);
+  const [unavailableTrackId, setUnavailableTrackId] = useState<string | null>(null);
+
+  const trackId = playback.currentTrack?.videoId ?? null;
+  const isLossless = playback.audioFormat?.isLossless ?? false;
+
+  useEffect(() => {
+    setUpgradeError(null);
+  }, [statsOpen, trackId, isLossless]);
+
+  useEffect(() => {
+    if (!trackId || isLossless) {
+      setUnavailableTrackId(null);
+    }
+  }, [trackId, isLossless]);
 
   if (!statsOpen) return null;
 
   const fmt = playback.audioFormat;
   const badge = formatAudioBadge(fmt);
+  const hasEnabledAddons = addons.some((addon) => addon.enabled);
+  const canUpgradeToLossless = Boolean(
+    hasEnabledAddons && playback.currentTrack && fmt && !fmt.isLossless,
+  );
+  const isUnavailableForTrack = Boolean(trackId && unavailableTrackId === trackId);
+
+  const handleUpgradeToLossless = async () => {
+    if (upgrading || isUnavailableForTrack) return;
+    setUpgrading(true);
+    setUpgradeError(null);
+    try {
+      const upgraded = await upgradeCurrentTrackToLossless(true);
+      applyAudioFormatChanged(upgraded);
+      setUnavailableTrackId(null);
+    } catch (err) {
+      const parsed = formatUpgradeError(err);
+      setUpgradeError(parsed.message);
+      if (parsed.isUnavailable && trackId) {
+        setUnavailableTrackId(trackId);
+      }
+    } finally {
+      setUpgrading(false);
+    }
+  };
 
   return (
     <div
@@ -115,6 +194,43 @@ export function StatsForNerdsPopover() {
                 </dd>
               </div>
             </dl>
+
+            {canUpgradeToLossless && (
+              <div className="space-y-1.5 border-t border-[var(--labelDivider)] pt-2.5">
+                <button
+                  type="button"
+                  disabled={upgrading || isUnavailableForTrack}
+                  onClick={handleUpgradeToLossless}
+                  className={
+                    isUnavailableForTrack
+                      ? 'flex w-full cursor-not-allowed items-center justify-center gap-2 rounded-[10px] bg-[var(--systemQuaternary)] px-3 py-2 text-[12px] font-semibold text-[var(--systemSecondary)] opacity-80'
+                      : 'flex w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--keyColor)] px-3 py-2 text-[12px] font-semibold text-white transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-65'
+                  }
+                >
+                  {upgrading ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Resolving Lossless…</span>
+                    </>
+                  ) : isUnavailableForTrack ? (
+                    <span>Lossless tidak tersedia</span>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>Upgrade to Lossless</span>
+                    </>
+                  )}
+                </button>
+                {upgradeError && !isUnavailableForTrack && (
+                  <p className="text-[11px] leading-snug text-[#ff6961]">{upgradeError}</p>
+                )}
+                {upgradeError && isUnavailableForTrack && (
+                  <p className="text-[11px] leading-snug text-[var(--systemSecondary)]">
+                    {upgradeError}
+                  </p>
+                )}
+              </div>
+            )}
 
             {playback.currentTrack && (
               <div className="flex items-center gap-2 border-t border-[var(--labelDivider)] pt-2.5 text-[11px] text-[var(--systemTertiary)]">

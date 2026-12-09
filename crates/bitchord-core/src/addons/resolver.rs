@@ -22,7 +22,9 @@ use crate::addons::matcher::{build_queries, MatchConfig, TrackMatcher};
 use crate::addons::{AddonClient, AddonQualityTier, ADDON_TIMEOUT_SECS};
 use crate::error::{CoreError, CoreResult};
 use crate::innertube::{InnerTubeClient, ResolvedInnerTubeStream};
-use crate::models::{AddonConfig, AddonStream, AddonTrack, AudioFormatInfo, Track};
+use crate::models::{
+    AddonConfig, AddonResolutionMode, AddonStream, AddonTrack, AudioFormatInfo, Track,
+};
 use crate::storage::Database;
 
 /// Stream transport kind derived from `AddonStream`.
@@ -333,12 +335,24 @@ impl SourceResolver {
         })
     }
 
-    /// Resolves a track through enabled add-ons in priority order, with automatic InnerTube fallback.
-    pub async fn resolve_track(
+    /// Resolves a track across enabled add-ons in priority order without falling back to YouTube Music.
+    ///
+    /// When `force_addon_lookup` is `false`, this respects the persisted `AddonResolutionMode`
+    /// (returning `Ok(None)` unless mode is `BeforePlay`). When `force_addon_lookup` is `true`
+    /// (such as manual on-demand lossless upgrade), enabled add-ons are always queried.
+    pub async fn resolve_addons_only(
         &self,
         track: &Track,
         output_supports_lossless: bool,
-    ) -> CoreResult<ResolvedSource> {
+        force_addon_lookup: bool,
+    ) -> CoreResult<Option<ResolvedSource>> {
+        if !force_addon_lookup {
+            let mode = self.db.get_addon_resolution_mode().unwrap_or_default();
+            if mode != AddonResolutionMode::BeforePlay {
+                return Ok(None);
+            }
+        }
+
         let enabled_addons = self.db.list_enabled_addons().unwrap_or_default();
 
         for addon in enabled_addons {
@@ -351,7 +365,7 @@ impl SourceResolver {
             }
 
             match self.try_addon(&addon, track).await {
-                Ok(Some(resolved)) => return Ok(resolved),
+                Ok(Some(resolved)) => return Ok(Some(resolved)),
                 Ok(None) => {
                     tracing::debug!(addon_id = %addon.id, title = %track.title, "Add-on returned no matching candidate");
                 }
@@ -361,12 +375,33 @@ impl SourceResolver {
             }
         }
 
-        // Seamless automatic fallback to YouTube Music InnerTube
+        Ok(None)
+    }
+
+    /// Resolves a track directly via YouTube Music InnerTube without querying external add-ons.
+    pub async fn resolve_innertube_only(&self, track: &Track) -> CoreResult<ResolvedSource> {
         let yt_stream = self
             .innertube
             .resolve_stream_detailed(&track.video_id)
             .await?;
         Ok(ResolvedSource::InnerTube(yt_stream))
+    }
+
+    /// Resolves a track through enabled add-ons in priority order, with automatic InnerTube fallback.
+    pub async fn resolve_track(
+        &self,
+        track: &Track,
+        output_supports_lossless: bool,
+    ) -> CoreResult<ResolvedSource> {
+        if let Some(resolved) = self
+            .resolve_addons_only(track, output_supports_lossless, false)
+            .await?
+        {
+            return Ok(resolved);
+        }
+
+        // Seamless automatic fallback to YouTube Music InnerTube
+        self.resolve_innertube_only(track).await
     }
 
     async fn try_addon(
@@ -394,7 +429,14 @@ impl SourceResolver {
         let mut best_match: Option<(AddonTrack, i32)> = None;
         for q in &queries {
             let candidates = client
-                .search_with_params(q, Some(&target.title), Some(&target.artist), &extra_params)
+                .search_with_params(
+                    q,
+                    Some(&target.title),
+                    Some(&target.artist),
+                    target.album_name.as_deref(),
+                    target.duration_ms,
+                    &extra_params,
+                )
                 .await?;
             if let Some((idx, score)) =
                 TrackMatcher::pick_best(target, &candidates, &self.match_config)

@@ -5,9 +5,12 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::error::CoreResult;
-use crate::models::{AddonCapabilityFlags, AddonConfig, LyricDocument, LyricSyncType};
+use crate::models::{
+    AddonCapabilityFlags, AddonConfig, AddonResolutionMode, LyricDocument, LyricSyncType,
+};
 
 const CURRENT_SCHEMA_VERSION: i32 = 1;
+pub const SETTING_ADDON_RESOLUTION_MODE: &str = "addon_resolution_mode";
 
 /// Thread-safe SQLite persistence layer backed by `rusqlite` (`bundled`).
 pub struct Database {
@@ -404,6 +407,24 @@ impl Database {
         Ok(())
     }
 
+    /// Reads persisted `AddonResolutionMode` from `app_settings` (defaults to `BeforePlay`).
+    pub fn get_addon_resolution_mode(&self) -> CoreResult<AddonResolutionMode> {
+        let Some(raw) = self.get_setting(SETTING_ADDON_RESOLUTION_MODE)? else {
+            return Ok(AddonResolutionMode::default());
+        };
+        Ok(serde_json::from_str::<AddonResolutionMode>(&raw).unwrap_or_default())
+    }
+
+    /// Persists `AddonResolutionMode` to `app_settings`.
+    pub fn set_addon_resolution_mode(&self, mode: AddonResolutionMode) -> CoreResult<()> {
+        let json = serde_json::to_string(&mode).map_err(|e| {
+            crate::error::CoreError::InvalidInput(format!(
+                "Failed to serialize addon_resolution_mode: {e}"
+            ))
+        })?;
+        self.set_setting(SETTING_ADDON_RESOLUTION_MODE, &json)
+    }
+
     /// Reads a non-expired `LyricDocument` from `lyrics_cache`.
     pub fn get_cached_lyrics(&self, cache_key: &str) -> CoreResult<Option<LyricDocument>> {
         let now = Utc::now().timestamp();
@@ -555,5 +576,28 @@ mod tests {
         assert!(db.remove_addon("com.a").unwrap());
         assert!(!db.remove_addon("com.missing").unwrap());
         assert_eq!(db.list_addons().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_addon_resolution_mode_persistence() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(
+            db.get_addon_resolution_mode().unwrap(),
+            AddonResolutionMode::BeforePlay
+        );
+
+        db.set_addon_resolution_mode(AddonResolutionMode::ManualOnDemand)
+            .unwrap();
+        assert_eq!(
+            db.get_addon_resolution_mode().unwrap(),
+            AddonResolutionMode::ManualOnDemand
+        );
+
+        db.set_addon_resolution_mode(AddonResolutionMode::Disabled)
+            .unwrap();
+        assert_eq!(
+            db.get_addon_resolution_mode().unwrap(),
+            AddonResolutionMode::Disabled
+        );
     }
 }

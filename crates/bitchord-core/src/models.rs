@@ -531,6 +531,20 @@ pub struct AddonManifest {
     pub bitchord_auth: Option<Value>,
 }
 
+/// Controls when external lossless add-ons are resolved for playback.
+/// Never performs automatic mid-song upgrades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AddonResolutionMode {
+    /// Resolve enabled add-ons before playback starts (default).
+    #[default]
+    BeforePlay,
+    /// Play YouTube Music immediately without automatic add-on lookup; upgrade manually on demand.
+    ManualOnDemand,
+    /// Play YouTube Music only without querying external add-ons.
+    Disabled,
+}
+
 /// Stored add-on configuration persisted in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

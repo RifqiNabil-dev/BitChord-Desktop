@@ -6,12 +6,12 @@ use tokio::sync::broadcast;
 
 use crate::addons::{AddonManager, ResolvedSource, SourceResolver};
 use crate::audio::{AudioEngine, AudioPipelineEvent, AudioSourceSpec};
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::innertube::InnerTubeClient;
 use crate::lyrics::{LyricsManager, LyricsQuery};
 use crate::models::{
-    AddonConfig, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState, QueueTier,
-    QueueTimeline, RepeatMode, Track,
+    AddonConfig, AddonResolutionMode, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState,
+    PlaybackStatus, QueueTier, QueueTimeline, RepeatMode, Track,
 };
 use crate::palette::extract_palette_from_url;
 use crate::storage::Database;
@@ -277,7 +277,7 @@ impl PlayerEngine {
         let _ = self.events.send(EngineEvent::TrackChanged(Some(track.clone())));
 
         let spec = self
-            .resolve_audio_source_spec(&track, output_supports_lossless)
+            .resolve_audio_source_spec(&track, output_supports_lossless, false)
             .await?;
 
         let rt_handle = tokio::runtime::Handle::current();
@@ -454,23 +454,144 @@ impl PlayerEngine {
             return Ok(None);
         };
         let spec = self
-            .resolve_audio_source_spec(&track, output_supports_lossless)
+            .resolve_audio_source_spec(&track, output_supports_lossless, false)
             .await?;
         let rt_handle = tokio::runtime::Handle::current();
         let format = self.audio.prebuffer_standby(spec, track, Some(rt_handle))?;
         Ok(Some(format))
     }
 
+    /// Reads the persisted lossless add-on resolution mode (`BeforePlay`, `ManualOnDemand`, or `Disabled`).
+    pub fn addon_resolution_mode(&self) -> CoreResult<AddonResolutionMode> {
+        self.db.get_addon_resolution_mode()
+    }
+
+    /// Updates and persists the lossless add-on resolution mode in SQLite.
+    pub fn set_addon_resolution_mode(
+        &self,
+        mode: AddonResolutionMode,
+    ) -> CoreResult<AddonResolutionMode> {
+        self.db.set_addon_resolution_mode(mode)?;
+        Ok(mode)
+    }
+
+    /// Manually resolves enabled add-ons for the currently active track and switches playback
+    /// to the lossless stream while seeking back to the last playback position.
+    pub async fn upgrade_current_track_to_lossless(
+        &self,
+        output_supports_lossless: bool,
+    ) -> CoreResult<AudioFormatInfo> {
+        let initial_state = self.audio.playback_state();
+        let mut track = initial_state.current_track.ok_or_else(|| {
+            CoreError::InvalidInput("No track is currently active to upgrade".to_string())
+        })?;
+
+        if let Some(existing_fmt) = initial_state.audio_format {
+            if existing_fmt.is_lossless {
+                return Ok(existing_fmt);
+            }
+        }
+
+        if track.duration_ms.is_none() && initial_state.duration_ms > 0 {
+            track.duration_ms = Some(initial_state.duration_ms);
+        }
+
+        // Enrich missing album / duration_ms metadata from InnerTube so `/search` receives
+        // complete track metadata (`title`, `artist`, `album`, `duration_ms`).
+        if (track.duration_ms.is_none() || track.album_name.is_none())
+            && !track.video_id.trim().is_empty()
+        {
+            if let Ok(watch_q) = self.innertube.next(&track.video_id).await {
+                if let Some(first) = watch_q.tracks.into_iter().next() {
+                    if track.duration_ms.is_none() && first.duration_ms.is_some() {
+                        track.duration_ms = first.duration_ms;
+                    }
+                    if track.album_name.is_none() && first.album_name.is_some() {
+                        track.album_name = first.album_name;
+                    }
+                }
+            }
+        }
+
+        let resolved = self
+            .source_resolver
+            .resolve_addons_only(&track, output_supports_lossless, true)
+            .await?
+            .ok_or_else(|| {
+                CoreError::LosslessUnavailable(
+                    "Versi lossless tidak tersedia untuk lagu ini".to_string(),
+                )
+            })?;
+
+        let spec = self.resolved_source_to_spec(&track, resolved).await?;
+
+        // Capture fresh position right before swapping so playback resumes seamlessly.
+        let latest_state = self.audio.playback_state();
+        if latest_state
+            .current_track
+            .as_ref()
+            .is_some_and(|cur| cur.video_id != track.video_id)
+        {
+            return Err(CoreError::InvalidInput(
+                "Active track changed while resolving lossless upgrade".to_string(),
+            ));
+        }
+        let resume_pos_ms = latest_state.position_ms;
+        let was_paused = latest_state.status == PlaybackStatus::Paused;
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let format_info = self
+            .audio
+            .load_and_play(spec, track.clone(), Some(rt_handle))?;
+
+        if resume_pos_ms > 0 {
+            let _ = self.audio.seek_to(resume_pos_ms);
+        }
+        if was_paused {
+            let _ = self.audio.pause();
+        }
+
+        let state = self.audio.playback_state();
+        let _ = self
+            .events
+            .send(EngineEvent::AudioFormatChanged(Some(format_info.clone())));
+        let _ = self.events.send(EngineEvent::Progress {
+            position_ms: state.position_ms,
+            duration_ms: state.duration_ms,
+        });
+        let _ = self.events.send(EngineEvent::StateChanged(state));
+        Ok(format_info)
+    }
+
     async fn resolve_audio_source_spec(
         &self,
         track: &Track,
         output_supports_lossless: bool,
+        force_addon_lookup: bool,
     ) -> CoreResult<AudioSourceSpec> {
-        let resolved = self
-            .source_resolver
-            .resolve_track(track, output_supports_lossless)
-            .await?;
+        let mode = self.addon_resolution_mode().unwrap_or_default();
+        let resolved = if force_addon_lookup || mode == AddonResolutionMode::BeforePlay {
+            if let Some(addon_source) = self
+                .source_resolver
+                .resolve_addons_only(track, output_supports_lossless, force_addon_lookup)
+                .await?
+            {
+                addon_source
+            } else {
+                self.source_resolver.resolve_innertube_only(track).await?
+            }
+        } else {
+            self.source_resolver.resolve_innertube_only(track).await?
+        };
 
+        self.resolved_source_to_spec(track, resolved).await
+    }
+
+    async fn resolved_source_to_spec(
+        &self,
+        track: &Track,
+        resolved: ResolvedSource,
+    ) -> CoreResult<AudioSourceSpec> {
         match resolved {
             ResolvedSource::Addon {
                 addon_name,
@@ -648,5 +769,24 @@ mod tests {
         assert!((st.volume - 0.65).abs() < 1e-6);
         let ev = rx.try_recv().unwrap();
         assert!(matches!(ev, EngineEvent::StateChanged(_)));
+    }
+
+    #[test]
+    fn test_player_engine_addon_resolution_mode() {
+        let engine = PlayerEngine::new_in_memory().unwrap();
+        assert_eq!(
+            engine.addon_resolution_mode().unwrap(),
+            AddonResolutionMode::BeforePlay
+        );
+        assert_eq!(
+            engine
+                .set_addon_resolution_mode(AddonResolutionMode::ManualOnDemand)
+                .unwrap(),
+            AddonResolutionMode::ManualOnDemand
+        );
+        assert_eq!(
+            engine.addon_resolution_mode().unwrap(),
+            AddonResolutionMode::ManualOnDemand
+        );
     }
 }

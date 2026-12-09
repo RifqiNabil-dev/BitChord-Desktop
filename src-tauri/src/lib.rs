@@ -348,6 +348,9 @@ pub fn run() {
             commands::reorder_addons,
             commands::remove_addon,
             commands::set_addon_quality,
+            commands::get_addon_resolution_mode,
+            commands::set_addon_resolution_mode,
+            commands::upgrade_current_track_to_lossless,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BitChord Desktop");

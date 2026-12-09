@@ -195,6 +195,8 @@ export interface AddonConfig {
   pickedQuality: string | null;
 }
 
+export type AddonResolutionMode = 'beforePlay' | 'manualOnDemand' | 'disabled';
+
 export interface LyricSyllable {
   text: string;
   startMs: number;
@@ -596,6 +598,38 @@ export async function removeAddon(addonId: string): Promise<boolean> {
 export async function setAddonQuality(addonId: string, quality: string | null): Promise<boolean> {
   if (!isTauriRuntime()) return true;
   return invoke<boolean>('set_addon_quality', { addonId, quality });
+}
+
+export async function getAddonResolutionMode(): Promise<AddonResolutionMode> {
+  if (!isTauriRuntime()) return 'beforePlay';
+  return invoke<AddonResolutionMode>('get_addon_resolution_mode');
+}
+
+export async function setAddonResolutionMode(
+  mode: AddonResolutionMode,
+): Promise<AddonResolutionMode> {
+  if (!isTauriRuntime()) return mode;
+  return invoke<AddonResolutionMode>('set_addon_resolution_mode', { mode });
+}
+
+export async function upgradeCurrentTrackToLossless(
+  outputSupportsLossless = true,
+): Promise<AudioFormatInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      codec: 'FLAC',
+      sampleRateHz: 96000,
+      bitDepth: 24,
+      bitrateKbps: 2800,
+      channels: 2,
+      sourceName: 'Browser Preview',
+      isLossless: true,
+      isHiRes: true,
+    };
+  }
+  return invoke<AudioFormatInfo>('upgrade_current_track_to_lossless', {
+    outputSupportsLossless,
+  });
 }
 
 /* ── Tauri Event Listeners ────────────────────────────────────────────────── */

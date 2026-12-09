@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 import {
   fetchLyrics,
+  getAddonResolutionMode,
   getAlbumDetail,
   getAppInfo,
   getArtistDetail,
@@ -17,7 +18,9 @@ import {
   searchCatalog,
   searchTracks,
   setAddonQuality,
+  setAddonResolutionMode,
   toggleAddon,
+  type AddonResolutionMode,
   type SearchFilter,
   type Track,
 } from '@/lib/tauri';
@@ -189,4 +192,22 @@ export function useAddonMutations() {
   });
 
   return { install, toggle, reorder, remove, setQuality };
+}
+
+export function useAddonResolutionModeQuery() {
+  return useQuery({
+    queryKey: ['addon-resolution-mode'],
+    queryFn: getAddonResolutionMode,
+    staleTime: 60_000,
+  });
+}
+
+export function useSetAddonResolutionModeMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (mode: AddonResolutionMode) => setAddonResolutionMode(mode),
+    onSuccess: (savedMode) => {
+      qc.setQueryData(['addon-resolution-mode'], savedMode);
+    },
+  });
 }

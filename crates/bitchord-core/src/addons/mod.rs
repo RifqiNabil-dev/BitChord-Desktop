@@ -425,15 +425,19 @@ impl AddonClient {
 
     /// Queries `<base_url>/search?q=<query>`.
     pub async fn search(&self, query: &str) -> CoreResult<Vec<AddonTrack>> {
-        self.search_with_params(query, None, None, &[]).await
+        self.search_with_params(query, None, None, None, None, &[])
+            .await
     }
 
-    /// Queries `<base_url>/search` with optional `title`, `artist`, and manifest setting parameters.
+    /// Queries `<base_url>/search` with optional `title`, `artist`, `album`, `duration_ms`,
+    /// and manifest setting parameters.
     pub async fn search_with_params(
         &self,
         query: &str,
         title: Option<&str>,
         artist: Option<&str>,
+        album: Option<&str>,
+        duration_ms: Option<u64>,
         extra_params: &[(String, String)],
     ) -> CoreResult<Vec<AddonTrack>> {
         let trimmed = query.trim();
@@ -450,6 +454,12 @@ impl AddonClient {
             }
             if let Some(a) = artist.filter(|s| !s.trim().is_empty()) {
                 qp.append_pair("artist", a.trim());
+            }
+            if let Some(al) = album.filter(|s| !s.trim().is_empty()) {
+                qp.append_pair("album", al.trim());
+            }
+            if let Some(ms) = duration_ms.filter(|ms| *ms > 0) {
+                qp.append_pair("duration_ms", &ms.to_string());
             }
             for (k, v) in extra_params {
                 qp.append_pair(k, v);
