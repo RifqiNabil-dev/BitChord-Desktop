@@ -744,3 +744,37 @@ pub struct PaletteColors {
     pub hex_colors: Vec<String>,
     pub backdrop: BackdropTrio,
 }
+
+/// Public YouTube Music authentication state returned to UI/CLI consumers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YouTubeAuthStatus {
+    pub signed_in: bool,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub auth_user: String,
+}
+
+impl Default for YouTubeAuthStatus {
+    fn default() -> Self {
+        Self {
+            signed_in: false,
+            display_name: None,
+            avatar_url: None,
+            auth_user: "0".to_string(),
+        }
+    }
+}
+
+/// Persisted authentication session row stored in SQLite (`auth_sessions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAuthSession {
+    pub provider: String,
+    pub cookie_header: String,
+    pub sapisid: String,
+    pub auth_user: String,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub updated_at: i64,
+}

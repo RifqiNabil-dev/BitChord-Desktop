@@ -9,16 +9,25 @@ import {
   getBrowseCategory,
   getExploreFeed,
   getHomeFeed,
+  getLibraryAlbums,
+  getLibraryArtists,
+  getLikedSongs,
   getMoodsAndGenres,
+  getPlaylistTracks,
   getSearchSuggestions,
+  getUserPlaylists,
+  getYouTubeAuthStatus,
   installAddon,
   listAddons,
+  logoutYouTube,
+  openYouTubeLogin,
   removeAddon,
   reorderAddons,
   searchCatalog,
   searchTracks,
   setAddonQuality,
   setAddonResolutionMode,
+  setTrackLiked,
   toggleAddon,
   type AddonResolutionMode,
   type SearchFilter,
@@ -208,6 +217,129 @@ export function useSetAddonResolutionModeMutation() {
     mutationFn: (mode: AddonResolutionMode) => setAddonResolutionMode(mode),
     onSuccess: (savedMode) => {
       qc.setQueryData(['addon-resolution-mode'], savedMode);
+    },
+  });
+}
+
+export function useYouTubeAuthQuery() {
+  return useQuery({
+    queryKey: ['youtube-auth'],
+    queryFn: getYouTubeAuthStatus,
+    staleTime: 5 * 60_000,
+    retry: 1,
+  });
+}
+
+export function useYouTubeAuthMutations() {
+  const qc = useQueryClient();
+
+  const signIn = useMutation({
+    mutationFn: openYouTubeLogin,
+  });
+
+  const signOut = useMutation({
+    mutationFn: logoutYouTube,
+    onSuccess: (status) => {
+      qc.setQueryData(['youtube-auth'], status);
+      qc.invalidateQueries({ queryKey: ['home-feed'] });
+      qc.invalidateQueries({ queryKey: ['user-playlists'] });
+      qc.invalidateQueries({ queryKey: ['liked-songs'] });
+      qc.invalidateQueries({ queryKey: ['library-albums'] });
+      qc.invalidateQueries({ queryKey: ['library-artists'] });
+      qc.invalidateQueries({ queryKey: ['playlist-tracks'] });
+    },
+  });
+
+  return { signIn, signOut };
+}
+
+export function useUserPlaylistsQuery(enabled: boolean) {
+  return useQuery({
+    queryKey: ['user-playlists'],
+    queryFn: getUserPlaylists,
+    enabled,
+    staleTime: 5 * 60_000,
+    retry: 1,
+  });
+}
+
+export function useLikedSongsQuery(enabled: boolean) {
+  return useQuery({
+    queryKey: ['liked-songs'],
+    queryFn: getLikedSongs,
+    enabled,
+    staleTime: 5 * 60_000,
+    retry: 1,
+  });
+}
+
+export function useLibraryAlbumsQuery(enabled: boolean) {
+  return useQuery({
+    queryKey: ['library-albums'],
+    queryFn: getLibraryAlbums,
+    enabled,
+    staleTime: 5 * 60_000,
+    retry: 1,
+  });
+}
+
+export function useLibraryArtistsQuery(enabled: boolean) {
+  return useQuery({
+    queryKey: ['library-artists'],
+    queryFn: getLibraryArtists,
+    enabled,
+    staleTime: 5 * 60_000,
+    retry: 1,
+  });
+}
+
+export function usePlaylistTracksQuery(browseId: string | null) {
+  return useQuery({
+    queryKey: ['playlist-tracks', browseId],
+    queryFn: () => getPlaylistTracks(browseId!),
+    enabled: Boolean(browseId && browseId.trim().length > 0),
+    staleTime: 5 * 60_000,
+    retry: 1,
+  });
+}
+
+export function useToggleLikedTrackMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      track,
+      nextLiked,
+      signedIn,
+    }: {
+      track: Track;
+      nextLiked: boolean;
+      signedIn: boolean;
+    }) => {
+      if (!signedIn) {
+        usePlayerStore.getState().toggleFavoriteTrack(track);
+        return;
+      }
+      await setTrackLiked(track.videoId, nextLiked);
+    },
+    onMutate: async ({ track, nextLiked, signedIn }) => {
+      if (!signedIn) return { prev: undefined as Track[] | undefined };
+      await qc.cancelQueries({ queryKey: ['liked-songs'] });
+      const prev = qc.getQueryData<Track[]>(['liked-songs']);
+      qc.setQueryData<Track[]>(['liked-songs'], (current = []) => {
+        const filtered = current.filter((t) => t.videoId !== track.videoId);
+        return nextLiked ? [track, ...filtered] : filtered;
+      });
+      return { prev };
+    },
+    onError: (_err, vars, ctx) => {
+      if (vars.signedIn && ctx?.prev !== undefined) {
+        qc.setQueryData(['liked-songs'], ctx.prev);
+      }
+    },
+    onSettled: (_data, _err, vars) => {
+      if (vars.signedIn) {
+        qc.invalidateQueries({ queryKey: ['liked-songs'] });
+      }
     },
   });
 }

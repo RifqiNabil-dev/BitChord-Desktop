@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   Activity,
   Disc3,
+  Heart,
   ListEnd,
   ListStart,
   Loader2,
@@ -22,11 +23,14 @@ import {
   RepeatIcon,
   RepeatOneIcon,
   ShuffleIcon,
-  StarFilledIcon,
-  StarIcon,
   UpNextIcon,
   VolumeIcon,
 } from '@/components/icons/Transport';
+import {
+  useLikedSongsQuery,
+  useToggleLikedTrackMutation,
+  useYouTubeAuthQuery,
+} from '@/hooks/useMusicQueries';
 import { useProgressRefs } from '@/hooks/useProgressRefs';
 import { sizedArtwork } from '@/lib/artwork';
 import { formatAudioBadge } from '@/lib/tauri';
@@ -50,9 +54,12 @@ export function PlayerBar() {
   const setNowPlayingOpen = usePlayerStore((s) => s.setNowPlayingOpen);
   const setStatsOpen = usePlayerStore((s) => s.setStatsOpen);
   const favoriteTracks = usePlayerStore((s) => s.favoriteTracks);
-  const toggleFavoriteTrack = usePlayerStore((s) => s.toggleFavoriteTrack);
   const prevPulse = usePlayerStore((s) => s.prevPulse);
   const nextPulse = usePlayerStore((s) => s.nextPulse);
+  const { data: authStatus } = useYouTubeAuthQuery();
+  const signedIn = Boolean(authStatus?.signedIn);
+  const { data: remoteLikedSongs = [] } = useLikedSongsQuery(signedIn);
+  const toggleLikedMutation = useToggleLikedTrackMutation();
 
   const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
   const nextTrack = usePlayerStore((s) => s.nextTrack);
@@ -91,7 +98,16 @@ export function PlayerBar() {
   const qualityBadge = formatAudioBadge(playback.audioFormat);
   const isLossless = Boolean(playback.audioFormat?.isLossless);
   const isHiRes = Boolean(playback.audioFormat?.isHiRes);
-  const isFavorited = Boolean(track && favoriteTracks.some((t) => t.videoId === track.videoId));
+  const isLiked = Boolean(
+    track &&
+      (signedIn
+        ? remoteLikedSongs.some((t) => t.videoId === track.videoId)
+        : favoriteTracks.some((t) => t.videoId === track.videoId)),
+  );
+  const handleToggleLike = () => {
+    if (!track) return;
+    toggleLikedMutation.mutate({ track, nextLiked: !isLiked, signedIn });
+  };
 
   const { barRef, elapsedRef, remainingRef } = useProgressRefs({
     playing: isPlaying,
@@ -523,14 +539,19 @@ export function PlayerBar() {
                 <>
                   <button
                     type="button"
-                    onClick={() => toggleFavoriteTrack(track)}
-                    aria-label={isFavorited ? 'Unfavorite' : 'Favorite'}
-                    aria-pressed={isFavorited}
+                    onClick={handleToggleLike}
+                    aria-label={isLiked ? 'Remove from Liked Music' : 'Add to Liked Music'}
+                    title={isLiked ? 'Remove from Liked Music' : 'Add to Liked Music'}
+                    aria-pressed={isLiked}
                     className={`${actionBtn} ${fadeOnVolume} ${
-                      isFavorited ? 'text-[var(--keyColor)] hover:text-[var(--keyColor)]' : ''
+                      isLiked ? 'text-[var(--keyColor)] hover:text-[var(--keyColor)]' : ''
                     }`}
                   >
-                    {isFavorited ? <StarFilledIcon size={16} /> : <StarIcon size={16} />}
+                    <Heart
+                      size={16}
+                      strokeWidth={2}
+                      className={isLiked ? 'fill-current' : undefined}
+                    />
                   </button>
 
                   <button
@@ -665,17 +686,19 @@ export function PlayerBar() {
               type="button"
               role="menuitem"
               onClick={() => {
-                toggleFavoriteTrack(track);
+                handleToggleLike();
                 setMenuOpen(false);
               }}
               className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
             >
-              {isFavorited ? (
-                <StarFilledIcon size={15} className="text-[var(--keyColor)]" />
-              ) : (
-                <StarIcon size={15} className="text-[var(--systemSecondary)]" />
-              )}
-              <span>{isFavorited ? 'Unfavorite' : 'Favorite'}</span>
+              <Heart
+                className={`h-4 w-4 ${
+                  isLiked
+                    ? 'fill-[var(--keyColor)] text-[var(--keyColor)]'
+                    : 'text-[var(--systemSecondary)]'
+                }`}
+              />
+              <span>{isLiked ? 'Remove from Liked Music' : 'Add to Liked Music'}</span>
             </button>
             <button
               type="button"

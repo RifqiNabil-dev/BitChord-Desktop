@@ -14,11 +14,12 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::Track;
 
 pub use parser::{
-    parse_album_detail, parse_artist_detail, parse_browse_category, parse_explore_feed,
-    parse_home_feed, parse_moods_and_genres, parse_search_catalog, parse_search_results,
-    parse_search_suggestions, parse_watch_queue, AlbumDetail, ArtistDetail, BrowseCategoryPage,
-    CatalogItem, CatalogItemKind, CatalogShelf, HomeFeed, HomeShelf, MoodCategory,
-    MoodCategoryGroup, SearchCatalogResult, SearchSuggestionQuery, SearchSuggestions, WatchQueue,
+    parse_account_menu, parse_album_detail, parse_artist_detail, parse_browse_category,
+    parse_explore_feed, parse_home_feed, parse_library_items, parse_library_tracks,
+    parse_moods_and_genres, parse_search_catalog, parse_search_results, parse_search_suggestions,
+    parse_watch_queue, AccountProfile, AlbumDetail, ArtistDetail, BrowseCategoryPage, CatalogItem,
+    CatalogItemKind, CatalogShelf, HomeFeed, HomeShelf, MoodCategory, MoodCategoryGroup,
+    SearchCatalogResult, SearchSuggestionQuery, SearchSuggestions, WatchQueue,
 };
 pub use stream::{
     compute_probe_range, select_best_audio_format, PlayerClientKind, ResolvedInnerTubeStream,
@@ -43,6 +44,14 @@ pub const BROWSE_HOME_ID: &str = "FEmusic_home";
 pub const BROWSE_EXPLORE_ID: &str = "FEmusic_explore";
 /// Moods & genres browseId.
 pub const BROWSE_MOODS_AND_GENRES_ID: &str = "FEmusic_moods_and_genres";
+/// Library liked songs browseId.
+pub const BROWSE_LIKED_SONGS_ID: &str = "FEmusic_liked_videos";
+/// Library user playlists browseId.
+pub const BROWSE_LIKED_PLAYLISTS_ID: &str = "FEmusic_liked_playlists";
+/// Library saved albums browseId.
+pub const BROWSE_LIKED_ALBUMS_ID: &str = "FEmusic_liked_albums";
+/// Library artists (from library songs) browseId.
+pub const BROWSE_LIBRARY_ARTISTS_ID: &str = "FEmusic_library_corpus_track_artists";
 
 /// Search filter scopes matching YouTube Music `SearchFilter` `params`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +182,14 @@ impl InnerTubeClient {
         *self.auth.write().expect("auth lock poisoned") = auth;
     }
 
+    pub fn has_auth(&self) -> bool {
+        self.auth
+            .read()
+            .expect("auth lock poisoned")
+            .as_ref()
+            .is_some_and(|a| !a.cookie.trim().is_empty())
+    }
+
     /// Builds the standard `WEB_REMIX` InnerTube `context` JSON object.
     fn build_web_remix_context(&self, omit_gl_for_search: bool) -> Value {
         let is_cjk = self.hl.starts_with("zh");
@@ -292,6 +309,86 @@ impl InnerTubeClient {
             body.insert("params".to_string(), json!(p));
         }
         self.post_music("browse", body, false, false).await
+    }
+
+    /// Calls `POST /youtubei/v1/account/account_menu` (signed-in `WEB_REMIX`).
+    pub async fn account_menu(&self) -> CoreResult<Value> {
+        self.post_music("account/account_menu", serde_json::Map::new(), false, false)
+            .await
+    }
+
+    /// Verifies the active YouTube Music session and returns `(display_name, avatar_url)`.
+    pub async fn get_account_profile(&self) -> CoreResult<Option<AccountProfile>> {
+        let raw = self.account_menu().await?;
+        Ok(parse_account_menu(&raw))
+    }
+
+    /// Fetches the signed-in user's liked/library songs (`FEmusic_liked_videos`).
+    pub async fn browse_liked_songs(&self) -> CoreResult<Vec<Track>> {
+        let raw = self.browse(BROWSE_LIKED_SONGS_ID, None).await?;
+        Ok(parse_library_tracks(&raw))
+    }
+
+    /// Fetches the signed-in user's playlists (`FEmusic_liked_playlists`).
+    pub async fn browse_user_playlists(&self) -> CoreResult<Vec<CatalogItem>> {
+        let raw = self.browse(BROWSE_LIKED_PLAYLISTS_ID, None).await?;
+        Ok(parse_library_items(&raw, CatalogItemKind::Playlist))
+    }
+
+    /// Fetches the signed-in user's library albums (`FEmusic_liked_albums`).
+    pub async fn browse_library_albums(&self) -> CoreResult<Vec<CatalogItem>> {
+        let raw = self.browse(BROWSE_LIKED_ALBUMS_ID, None).await?;
+        Ok(parse_library_items(&raw, CatalogItemKind::Album))
+    }
+
+    /// Fetches the signed-in user's library artists (`FEmusic_library_corpus_track_artists`).
+    pub async fn browse_library_artists(&self) -> CoreResult<Vec<CatalogItem>> {
+        let raw = self.browse(BROWSE_LIBRARY_ARTISTS_ID, None).await?;
+        Ok(parse_library_items(&raw, CatalogItemKind::Artist))
+    }
+
+    /// Fetches all tracks inside a YouTube Music playlist (`browseId`, e.g. `VLPL...` or `VLLM`).
+    pub async fn browse_playlist_tracks(&self, browse_id: &str) -> CoreResult<Vec<Track>> {
+        let trimmed = browse_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "playlist browse_id cannot be empty".to_string(),
+            ));
+        }
+        let normalized = if trimmed.starts_with("VL")
+            || trimmed.starts_with("FE")
+            || trimmed.starts_with("MP")
+        {
+            trimmed.to_string()
+        } else {
+            format!("VL{trimmed}")
+        };
+        let raw = self.browse(&normalized, None).await?;
+        Ok(parse_library_tracks(&raw))
+    }
+
+    /// Likes (`like/like`) or unlikes (`like/removelike`) a track on the signed-in YouTube Music account.
+    pub async fn rate_track(&self, video_id: &str, liked: bool) -> CoreResult<()> {
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "video_id cannot be empty".to_string(),
+            ));
+        }
+        if !self.has_auth() {
+            return Err(CoreError::InnerTube(
+                "Sign in to YouTube Music to update Liked Music".to_string(),
+            ));
+        }
+        let endpoint = if liked {
+            "like/like"
+        } else {
+            "like/removelike"
+        };
+        let mut body = serde_json::Map::new();
+        body.insert("target".to_string(), json!({ "videoId": trimmed }));
+        let _ = self.post_music(endpoint, body, false, false).await?;
+        Ok(())
     }
 
     /// Fetches and parses YouTube Music's Home Feed (`FEmusic_home`).

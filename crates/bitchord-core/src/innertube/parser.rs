@@ -541,9 +541,11 @@ fn track_to_catalog_item(t: &Track) -> CatalogItem {
 fn classify_browse_kind(page_type: Option<&str>, browse_id: &str) -> Option<CatalogItemKind> {
     match page_type {
         Some("MUSIC_PAGE_TYPE_ALBUM") => Some(CatalogItemKind::Album),
-        Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL") => {
-            Some(CatalogItemKind::Artist)
-        }
+        Some(
+            "MUSIC_PAGE_TYPE_ARTIST"
+            | "MUSIC_PAGE_TYPE_USER_CHANNEL"
+            | "MUSIC_PAGE_TYPE_LIBRARY_ARTIST",
+        ) => Some(CatalogItemKind::Artist),
         Some("MUSIC_PAGE_TYPE_PLAYLIST") => Some(CatalogItemKind::Playlist),
         _ => {
             if browse_id.starts_with("MPREb") {
@@ -1680,6 +1682,163 @@ pub fn parse_watch_queue(root: &Value) -> WatchQueue {
     }
 }
 
+/// Parsed account profile metadata from `POST /youtubei/v1/account/account_menu`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountProfile {
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+/// Parses `POST /youtubei/v1/account/account_menu` to verify an active signed-in session
+/// and extract the account's `display_name` and `avatar_url`.
+///
+/// Returns `None` if `activeAccountHeaderRenderer` is absent (session expired / anonymous).
+pub fn parse_account_menu(root: &Value) -> Option<AccountProfile> {
+    let header = root
+        .get("actions")
+        .and_then(Value::as_array)
+        .and_then(|actions| {
+            actions.iter().find_map(|action| {
+                action.pointer(
+                    "/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer",
+                )
+            })
+        })
+        .or_else(|| {
+            root.pointer(
+                "/actions/0/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer",
+            )
+        })?;
+
+    let display_name = header.get("accountName").and_then(extract_text);
+    let avatar_url = header.get("accountPhoto").and_then(extract_best_thumbnail);
+
+    Some(AccountProfile {
+        display_name,
+        avatar_url,
+    })
+}
+
+/// Parses track lists from library / playlist browse responses (`FEmusic_liked_videos`, `VL...`).
+pub fn parse_library_tracks(root: &Value) -> Vec<Track> {
+    let mut tracks = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    let candidate_section_lists = [
+        root.pointer("/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents"),
+        root.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents"),
+        root.pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents"),
+        root.pointer("/continuationContents/musicPlaylistShelfContinuation/contents"),
+        root.pointer("/continuationContents/musicShelfContinuation/contents"),
+    ];
+
+    for sections in candidate_section_lists
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+    {
+        for section in sections {
+            if let Some(shelf) = section
+                .get("musicPlaylistShelfRenderer")
+                .or_else(|| section.get("musicShelfRenderer"))
+            {
+                if let Some(contents) = shelf.get("contents").and_then(Value::as_array) {
+                    for entry in contents {
+                        if let Some(resp) = entry.get("musicResponsiveListItemRenderer") {
+                            if let Some(track) = parse_responsive_list_item(resp) {
+                                if seen_ids.insert(track.video_id.clone()) {
+                                    tracks.push(track);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(resp) = section.get("musicResponsiveListItemRenderer") {
+                if let Some(track) = parse_responsive_list_item(resp) {
+                    if seen_ids.insert(track.video_id.clone()) {
+                        tracks.push(track);
+                    }
+                }
+            }
+        }
+    }
+
+    tracks
+}
+
+/// Parses library collections (`FEmusic_liked_playlists`, `FEmusic_liked_albums`,
+/// `FEmusic_library_corpus_track_artists`) into `CatalogItem` entries.
+pub fn parse_library_items(root: &Value, expected_kind: CatalogItemKind) -> Vec<CatalogItem> {
+    let mut items = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    let candidate_section_lists = [
+        root.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents"),
+        root.pointer("/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents"),
+        root.pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents"),
+    ];
+
+    let mut push_item = |ci: CatalogItem| {
+        if ci.kind == expected_kind && !ci.id.is_empty() && seen_ids.insert(ci.id.clone()) {
+            items.push(ci);
+        }
+    };
+
+    for sections in candidate_section_lists
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+    {
+        for section in sections {
+            if let Some(grid) = section.get("gridRenderer") {
+                if let Some(raw_items) = grid.get("items").and_then(Value::as_array) {
+                    for entry in raw_items {
+                        if let Some(two_row) = entry.get("musicTwoRowItemRenderer") {
+                            if let Some(ci) = parse_two_row_catalog_item(two_row) {
+                                push_item(ci);
+                            }
+                        } else if let Some(resp) = entry.get("musicResponsiveListItemRenderer") {
+                            if let Some(ci) = parse_responsive_catalog_item(resp) {
+                                push_item(ci);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(shelf) = section.get("musicShelfRenderer") {
+                if let Some(contents) = shelf.get("contents").and_then(Value::as_array) {
+                    for entry in contents {
+                        if let Some(resp) = entry.get("musicResponsiveListItemRenderer") {
+                            if let Some(ci) = parse_responsive_catalog_item(resp) {
+                                push_item(ci);
+                            }
+                        } else if let Some(two_row) = entry.get("musicTwoRowItemRenderer") {
+                            if let Some(ci) = parse_two_row_catalog_item(two_row) {
+                                push_item(ci);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(carousel) = section.get("musicCarouselShelfRenderer") {
+                if let Some(contents) = carousel.get("contents").and_then(Value::as_array) {
+                    for entry in contents {
+                        if let Some(two_row) = entry.get("musicTwoRowItemRenderer") {
+                            if let Some(ci) = parse_two_row_catalog_item(two_row) {
+                                push_item(ci);
+                            }
+                        } else if let Some(resp) = entry.get("musicResponsiveListItemRenderer") {
+                            if let Some(ci) = parse_responsive_catalog_item(resp) {
+                                push_item(ci);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1990,5 +2149,117 @@ mod tests {
         assert_eq!(explore_shelves.len(), 1);
         assert_eq!(explore_shelves[0].title, "New albums & singles");
         assert_eq!(explore_shelves[0].items[0].kind, CatalogItemKind::Album);
+    }
+
+    #[test]
+    fn test_parse_account_menu_and_library_parsers() {
+        let menu_resp = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": { "runs": [{ "text": "Jane Doe" }] },
+                                    "accountPhoto": {
+                                        "thumbnails": [
+                                            { "url": "https://lh3.googleusercontent.com/a/small", "width": 88 },
+                                            { "url": "https://lh3.googleusercontent.com/a/large", "width": 256 }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+        let profile = parse_account_menu(&menu_resp).expect("account profile");
+        assert_eq!(profile.display_name.as_deref(), Some("Jane Doe"));
+        assert_eq!(
+            profile.avatar_url.as_deref(),
+            Some("https://lh3.googleusercontent.com/a/large")
+        );
+        assert!(parse_account_menu(&json!({})).is_none());
+
+        let playlists_resp = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "gridRenderer": {
+                                            "items": [{
+                                                "musicTwoRowItemRenderer": {
+                                                    "title": { "runs": [{ "text": "Late Night Chill" }] },
+                                                    "subtitle": { "runs": [{ "text": "Playlist • 24 songs" }] },
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": {
+                                                            "browseId": "VLPL12345",
+                                                            "browseEndpointContextSupportedConfigs": {
+                                                                "browseEndpointContextMusicConfig": {
+                                                                    "pageType": "MUSIC_PAGE_TYPE_PLAYLIST"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let playlists = parse_library_items(&playlists_resp, CatalogItemKind::Playlist);
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].id, "VLPL12345");
+        assert_eq!(playlists[0].title, "Late Night Chill");
+
+        let artists_resp = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": {
+                                                            "browseId": "MPLAUC_artist_1",
+                                                            "browseEndpointContextSupportedConfigs": {
+                                                                "browseEndpointContextMusicConfig": {
+                                                                    "pageType": "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Daft Punk" }] } } },
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "12 songs" }] } } }
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let artists = parse_library_items(&artists_resp, CatalogItemKind::Artist);
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].id, "UC_artist_1");
+        assert_eq!(artists[0].title, "Daft Punk");
     }
 }

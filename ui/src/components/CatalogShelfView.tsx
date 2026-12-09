@@ -152,7 +152,7 @@ export function SquareCatalogCard({ item }: { item: CatalogItem }) {
   const queueEnd = usePlayerStore((s) => s.queueEnd);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
   const openArtist = usePlayerStore((s) => s.openArtist);
-  const openBrowseCategory = usePlayerStore((s) => s.openBrowseCategory);
+  const openPlaylist = usePlayerStore((s) => s.openPlaylist);
   const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
   const isPlaying = usePlayerStore(
     (s) => s.playback.status === 'playing' || s.playback.status === 'buffering',
@@ -167,8 +167,9 @@ export function SquareCatalogCard({ item }: { item: CatalogItem }) {
     } else if (item.kind === 'artist') {
       openArtist(item.id, { name: item.title, thumbnailUrl: item.thumbnailUrl });
     } else if (item.kind === 'playlist') {
-      openBrowseCategory(item.id.startsWith('VL') ? item.id : `VL${item.id}`, {
+      openPlaylist(item.id.startsWith('VL') ? item.id : `VL${item.id}`, {
         title: item.title,
+        thumbnailUrl: item.thumbnailUrl,
       });
     } else if (isSong) {
       playTrackNow(catalogItemToTrack(item));

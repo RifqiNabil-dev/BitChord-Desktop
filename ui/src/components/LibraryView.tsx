@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { Disc3, Heart, ListEnd, ListMusic, ListStart, Shuffle } from 'lucide-react';
+import { Disc3, Heart, ListEnd, ListMusic, ListStart, LogIn, Shuffle } from 'lucide-react';
 import {
   CatalogShelfView,
   CircleArtistCard,
@@ -8,7 +8,15 @@ import {
 } from '@/components/CatalogShelfView';
 import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport';
 import { PlayingIndicator } from '@/components/PlayingIndicator';
-import { useHomeFeedQuery } from '@/hooks/useMusicQueries';
+import {
+  useHomeFeedQuery,
+  useLibraryAlbumsQuery,
+  useLibraryArtistsQuery,
+  useLikedSongsQuery,
+  useUserPlaylistsQuery,
+  useYouTubeAuthMutations,
+  useYouTubeAuthQuery,
+} from '@/hooks/useMusicQueries';
 import { sizedArtwork } from '@/lib/artwork';
 import {
   formatTimeMs,
@@ -51,7 +59,13 @@ function homeShelfToCatalog(shelf: HomeShelf): CatalogShelf {
   };
 }
 
-function PlaylistTrackRows({ tracks, sourceTitle }: { tracks: Track[]; sourceTitle: string }) {
+export function PlaylistTrackRows({
+  tracks,
+  sourceTitle,
+}: {
+  tracks: Track[];
+  sourceTitle: string;
+}) {
   const playContextNow = usePlayerStore((s) => s.playContextNow);
   const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
   const queueNext = usePlayerStore((s) => s.queueNext);
@@ -214,9 +228,25 @@ export function LibraryView({ section }: { section: NavSection }) {
   const recentTracks = usePlayerStore((s) => s.recentTracks);
   const favoriteTracks = usePlayerStore((s) => s.favoriteTracks);
   const setActiveSection = usePlayerStore((s) => s.setActiveSection);
+  const openPlaylist = usePlayerStore((s) => s.openPlaylist);
   const { data: homeFeed } = useHomeFeedQuery();
+  const { data: authStatus } = useYouTubeAuthQuery();
+  const { signIn } = useYouTubeAuthMutations();
+  const signedIn = Boolean(authStatus?.signedIn);
 
-  const title = TITLES[section] ?? 'Library';
+  const { data: remoteLikedSongs = [], isLoading: loadingLiked } = useLikedSongsQuery(signedIn);
+  const { data: remotePlaylists = [], isLoading: loadingPlaylists } = useUserPlaylistsQuery(signedIn);
+  const { data: remoteAlbums = [], isLoading: loadingAlbums } = useLibraryAlbumsQuery(signedIn);
+  const { data: remoteArtists = [], isLoading: loadingArtists } = useLibraryArtistsQuery(signedIn);
+
+  const title =
+    section === 'playlist-favorites' && signedIn ? 'Liked Music' : (TITLES[section] ?? 'Library');
+
+  const effectiveSongs = useMemo<Track[]>(() => {
+    if (!signedIn) return favoriteTracks;
+    if (remoteLikedSongs.length > 0) return remoteLikedSongs;
+    return favoriteTracks;
+  }, [signedIn, remoteLikedSongs, favoriteTracks]);
 
   const derivedArtists = useMemo<CatalogItem[]>(() => {
     const map = new Map<string, CatalogItem>();
@@ -260,17 +290,63 @@ export function LibraryView({ section }: { section: NavSection }) {
     return [...map.values()];
   }, [favoriteTracks, recentTracks]);
 
+  const effectiveArtists = signedIn && remoteArtists.length > 0 ? remoteArtists : derivedArtists;
+  const effectiveAlbums = signedIn && remoteAlbums.length > 0 ? remoteAlbums : derivedAlbums;
+  const userPlaylists = useMemo(
+    () => remotePlaylists.filter((pl) => pl.id !== 'VLLM'),
+    [remotePlaylists],
+  );
+
+  const trackListSkeleton = (
+    <div className="mx-[var(--body-gutter)] mt-6 space-y-2.5">
+      {Array.from({ length: 8 }).map((_, idx) => (
+        <div
+          key={idx}
+          className="h-[54px] w-full animate-pulse rounded-[10px] bg-[var(--skeleton-fill)]"
+        />
+      ))}
+    </div>
+  );
+
+  const cardGridSkeleton = (circle = false) => (
+    <ul className="mx-[var(--body-gutter)] mt-6 grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-x-5 gap-y-6 min-[1260px]:grid-cols-5">
+      {Array.from({ length: 10 }).map((_, idx) => (
+        <li key={idx} className="space-y-2">
+          <div
+            className={`aspect-square w-full animate-pulse bg-[var(--skeleton-fill)] ${
+              circle ? 'rounded-full' : 'rounded-[var(--radius-artwork-medium)]'
+            }`}
+          />
+          <div className="h-3.5 w-3/4 animate-pulse rounded-[4px] bg-[var(--skeleton-fill)]" />
+        </li>
+      ))}
+    </ul>
+  );
+
   const emptyBlock = (heading: string, detail: string) => (
     <div className="mx-[var(--body-gutter)] mt-8 flex flex-col items-center justify-center rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-6 py-16 text-center">
       <div className="type-title-2-emphasized text-[var(--systemPrimary)]">{heading}</div>
       <p className="mt-1.5 max-w-md type-body text-[var(--systemSecondary)]">{detail}</p>
-      <button
-        type="button"
-        onClick={() => setActiveSection('search')}
-        className="mt-5 rounded-full bg-[var(--button-pill-background-color)] px-5 py-2 type-body-emphasized text-[var(--button-pill-color)] transition-opacity hover:opacity-90"
-      >
-        Discover Music
-      </button>
+      <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+        {!signedIn && (
+          <button
+            type="button"
+            onClick={() => signIn.mutate()}
+            disabled={signIn.isPending}
+            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--keyColor)]/15 px-5 py-2 type-body-emphasized text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25"
+          >
+            <LogIn size={15} />
+            <span>Sign in with YouTube Music</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setActiveSection('search')}
+          className="rounded-full bg-[var(--button-pill-background-color)] px-5 py-2 type-body-emphasized text-[var(--button-pill-color)] transition-opacity hover:opacity-90"
+        >
+          Discover Music
+        </button>
+      </div>
     </div>
   );
 
@@ -291,19 +367,28 @@ export function LibraryView({ section }: { section: NavSection }) {
         ))}
 
       {(section === 'library-songs' || section === 'playlist-favorites') &&
-        (favoriteTracks.length > 0 ? (
-          <PlaylistTrackRows tracks={favoriteTracks} sourceTitle="Favorite Songs" />
+        (signedIn && loadingLiked && effectiveSongs.length === 0 ? (
+          trackListSkeleton
+        ) : effectiveSongs.length > 0 ? (
+          <PlaylistTrackRows
+            tracks={effectiveSongs}
+            sourceTitle={signedIn ? 'Liked Music' : 'Favorite Songs'}
+          />
         ) : (
           emptyBlock(
-            'No Favorite Songs yet',
-            'Tap the star icon in the floating player bar to save your favorite tracks here.',
+            signedIn ? 'No Liked Music yet' : 'No Favorite Songs yet',
+            signedIn
+              ? 'Songs you like on YouTube Music will appear here automatically.'
+              : 'Sign in with YouTube Music or tap the star icon in the player bar to save your favorite tracks.',
           )
         ))}
 
       {section === 'library-artists' &&
-        (derivedArtists.length > 0 ? (
+        (signedIn && loadingArtists && effectiveArtists.length === 0 ? (
+          cardGridSkeleton(true)
+        ) : effectiveArtists.length > 0 ? (
           <ul className="mx-[var(--body-gutter)] mt-6 grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-x-5 gap-y-6">
-            {derivedArtists.map((artist) => (
+            {effectiveArtists.map((artist) => (
               <li key={artist.id}>
                 <CircleArtistCard item={artist} />
               </li>
@@ -312,14 +397,16 @@ export function LibraryView({ section }: { section: NavSection }) {
         ) : (
           emptyBlock(
             'No Artists yet',
-            'Artists from your recently played and favorited tracks will appear here.',
+            'Sign in with YouTube Music or play songs to see your library artists here.',
           )
         ))}
 
       {section === 'library-albums' &&
-        (derivedAlbums.length > 0 ? (
+        (signedIn && loadingAlbums && effectiveAlbums.length === 0 ? (
+          cardGridSkeleton(false)
+        ) : effectiveAlbums.length > 0 ? (
           <ul className="mx-[var(--body-gutter)] mt-6 grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-x-5 gap-y-6 min-[1260px]:grid-cols-5 min-[1580px]:grid-cols-6">
-            {derivedAlbums.map((album) => (
+            {effectiveAlbums.map((album) => (
               <li key={album.id}>
                 <SquareCatalogCard item={album} />
               </li>
@@ -328,7 +415,7 @@ export function LibraryView({ section }: { section: NavSection }) {
         ) : (
           emptyBlock(
             'No Albums yet',
-            'Albums from your recently played and favorited songs will be collected here.',
+            'Sign in with YouTube Music or save albums to see your collection here.',
           )
         ))}
 
@@ -361,10 +448,10 @@ export function LibraryView({ section }: { section: NavSection }) {
                 <Heart size={46} className="fill-white/90 text-white" />
               </div>
               <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
-                Favorite Songs
+                {signedIn ? 'Liked Music' : 'Favorite Songs'}
               </span>
               <span className="truncate type-callout text-[var(--systemSecondary)]">
-                {favoriteTracks.length} {favoriteTracks.length === 1 ? 'song' : 'songs'}
+                {effectiveSongs.length} {effectiveSongs.length === 1 ? 'song' : 'songs'}
               </span>
             </button>
           </li>
@@ -386,6 +473,54 @@ export function LibraryView({ section }: { section: NavSection }) {
               </span>
             </button>
           </li>
+
+          {signedIn &&
+            userPlaylists.map((playlist) => (
+              <li key={playlist.id}>
+                <button
+                  type="button"
+                  onClick={() =>
+                    openPlaylist(playlist.id, {
+                      title: playlist.title,
+                      thumbnailUrl: playlist.thumbnailUrl,
+                    })
+                  }
+                  className="group flex w-full flex-col text-left"
+                >
+                  <div className="artwork-stroke relative aspect-square w-full overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[var(--genericJoeColor)] shadow-[0_8px_24px_rgba(0,0,0,0.22)]">
+                    {playlist.thumbnailUrl ? (
+                      <img
+                        src={sizedArtwork(playlist.thumbnailUrl, 360) ?? playlist.thumbnailUrl}
+                        alt={playlist.title}
+                        referrerPolicy="no-referrer"
+                        loading="lazy"
+                        className="size-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                      />
+                    ) : (
+                      <div className="grid size-full place-items-center text-[var(--systemTertiary)]">
+                        <ListMusic size={42} />
+                      </div>
+                    )}
+                  </div>
+                  <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
+                    {playlist.title}
+                  </span>
+                  <span className="truncate type-callout text-[var(--systemSecondary)]">
+                    {playlist.subtitle || 'Playlist'}
+                  </span>
+                </button>
+              </li>
+            ))}
+
+          {signedIn &&
+            loadingPlaylists &&
+            userPlaylists.length === 0 &&
+            Array.from({ length: 3 }).map((_, idx) => (
+              <li key={`pl-skel-${idx}`} className="space-y-2">
+                <div className="aspect-square w-full animate-pulse rounded-[var(--radius-artwork-medium)] bg-[var(--skeleton-fill)]" />
+                <div className="h-3.5 w-3/4 animate-pulse rounded-[4px] bg-[var(--skeleton-fill)]" />
+              </li>
+            ))}
         </ul>
       )}
     </div>

@@ -7,14 +7,17 @@ use tokio::sync::broadcast;
 use crate::addons::{AddonManager, ResolvedSource, SourceResolver};
 use crate::audio::{AudioEngine, AudioPipelineEvent, AudioSourceSpec};
 use crate::error::{CoreError, CoreResult};
-use crate::innertube::InnerTubeClient;
+use crate::innertube::{extract_sapisid, CatalogItem, InnerTubeAuth, InnerTubeClient};
 use crate::lyrics::{LyricsManager, LyricsQuery};
 use crate::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState,
-    PlaybackStatus, QueueTier, QueueTimeline, RepeatMode, Track,
+    PlaybackStatus, QueueTier, QueueTimeline, RepeatMode, StoredAuthSession, Track,
+    YouTubeAuthStatus,
 };
 use crate::palette::extract_palette_from_url;
 use crate::storage::Database;
+
+const YOUTUBE_AUTH_PROVIDER: &str = "youtube_music";
 
 /// Push events emitted by `PlayerEngine` for UI / SMTC / CLI subscribers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +25,7 @@ use crate::storage::Database;
 pub enum EngineEvent {
     StateChanged(PlaybackState),
     TrackChanged(Option<Track>),
+    TrackEnded(PlaybackState),
     Progress { position_ms: u64, duration_ms: u64 },
     AudioFormatChanged(Option<AudioFormatInfo>),
     PaletteChanged(Option<PaletteColors>),
@@ -55,6 +59,17 @@ impl PlayerEngine {
 
     fn with_database(db: Arc<Database>) -> CoreResult<Self> {
         let innertube = InnerTubeClient::new()?;
+        // Restore any persisted YouTube Music session so signed-in requests work immediately.
+        if let Ok(Some(session)) = db.get_auth_session(YOUTUBE_AUTH_PROVIDER) {
+            if !session.cookie_header.trim().is_empty() {
+                innertube.set_auth(Some(InnerTubeAuth {
+                    cookie: session.cookie_header,
+                    data_sync_id: None,
+                    page_id: None,
+                    auth_user: Some(session.auth_user),
+                }));
+            }
+        }
         let addons = AddonManager::new(Arc::clone(&db));
         let source_resolver = SourceResolver::new(Arc::clone(&db), innertube.clone())?;
         let audio = AudioEngine::new();
@@ -91,7 +106,7 @@ impl PlayerEngine {
                     position_ms: 0,
                     duration_ms: state.duration_ms,
                 });
-                let _ = events_cb.send(EngineEvent::StateChanged(state));
+                let _ = events_cb.send(EngineEvent::TrackEnded(state));
             }
             AudioPipelineEvent::Error { message, state } => {
                 tracing::warn!(%message, "Audio pipeline reported playback error");
@@ -259,6 +274,18 @@ impl PlayerEngine {
         mut track: Track,
         output_supports_lossless: bool,
     ) -> CoreResult<AudioFormatInfo> {
+        // Broadcast Buffering + TrackChanged immediately so UI shows the buffer spinner
+        // during Next/Previous/Queue/Auto-advance stream resolution.
+        let mut buffering_state = self.audio.playback_state();
+        buffering_state.status = PlaybackStatus::Buffering;
+        buffering_state.current_track = Some(track.clone());
+        buffering_state.position_ms = 0;
+        buffering_state.duration_ms = track.duration_ms.unwrap_or(0);
+        let _ = self.events.send(EngineEvent::TrackChanged(Some(track.clone())));
+        let _ = self
+            .events
+            .send(EngineEvent::StateChanged(buffering_state));
+
         // Ensure duration_ms is populated before add-on resolution so TrackMatcher's strict ±4s
         // duration gate always rejects sped-up / slowed / extended takes from add-ons.
         if track.duration_ms.is_none() && !track.video_id.trim().is_empty() {
@@ -274,16 +301,36 @@ impl PlayerEngine {
             }
         }
 
-        let _ = self.events.send(EngineEvent::TrackChanged(Some(track.clone())));
-
-        let spec = self
+        let spec = match self
             .resolve_audio_source_spec(&track, output_supports_lossless, false)
-            .await?;
+            .await
+        {
+            Ok(spec) => spec,
+            Err(err) => {
+                let mut failed_state = self.audio.playback_state();
+                if failed_state.status == PlaybackStatus::Buffering {
+                    failed_state.status = PlaybackStatus::Paused;
+                }
+                let _ = self.events.send(EngineEvent::StateChanged(failed_state));
+                return Err(err);
+            }
+        };
 
         let rt_handle = tokio::runtime::Handle::current();
-        let format_info = self
+        let format_info = match self
             .audio
-            .load_and_play(spec, track.clone(), Some(rt_handle))?;
+            .load_and_play(spec, track.clone(), Some(rt_handle))
+        {
+            Ok(info) => info,
+            Err(err) => {
+                let mut failed_state = self.audio.playback_state();
+                if failed_state.status == PlaybackStatus::Buffering {
+                    failed_state.status = PlaybackStatus::Paused;
+                }
+                let _ = self.events.send(EngineEvent::StateChanged(failed_state));
+                return Err(err);
+            }
+        };
 
         let state = self.audio.playback_state();
         let _ = self
@@ -707,6 +754,167 @@ impl PlayerEngine {
         self.source_resolver
             .resolve_track(track, output_supports_lossless)
             .await
+    }
+
+    /// Saves a YouTube Music session cookie, verifies it via `account/account_menu`,
+    /// persists it to SQLite (`auth_sessions`), and activates authenticated InnerTube requests.
+    pub async fn set_youtube_auth(
+        &self,
+        cookie_header: String,
+        auth_user: Option<String>,
+    ) -> CoreResult<YouTubeAuthStatus> {
+        let trimmed_cookie = cookie_header.trim().to_string();
+        let sapisid = extract_sapisid(&trimmed_cookie)
+            .ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "YouTube cookie header is missing SAPISID / __Secure-3PAPISID / __Secure-1PAPISID"
+                        .to_string(),
+                )
+            })?
+            .to_string();
+
+        let effective_auth_user = auth_user
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "0".to_string());
+
+        self.innertube.set_auth(Some(InnerTubeAuth {
+            cookie: trimmed_cookie.clone(),
+            data_sync_id: None,
+            page_id: None,
+            auth_user: Some(effective_auth_user.clone()),
+        }));
+
+        let (display_name, avatar_url) = match self.innertube.get_account_profile().await {
+            Ok(Some(profile)) => (profile.display_name, profile.avatar_url),
+            Ok(None) => (None, None),
+            Err(err) => {
+                tracing::warn!(%err, "account/account_menu lookup failed after setting YouTube cookies");
+                (None, None)
+            }
+        };
+
+        let record = StoredAuthSession {
+            provider: YOUTUBE_AUTH_PROVIDER.to_string(),
+            cookie_header: trimmed_cookie,
+            sapisid,
+            auth_user: effective_auth_user.clone(),
+            display_name: display_name.clone(),
+            avatar_url: avatar_url.clone(),
+            updated_at: chrono::Utc::now().timestamp(),
+        };
+        self.db.upsert_auth_session(&record)?;
+
+        Ok(YouTubeAuthStatus {
+            signed_in: true,
+            display_name,
+            avatar_url,
+            auth_user: effective_auth_user,
+        })
+    }
+
+    /// Clears the active YouTube Music session from memory and SQLite.
+    pub fn clear_youtube_auth(&self) -> CoreResult<YouTubeAuthStatus> {
+        self.innertube.set_auth(None);
+        let _ = self.db.delete_auth_session(YOUTUBE_AUTH_PROVIDER)?;
+        Ok(YouTubeAuthStatus::default())
+    }
+
+    /// Verifies the stored YouTube Music session via `account/account_menu` and returns
+    /// the current `YouTubeAuthStatus` (`display_name`, `avatar_url`).
+    pub async fn get_youtube_auth_status(&self) -> CoreResult<YouTubeAuthStatus> {
+        let Some(session) = self.db.get_auth_session(YOUTUBE_AUTH_PROVIDER)? else {
+            self.innertube.set_auth(None);
+            return Ok(YouTubeAuthStatus::default());
+        };
+
+        if session.cookie_header.trim().is_empty() {
+            self.innertube.set_auth(None);
+            return Ok(YouTubeAuthStatus::default());
+        }
+
+        if !self.innertube.has_auth() {
+            self.innertube.set_auth(Some(InnerTubeAuth {
+                cookie: session.cookie_header.clone(),
+                data_sync_id: None,
+                page_id: None,
+                auth_user: Some(session.auth_user.clone()),
+            }));
+        }
+
+        match self.innertube.get_account_profile().await {
+            Ok(Some(profile)) => {
+                let _ = self.db.update_auth_profile(
+                    YOUTUBE_AUTH_PROVIDER,
+                    profile.display_name.as_deref(),
+                    profile.avatar_url.as_deref(),
+                );
+                Ok(YouTubeAuthStatus {
+                    signed_in: true,
+                    display_name: profile.display_name.or(session.display_name),
+                    avatar_url: profile.avatar_url.or(session.avatar_url),
+                    auth_user: session.auth_user,
+                })
+            }
+            Ok(None) => {
+                // Server returned an unauthenticated menu; session has expired.
+                self.innertube.set_auth(None);
+                let _ = self.db.delete_auth_session(YOUTUBE_AUTH_PROVIDER);
+                Ok(YouTubeAuthStatus::default())
+            }
+            Err(err) => {
+                // Offline or transient network error: keep cached signed-in profile.
+                tracing::warn!(%err, "Unable to verify YouTube Music session online; returning cached profile");
+                Ok(YouTubeAuthStatus {
+                    signed_in: true,
+                    display_name: session.display_name,
+                    avatar_url: session.avatar_url,
+                    auth_user: session.auth_user,
+                })
+            }
+        }
+    }
+
+    /// Fetches the signed-in user's liked/library songs (`FEmusic_liked_videos`).
+    pub async fn get_liked_songs(&self) -> CoreResult<Vec<Track>> {
+        if !self.innertube.has_auth() {
+            return Ok(Vec::new());
+        }
+        self.innertube.browse_liked_songs().await
+    }
+
+    /// Fetches the signed-in user's playlists (`FEmusic_liked_playlists`).
+    pub async fn get_user_playlists(&self) -> CoreResult<Vec<CatalogItem>> {
+        if !self.innertube.has_auth() {
+            return Ok(Vec::new());
+        }
+        self.innertube.browse_user_playlists().await
+    }
+
+    /// Fetches the signed-in user's library albums (`FEmusic_liked_albums`).
+    pub async fn get_library_albums(&self) -> CoreResult<Vec<CatalogItem>> {
+        if !self.innertube.has_auth() {
+            return Ok(Vec::new());
+        }
+        self.innertube.browse_library_albums().await
+    }
+
+    /// Fetches the signed-in user's library artists (`FEmusic_library_corpus_track_artists`).
+    pub async fn get_library_artists(&self) -> CoreResult<Vec<CatalogItem>> {
+        if !self.innertube.has_auth() {
+            return Ok(Vec::new());
+        }
+        self.innertube.browse_library_artists().await
+    }
+
+    /// Fetches tracks for a YouTube Music playlist (`browseId`).
+    pub async fn get_playlist_tracks(&self, browse_id: &str) -> CoreResult<Vec<Track>> {
+        self.innertube.browse_playlist_tracks(browse_id).await
+    }
+
+    /// Adds or removes a track from the signed-in user's YouTube Music Liked Music.
+    pub async fn set_track_liked(&self, video_id: &str, liked: bool) -> CoreResult<()> {
+        self.innertube.rate_track(video_id, liked).await
     }
 }
 

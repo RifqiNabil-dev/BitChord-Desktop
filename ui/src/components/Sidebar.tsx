@@ -1,4 +1,4 @@
-import { ListMusic, Puzzle, Settings } from 'lucide-react';
+import { Heart, ListMusic, LogIn, LogOut, Puzzle, Settings, User } from 'lucide-react';
 import { LogoMark } from '@/components/icons/LogoMark';
 import {
   AlbumsIcon,
@@ -13,7 +13,13 @@ import {
   type NavIconProps,
 } from '@/components/icons/NavIcons';
 import { PlayingIndicator } from '@/components/PlayingIndicator';
-import { useAddonsQuery } from '@/hooks/useMusicQueries';
+import {
+  useAddonsQuery,
+  useLikedSongsQuery,
+  useUserPlaylistsQuery,
+  useYouTubeAuthMutations,
+  useYouTubeAuthQuery,
+} from '@/hooks/useMusicQueries';
 import { usePlayerStore, type NavSection } from '@/stores/usePlayerStore';
 
 interface SidebarProps {
@@ -48,8 +54,11 @@ const sectionHeaderClass = 'mt-4 px-2 py-1 type-callout-emphasized text-[var(--s
 
 export function Sidebar({ addonCount }: SidebarProps) {
   const activeSection = usePlayerStore((s) => s.activeSection);
-  const hasDetailOpen = usePlayerStore((s) => s.detailStack.length > 0);
+  const detailStack = usePlayerStore((s) => s.detailStack);
+  const currentDetail = detailStack[detailStack.length - 1] ?? null;
+  const hasDetailOpen = detailStack.length > 0;
   const setActiveSection = usePlayerStore((s) => s.setActiveSection);
+  const openPlaylist = usePlayerStore((s) => s.openPlaylist);
   const toggleSettings = usePlayerStore((s) => s.toggleSettings);
   const setAddonModalOpen = usePlayerStore((s) => s.setAddonModalOpen);
   const favoriteTracks = usePlayerStore((s) => s.favoriteTracks);
@@ -59,6 +68,15 @@ export function Sidebar({ addonCount }: SidebarProps) {
   );
 
   const { data: addons } = useAddonsQuery();
+  const { data: authStatus } = useYouTubeAuthQuery();
+  const { signIn, signOut } = useYouTubeAuthMutations();
+  const signedIn = Boolean(authStatus?.signedIn);
+  const { data: userPlaylists = [] } = useUserPlaylistsQuery(signedIn);
+  const { data: likedSongs = [] } = useLikedSongsQuery(signedIn);
+
+  const sidebarPlaylists = userPlaylists.filter((pl) => pl.id !== 'VLLM');
+  const likedCount = signedIn && likedSongs.length > 0 ? likedSongs.length : favoriteTracks.length;
+
   const activeAddonCount = addons
     ? addons.filter((a) => a.enabled).length
     : addonCount;
@@ -96,7 +114,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
   };
 
   const inSettings = !hasDetailOpen && activeSection === 'settings';
-  const favoritesPlaying = currentSource === 'Favorite Songs';
+  const favoritesPlaying = currentSource === 'Liked Music' || currentSource === 'Favorite Songs';
 
   return (
     <nav
@@ -146,27 +164,108 @@ export function Sidebar({ addonCount }: SidebarProps) {
               className={itemClass}
             >
               <span className={iconClass}>
-                <ListMusic size={17} strokeWidth={1.8} />
+                <Heart size={16} strokeWidth={1.9} />
               </span>
-              <span className="min-w-0 flex-1 truncate">Favorite Songs</span>
+              <span className="min-w-0 flex-1 truncate">
+                {signedIn ? 'Liked Music' : 'Favorite Songs'}
+              </span>
               {favoritesPlaying ? (
                 <PlayingIndicator
                   playing={isPlaying}
                   plate={false}
                   className="ml-auto shrink-0 text-[var(--keyColor)]"
                 />
-              ) : favoriteTracks.length > 0 ? (
+              ) : likedCount > 0 ? (
                 <span className="tabular-nums ml-auto text-[11px] text-[var(--systemTertiary)]">
-                  {favoriteTracks.length}
+                  {likedCount}
                 </span>
               ) : null}
             </button>
           </li>
+
+          {signedIn &&
+            sidebarPlaylists.map((playlist) => {
+              const selected =
+                currentDetail?.kind === 'playlist' && currentDetail.browseId === playlist.id;
+              const playlistPlaying = currentSource === playlist.title;
+              return (
+                <li key={playlist.id}>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openPlaylist(playlist.id, {
+                        title: playlist.title,
+                        thumbnailUrl: playlist.thumbnailUrl,
+                      })
+                    }
+                    aria-current={selected ? 'page' : undefined}
+                    className={itemClass}
+                  >
+                    <span className={iconClass}>
+                      <ListMusic size={16} strokeWidth={1.8} />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">{playlist.title}</span>
+                    {playlistPlaying && (
+                      <PlayingIndicator
+                        playing={isPlaying}
+                        plate={false}
+                        className="ml-auto shrink-0 text-[var(--keyColor)]"
+                      />
+                    )}
+                  </button>
+                </li>
+              );
+            })}
         </ul>
       </div>
 
-      {/* Bottom Desktop Controls: Add-on Manager Trigger + Footer/Settings */}
+      {/* Bottom Desktop Controls: Account Profile Card + Add-on Manager Trigger + Footer/Settings */}
       <div className="relative z-1 flex shrink-0 flex-col gap-2 border-t border-[var(--labelDivider)]/50 px-3 pt-2.5 pb-4">
+        {signedIn ? (
+          <div className="flex items-center gap-2.5 rounded-[11px] border border-[var(--labelDivider)]/70 bg-[var(--systemQuinary)] px-2.5 py-2">
+            {authStatus?.avatarUrl ? (
+              <img
+                src={authStatus.avatarUrl}
+                alt={authStatus.displayName ?? 'YouTube Music'}
+                referrerPolicy="no-referrer"
+                className="size-7 shrink-0 rounded-full object-cover"
+              />
+            ) : (
+              <div className="grid size-7 shrink-0 place-items-center rounded-full bg-[var(--keyColor)]/20 text-[var(--keyColor)]">
+                <User size={14} strokeWidth={2.2} />
+              </div>
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[12.5px] leading-[16px] font-semibold text-[var(--systemPrimary)]">
+                {authStatus?.displayName || 'YouTube Music'}
+              </div>
+              <div className="truncate text-[10.5px] leading-[13px] text-[var(--systemSecondary)]">
+                YouTube Music
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => signOut.mutate()}
+              disabled={signOut.isPending}
+              title="Sign out"
+              aria-label="Sign out"
+              className="grid size-7 flex-none place-items-center rounded-[8px] text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)] hover:text-[var(--systemPrimary)] disabled:opacity-50"
+            >
+              <LogOut size={14} strokeWidth={2} />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => signIn.mutate()}
+            disabled={signIn.isPending}
+            className="flex h-9 w-full items-center justify-center gap-2 rounded-[11px] bg-[var(--keyColor)]/15 px-3 text-[12.5px] font-semibold text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25 disabled:opacity-50"
+          >
+            <LogIn size={15} strokeWidth={2.1} />
+            <span className="truncate">Sign in with YouTube Music</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => setAddonModalOpen(true)}

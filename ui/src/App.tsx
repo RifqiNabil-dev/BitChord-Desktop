@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AlertCircle, X } from 'lucide-react';
 import { AddonManagerModal } from '@/components/AddonManagerModal';
@@ -10,6 +11,7 @@ import { LibraryView } from '@/components/LibraryView';
 import { NewView } from '@/components/NewView';
 import { NowPlayingView } from '@/components/NowPlayingView';
 import { PlayerBar } from '@/components/PlayerBar';
+import { PlaylistView } from '@/components/PlaylistView';
 import { RightSidePanel } from '@/components/RightSidePanel';
 import { SearchView } from '@/components/SearchView';
 import { SettingsView } from '@/components/SettingsView';
@@ -26,6 +28,7 @@ import {
   listenProgress,
   listenQueueChanged,
   listenTrackChanged,
+  listenYouTubeAuthChanged,
 } from '@/lib/tauri';
 import { applyThemeToDocument, usePlayerStore, type NavSection } from '@/stores/usePlayerStore';
 
@@ -49,6 +52,7 @@ export function App() {
   const playbackError = usePlayerStore((s) => s.playbackError);
   const clearPlaybackError = usePlayerStore((s) => s.clearPlaybackError);
   const mainRef = useRef<HTMLElement>(null);
+  const queryClient = useQueryClient();
 
   const { data: appInfo } = useAppInfoQuery();
 
@@ -90,6 +94,15 @@ export function App() {
       listenAudioFormatChanged((fmt) => usePlayerStore.getState().applyAudioFormatChanged(fmt)),
       listenPaletteChanged((pal) => usePlayerStore.getState().applyPaletteChanged(pal)),
       listenQueueChanged((q) => usePlayerStore.getState().applyQueueChanged(q)),
+      listenYouTubeAuthChanged((status) => {
+        queryClient.setQueryData(['youtube-auth'], status);
+        queryClient.invalidateQueries({ queryKey: ['home-feed'] });
+        queryClient.invalidateQueries({ queryKey: ['user-playlists'] });
+        queryClient.invalidateQueries({ queryKey: ['liked-songs'] });
+        queryClient.invalidateQueries({ queryKey: ['library-albums'] });
+        queryClient.invalidateQueries({ queryKey: ['library-artists'] });
+        queryClient.invalidateQueries({ queryKey: ['playlist-tracks'] });
+      }),
     ]).then((unlisteners) => {
       if (cancelled) {
         unlisteners.forEach((fn) => fn());
@@ -102,7 +115,7 @@ export function App() {
       cancelled = true;
       cleanups.forEach((fn) => fn());
     };
-  }, []);
+  }, [queryClient]);
 
   // Desktop keyboard shortcuts (Space, Ctrl+Arrows, Ctrl+F / '/', Alt+Left, Escape)
   useEffect(() => {
@@ -219,6 +232,13 @@ export function App() {
                   key={`artist-${currentDetail.browseId}`}
                   browseId={currentDetail.browseId}
                   initialName={currentDetail.name}
+                  initialThumbnail={currentDetail.thumbnailUrl}
+                />
+              ) : currentDetail.kind === 'playlist' ? (
+                <PlaylistView
+                  key={`playlist-${currentDetail.browseId}`}
+                  browseId={currentDetail.browseId}
+                  initialTitle={currentDetail.title}
                   initialThumbnail={currentDetail.thumbnailUrl}
                 />
               ) : (

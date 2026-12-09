@@ -248,6 +248,13 @@ export interface PaletteColors {
   backdrop: BackdropTrio;
 }
 
+export interface YouTubeAuthStatus {
+  signedIn: boolean;
+  displayName: string | null;
+  avatarUrl: string | null;
+  authUser: string;
+}
+
 export const FALLBACK_BACKDROP: BackdropTrio = {
   deep: { r: 0x12, g: 0x12, b: 0x16 },
   prim: { r: 0x29, g: 0x29, b: 0x30 },
@@ -632,6 +639,65 @@ export async function upgradeCurrentTrackToLossless(
   });
 }
 
+export async function openYouTubeLogin(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('open_youtube_login');
+}
+
+export async function getYouTubeAuthStatus(): Promise<YouTubeAuthStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      signedIn: false,
+      displayName: null,
+      avatarUrl: null,
+      authUser: '0',
+    };
+  }
+  return invoke<YouTubeAuthStatus>('get_youtube_auth_status');
+}
+
+export async function logoutYouTube(): Promise<YouTubeAuthStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      signedIn: false,
+      displayName: null,
+      avatarUrl: null,
+      authUser: '0',
+    };
+  }
+  return invoke<YouTubeAuthStatus>('logout_youtube');
+}
+
+export async function getUserPlaylists(): Promise<CatalogItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CatalogItem[]>('get_user_playlists');
+}
+
+export async function getLikedSongs(): Promise<Track[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<Track[]>('get_liked_songs');
+}
+
+export async function getLibraryAlbums(): Promise<CatalogItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CatalogItem[]>('get_library_albums');
+}
+
+export async function getLibraryArtists(): Promise<CatalogItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CatalogItem[]>('get_library_artists');
+}
+
+export async function getPlaylistTracks(browseId: string): Promise<Track[]> {
+  if (!isTauriRuntime() || !browseId.trim()) return [];
+  return invoke<Track[]>('get_playlist_tracks', { browseId });
+}
+
+export async function setTrackLiked(videoId: string, liked: boolean): Promise<void> {
+  if (!isTauriRuntime() || !videoId.trim()) return;
+  return invoke<void>('set_track_liked', { videoId, liked });
+}
+
 /* ── Tauri Event Listeners ────────────────────────────────────────────────── */
 
 export async function listenPlaybackState(
@@ -674,4 +740,11 @@ export async function listenQueueChanged(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<QueueTimeline>('player://queue-changed', (e) => handler(e.payload));
+}
+
+export async function listenYouTubeAuthChanged(
+  handler: (status: YouTubeAuthStatus) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<YouTubeAuthStatus>('auth://youtube-changed', (e) => handler(e.payload));
 }

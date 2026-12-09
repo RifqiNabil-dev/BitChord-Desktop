@@ -3,6 +3,7 @@ import {
   ChevronDown,
   Disc3,
   ListOrdered,
+  Loader2,
   Mic2,
   Pause,
   Play,
@@ -183,6 +184,7 @@ export function NowPlayingView() {
 
   const track = playback.currentTrack;
   const isPlaying = playback.status === 'playing';
+  const isLoading = playback.status === 'buffering';
   const durationMs = playback.durationMs || track?.durationMs || 0;
   const qualityBadge = formatAudioBadge(playback.audioFormat);
 
@@ -400,10 +402,12 @@ export function NowPlayingView() {
             <button
               type="button"
               onClick={togglePlayPause}
-              aria-label={isPlaying ? 'Pause' : 'Play'}
+              aria-label={isLoading ? 'Loading' : isPlaying ? 'Pause' : 'Play'}
               className="flex h-13 w-13 items-center justify-center rounded-full bg-white text-black shadow-lg transition-transform hover:scale-105 active:scale-95"
             >
-              {isPlaying ? (
+              {isLoading ? (
+                <Loader2 className="h-6 w-6 animate-spin" />
+              ) : isPlaying ? (
                 <Pause className="h-6 w-6 fill-current" />
               ) : (
                 <Play className="ml-0.5 h-6 w-6 fill-current" />

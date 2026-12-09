@@ -1,18 +1,29 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
 
 use bitchord_core::innertube::{
-    AlbumDetail, ArtistDetail, BrowseCategoryPage, CatalogShelf, HomeFeed, MoodCategoryGroup,
-    SearchCatalogResult, SearchFilter, SearchSuggestions,
+    AlbumDetail, ArtistDetail, BrowseCategoryPage, CatalogItem, CatalogShelf, HomeFeed,
+    MoodCategoryGroup, SearchCatalogResult, SearchFilter, SearchSuggestions, WEB_USER_AGENT,
 };
 use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState,
-    QueueTimeline, RepeatMode, Track,
+    QueueTimeline, RepeatMode, Track, YouTubeAuthStatus,
 };
 use bitchord_core::CORE_VERSION;
 
 use crate::state::{AppState, IpcError};
+
+const YTM_LOGIN_WINDOW_LABEL: &str = "ytm-login";
+const YTM_LOGIN_URL: &str =
+    "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
+const YTM_MUSIC_URL: &str = "https://music.youtube.com";
+const YTM_WWW_URL: &str = "https://www.youtube.com";
+const AUTH_CHANGED_EVENT: &str = "auth://youtube-changed";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -428,6 +439,169 @@ pub async fn upgrade_current_track_to_lossless(
     state
         .engine
         .upgrade_current_track_to_lossless(output_supports_lossless.unwrap_or(true))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn open_youtube_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), IpcError> {
+    if let Some(existing) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let login_url = Url::parse(YTM_LOGIN_URL).map_err(|e| IpcError {
+        code: "INVALID_INPUT".to_string(),
+        message: format!("Invalid login URL: {e}"),
+    })?;
+
+    WebviewWindowBuilder::new(&app, YTM_LOGIN_WINDOW_LABEL, WebviewUrl::External(login_url))
+        .title("Sign in to YouTube Music")
+        .inner_size(520.0, 720.0)
+        .decorations(true)
+        .center()
+        .user_agent(WEB_USER_AGENT)
+        .build()
+        .map_err(|e| IpcError {
+            code: "WINDOW_ERROR".to_string(),
+            message: format!("Failed to open YouTube Music login window: {e}"),
+        })?;
+
+    let app_handle = app.clone();
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn(async move {
+        let music_url = Url::parse(YTM_MUSIC_URL).expect("valid music url");
+        let www_url = Url::parse(YTM_WWW_URL).expect("valid youtube url");
+        let mut ticker = tokio::time::interval(Duration::from_millis(800));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            ticker.tick().await;
+            let Some(win) = app_handle.get_webview_window(YTM_LOGIN_WINDOW_LABEL) else {
+                break;
+            };
+
+            let mut cookie_map: BTreeMap<String, String> = BTreeMap::new();
+            if let Ok(www_cookies) = win.cookies_for_url(www_url.clone()) {
+                for c in www_cookies {
+                    let name = c.name().trim();
+                    let val = c.value().trim();
+                    if !name.is_empty() && !val.is_empty() {
+                        cookie_map.insert(name.to_string(), val.to_string());
+                    }
+                }
+            }
+            if let Ok(music_cookies) = win.cookies_for_url(music_url.clone()) {
+                for c in music_cookies {
+                    let name = c.name().trim();
+                    let val = c.value().trim();
+                    if !name.is_empty() && !val.is_empty() {
+                        cookie_map.insert(name.to_string(), val.to_string());
+                    }
+                }
+            }
+
+            let has_sapisid = cookie_map.contains_key("SAPISID")
+                || cookie_map.contains_key("__Secure-3PAPISID");
+            let has_sid = cookie_map.contains_key("SID");
+
+            if has_sapisid && has_sid {
+                let cookie_header = cookie_map
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+
+                match engine.set_youtube_auth(cookie_header, None).await {
+                    Ok(status) => {
+                        let _ = win.close();
+                        let _ = app_handle.emit(AUTH_CHANGED_EVENT, status);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "Failed to persist captured YouTube Music cookies");
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_youtube_auth_status(
+    state: State<'_, AppState>,
+) -> Result<YouTubeAuthStatus, IpcError> {
+    state
+        .engine
+        .get_youtube_auth_status()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn logout_youtube(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<YouTubeAuthStatus, IpcError> {
+    let status = state.engine.clear_youtube_auth()?;
+    let _ = app.emit(AUTH_CHANGED_EVENT, &status);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn get_user_playlists(
+    state: State<'_, AppState>,
+) -> Result<Vec<CatalogItem>, IpcError> {
+    state.engine.get_user_playlists().await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_liked_songs(state: State<'_, AppState>) -> Result<Vec<Track>, IpcError> {
+    state.engine.get_liked_songs().await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_library_albums(
+    state: State<'_, AppState>,
+) -> Result<Vec<CatalogItem>, IpcError> {
+    state.engine.get_library_albums().await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_library_artists(
+    state: State<'_, AppState>,
+) -> Result<Vec<CatalogItem>, IpcError> {
+    state.engine.get_library_artists().await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_playlist_tracks(
+    state: State<'_, AppState>,
+    browse_id: String,
+) -> Result<Vec<Track>, IpcError> {
+    state
+        .engine
+        .get_playlist_tracks(&browse_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn set_track_liked(
+    state: State<'_, AppState>,
+    video_id: String,
+    liked: bool,
+) -> Result<(), IpcError> {
+    state
+        .engine
+        .set_track_liked(&video_id, liked)
         .await
         .map_err(Into::into)
 }

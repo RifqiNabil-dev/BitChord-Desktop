@@ -48,6 +48,7 @@ export type ThemeMode = 'dark' | 'light' | 'system';
 export type DetailRoute =
   | { kind: 'album'; browseId: string; title?: string; thumbnailUrl?: string | null }
   | { kind: 'artist'; browseId: string; name?: string; thumbnailUrl?: string | null }
+  | { kind: 'playlist'; browseId: string; title?: string; thumbnailUrl?: string | null }
   | { kind: 'browse'; browseId: string; params?: string | null; title?: string };
 
 export interface SavedAlbum {
@@ -193,6 +194,7 @@ interface PlayerStore {
   clearSearch: () => void;
   openAlbum: (browseId: string, meta?: { title?: string; thumbnailUrl?: string | null }) => void;
   openArtist: (browseId: string, meta?: { name?: string; thumbnailUrl?: string | null }) => void;
+  openPlaylist: (browseId: string, meta?: { title?: string; thumbnailUrl?: string | null }) => void;
   openBrowseCategory: (
     browseId: string,
     meta?: { params?: string | null; title?: string },
@@ -482,6 +484,29 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     });
   },
 
+  openPlaylist: (browseId, meta) => {
+    const trimmed = browseId.trim();
+    if (!trimmed) return;
+    set((state) => {
+      const top = state.detailStack[state.detailStack.length - 1];
+      if (top?.kind === 'playlist' && top.browseId === trimmed) {
+        return { nowPlayingOpen: false };
+      }
+      return {
+        nowPlayingOpen: false,
+        detailStack: [
+          ...state.detailStack.slice(-19),
+          {
+            kind: 'playlist',
+            browseId: trimmed,
+            title: meta?.title,
+            thumbnailUrl: meta?.thumbnailUrl ?? null,
+          },
+        ],
+      };
+    });
+  },
+
   openBrowseCategory: (browseId, meta) => {
     const trimmed = browseId.trim();
     if (!trimmed) return;
@@ -682,33 +707,165 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   },
 
   nextTrack: async () => {
-    set((s) => ({ nextPulse: s.nextPulse + 1 }));
+    const { queue } = get();
+    let preview: Track | null = null;
+    if (queue.currentIndex !== null && queue.tracks.length > 0) {
+      if (queue.repeatMode === 'one') {
+        preview = queue.tracks[queue.currentIndex] ?? null;
+      } else if (queue.currentIndex + 1 < queue.tracks.length) {
+        preview = queue.tracks[queue.currentIndex + 1] ?? null;
+      } else if (queue.repeatMode === 'all') {
+        preview =
+          queue.tracks.find((t) => t.queueTier !== 'USER_QUEUE') ?? queue.tracks[0] ?? null;
+      }
+    }
+
+    if (preview) {
+      playbackClock.positionMs = 0;
+      playbackClock.durationMs = preview.durationMs ?? 0;
+      playbackClock.anchorAt = performance.now();
+      playbackClock.status = 'buffering';
+      playbackClock.isScrubbing = false;
+      set((s) => ({
+        nextPulse: s.nextPulse + 1,
+        playbackError: null,
+        playback: {
+          ...s.playback,
+          status: 'buffering',
+          currentTrack: preview,
+          positionMs: 0,
+          durationMs: preview.durationMs ?? 0,
+        },
+      }));
+      notifyClockListeners();
+    } else {
+      set((s) => ({ nextPulse: s.nextPulse + 1 }));
+    }
+
     try {
-      await playNextTrack();
-    } catch {
-      // Ignore empty queue.
+      const format = await playNextTrack();
+      if (format) {
+        set((s) => ({
+          playback: {
+            ...s.playback,
+            audioFormat: format,
+          },
+        }));
+      }
+    } catch (err) {
+      const message =
+        err && typeof err === 'object' && 'message' in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      set((s) => ({
+        playbackError: message,
+        playback: { ...s.playback, status: 'paused' },
+      }));
     }
   },
 
   previousTrack: async () => {
-    set((s) => ({ prevPulse: s.prevPulse + 1 }));
-    const { seek } = get();
+    const { seek, queue } = get();
     if (getLivePositionMs() > 3000) {
+      set((s) => ({ prevPulse: s.prevPulse + 1 }));
       await seek(0);
       return;
     }
+
+    let preview: Track | null = null;
+    if (queue.currentIndex !== null && queue.tracks.length > 0) {
+      if (queue.currentIndex > 0) {
+        preview = queue.tracks[queue.currentIndex - 1] ?? null;
+      } else if (queue.repeatMode === 'all') {
+        preview = queue.tracks[queue.tracks.length - 1] ?? null;
+      } else {
+        preview = queue.tracks[0] ?? null;
+      }
+    }
+
+    if (preview) {
+      playbackClock.positionMs = 0;
+      playbackClock.durationMs = preview.durationMs ?? 0;
+      playbackClock.anchorAt = performance.now();
+      playbackClock.status = 'buffering';
+      playbackClock.isScrubbing = false;
+      set((s) => ({
+        prevPulse: s.prevPulse + 1,
+        playbackError: null,
+        playback: {
+          ...s.playback,
+          status: 'buffering',
+          currentTrack: preview,
+          positionMs: 0,
+          durationMs: preview.durationMs ?? 0,
+        },
+      }));
+      notifyClockListeners();
+    } else {
+      set((s) => ({ prevPulse: s.prevPulse + 1 }));
+    }
+
     try {
-      await playPreviousTrack();
-    } catch {
-      // Ignore empty queue.
+      const format = await playPreviousTrack();
+      if (format) {
+        set((s) => ({
+          playback: {
+            ...s.playback,
+            audioFormat: format,
+          },
+        }));
+      }
+    } catch (err) {
+      const message =
+        err && typeof err === 'object' && 'message' in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      set((s) => ({
+        playbackError: message,
+        playback: { ...s.playback, status: 'paused' },
+      }));
     }
   },
 
   jumpToQueue: async (index) => {
+    const target = get().queue.tracks[index] ?? null;
+    if (target) {
+      playbackClock.positionMs = 0;
+      playbackClock.durationMs = target.durationMs ?? 0;
+      playbackClock.anchorAt = performance.now();
+      playbackClock.status = 'buffering';
+      playbackClock.isScrubbing = false;
+      set((s) => ({
+        playbackError: null,
+        playback: {
+          ...s.playback,
+          status: 'buffering',
+          currentTrack: target,
+          positionMs: 0,
+          durationMs: target.durationMs ?? 0,
+        },
+      }));
+      notifyClockListeners();
+    }
     try {
-      await jumpToQueueIndex(index);
-    } catch {
-      // Ignore invalid index.
+      const format = await jumpToQueueIndex(index);
+      if (format) {
+        set((s) => ({
+          playback: {
+            ...s.playback,
+            audioFormat: format,
+          },
+        }));
+      }
+    } catch (err) {
+      const message =
+        err && typeof err === 'object' && 'message' in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      set((s) => ({
+        playbackError: message,
+        playback: { ...s.playback, status: 'paused' },
+      }));
     }
   },
 

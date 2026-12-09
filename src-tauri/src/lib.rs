@@ -33,6 +33,7 @@ fn spawn_event_bridge(
 ) {
     let mut rx = engine.subscribe();
     let app_for_events = app.clone();
+    let engine_for_events = Arc::clone(&engine);
     tauri::async_runtime::spawn(async move {
         loop {
             match rx.recv().await {
@@ -50,6 +51,36 @@ fn spawn_event_bridge(
                             ctrl.update_track(payload.as_ref());
                         }
                         let _ = app_for_events.emit("player://track-changed", payload);
+                    }
+                    EngineEvent::TrackEnded(payload) => {
+                        // Automatically advance and play the next track in Up Next when available.
+                        let eng = Arc::clone(&engine_for_events);
+                        let app_next = app_for_events.clone();
+                        #[cfg(target_os = "windows")]
+                        let smtc_next = smtc_controller.clone();
+                        tauri::async_runtime::spawn(async move {
+                            match eng.play_next_in_queue(true).await {
+                                Ok(Some(_)) => {}
+                                Ok(None) => {
+                                    #[cfg(target_os = "windows")]
+                                    if let Some(ref ctrl) = smtc_next {
+                                        ctrl.update_status(payload.status);
+                                    }
+                                    let _ = app_next.emit("player://state-changed", payload);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        %err,
+                                        "Failed to auto-advance to next track in Up Next"
+                                    );
+                                    #[cfg(target_os = "windows")]
+                                    if let Some(ref ctrl) = smtc_next {
+                                        ctrl.update_status(payload.status);
+                                    }
+                                    let _ = app_next.emit("player://state-changed", payload);
+                                }
+                            }
+                        });
                     }
                     EngineEvent::Progress {
                         position_ms,
@@ -114,7 +145,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .tooltip("BitChord")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "toggle" => {
-                for (_label, win) in app.webview_windows() {
+                if let Some(win) = app.get_webview_window("main") {
                     if win.is_visible().unwrap_or(false) {
                         let _ = win.hide();
                     } else {
@@ -136,7 +167,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                for (_label, win) in tray.app_handle().webview_windows() {
+                if let Some(win) = tray.app_handle().get_webview_window("main") {
                     let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
@@ -305,13 +336,24 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Keep background playback alive by minimizing/hiding to Windows System Tray.
-                let _ = window.hide();
-                api.prevent_close();
+                if window.label() == "main" {
+                    // Keep background playback alive by minimizing/hiding to Windows System Tray.
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
+            commands::open_youtube_login,
+            commands::get_youtube_auth_status,
+            commands::logout_youtube,
+            commands::get_user_playlists,
+            commands::get_liked_songs,
+            commands::get_library_albums,
+            commands::get_library_artists,
+            commands::get_playlist_tracks,
+            commands::set_track_liked,
             commands::get_home_feed,
             commands::get_moods_and_genres,
             commands::get_explore_feed,

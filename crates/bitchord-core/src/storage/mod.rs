@@ -7,9 +7,10 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use crate::error::CoreResult;
 use crate::models::{
     AddonCapabilityFlags, AddonConfig, AddonResolutionMode, LyricDocument, LyricSyncType,
+    StoredAuthSession,
 };
 
-const CURRENT_SCHEMA_VERSION: i32 = 1;
+const CURRENT_SCHEMA_VERSION: i32 = 2;
 pub const SETTING_ADDON_RESOLUTION_MODE: &str = "addon_resolution_mode";
 
 /// Thread-safe SQLite persistence layer backed by `rusqlite` (`bundled`).
@@ -84,7 +85,7 @@ impl Database {
         }
 
         let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-        if version < CURRENT_SCHEMA_VERSION {
+        if version < 1 {
             conn.execute_batch(
                 r#"
                 CREATE TABLE IF NOT EXISTS addons (
@@ -164,6 +165,23 @@ impl Database {
                 );
 
                 PRAGMA user_version = 1;
+                "#,
+            )?;
+        }
+        if version < CURRENT_SCHEMA_VERSION {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS auth_sessions (
+                    provider TEXT PRIMARY KEY,
+                    cookie_header TEXT NOT NULL,
+                    sapisid TEXT NOT NULL,
+                    auth_user TEXT NOT NULL,
+                    display_name TEXT,
+                    avatar_url TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+
+                PRAGMA user_version = 2;
                 "#,
             )?;
         }
@@ -475,6 +493,93 @@ impl Database {
         )?;
         Ok(())
     }
+
+    /// Reads a persisted authentication session for `provider` (e.g. `"youtube_music"`).
+    pub fn get_auth_session(&self, provider: &str) -> CoreResult<Option<StoredAuthSession>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT provider, cookie_header, sapisid, auth_user, display_name, avatar_url, updated_at
+                FROM auth_sessions
+                WHERE provider = ?1
+                "#,
+                params![provider],
+                |row| {
+                    Ok(StoredAuthSession {
+                        provider: row.get(0)?,
+                        cookie_header: row.get(1)?,
+                        sapisid: row.get(2)?,
+                        auth_user: row.get(3)?,
+                        display_name: row.get(4)?,
+                        avatar_url: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Inserts or replaces an authentication session in `auth_sessions`.
+    pub fn upsert_auth_session(&self, session: &StoredAuthSession) -> CoreResult<()> {
+        let now = if session.updated_at > 0 {
+            session.updated_at
+        } else {
+            Utc::now().timestamp()
+        };
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO auth_sessions (
+                provider, cookie_header, sapisid, auth_user, display_name, avatar_url, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(provider) DO UPDATE SET
+                cookie_header = excluded.cookie_header,
+                sapisid = excluded.sapisid,
+                auth_user = excluded.auth_user,
+                display_name = excluded.display_name,
+                avatar_url = excluded.avatar_url,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                session.provider,
+                session.cookie_header,
+                session.sapisid,
+                session.auth_user,
+                session.display_name,
+                session.avatar_url,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Updates cached profile metadata (`display_name`, `avatar_url`) for an existing session.
+    pub fn update_auth_profile(
+        &self,
+        provider: &str,
+        display_name: Option<&str>,
+        avatar_url: Option<&str>,
+    ) -> CoreResult<bool> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE auth_sessions SET display_name = ?1, avatar_url = ?2, updated_at = ?3 WHERE provider = ?4",
+            params![display_name, avatar_url, now, provider],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Deletes a stored authentication session by provider.
+    pub fn delete_auth_session(&self, provider: &str) -> CoreResult<bool> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let deleted = conn.execute(
+            "DELETE FROM auth_sessions WHERE provider = ?1",
+            params![provider],
+        )?;
+        Ok(deleted > 0)
+    }
 }
 
 #[cfg(test)]
@@ -517,6 +622,7 @@ mod tests {
             "track_cache",
             "lyrics_cache",
             "app_settings",
+            "auth_sessions",
         ];
         {
             let conn = db.conn.lock().unwrap();
@@ -599,5 +705,37 @@ mod tests {
             db.get_addon_resolution_mode().unwrap(),
             AddonResolutionMode::Disabled
         );
+    }
+
+    #[test]
+    fn test_auth_session_crud() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.get_auth_session("youtube_music").unwrap().is_none());
+
+        let session = StoredAuthSession {
+            provider: "youtube_music".to_string(),
+            cookie_header: "SID=abc; SAPISID=xyz".to_string(),
+            sapisid: "xyz".to_string(),
+            auth_user: "0".to_string(),
+            display_name: Some("Alice".to_string()),
+            avatar_url: Some("https://lh3.googleusercontent.com/a/avatar".to_string()),
+            updated_at: 1_700_000_000,
+        };
+        db.upsert_auth_session(&session).unwrap();
+
+        let loaded = db.get_auth_session("youtube_music").unwrap().unwrap();
+        assert_eq!(loaded.sapisid, "xyz");
+        assert_eq!(loaded.display_name.as_deref(), Some("Alice"));
+        assert_eq!(loaded.auth_user, "0");
+
+        assert!(db
+            .update_auth_profile("youtube_music", Some("Alice B."), Some("https://example.com/a.jpg"))
+            .unwrap());
+        let updated = db.get_auth_session("youtube_music").unwrap().unwrap();
+        assert_eq!(updated.display_name.as_deref(), Some("Alice B."));
+        assert_eq!(updated.avatar_url.as_deref(), Some("https://example.com/a.jpg"));
+
+        assert!(db.delete_auth_session("youtube_music").unwrap());
+        assert!(db.get_auth_session("youtube_music").unwrap().is_none());
     }
 }
