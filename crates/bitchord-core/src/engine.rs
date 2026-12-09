@@ -313,6 +313,44 @@ impl PlayerEngine {
         self.play_resolved_track(track, output_supports_lossless).await
     }
 
+    /// Starts playback of an ordered context (Album, Artist Top Songs, Playlist), optionally shuffled.
+    pub async fn play_context(
+        &self,
+        mut tracks: Vec<Track>,
+        start_index: usize,
+        shuffle: bool,
+        source_title: Option<&str>,
+        output_supports_lossless: bool,
+    ) -> CoreResult<Option<AudioFormatInfo>> {
+        if tracks.is_empty() {
+            return Ok(None);
+        }
+        if shuffle && tracks.len() > 1 {
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15);
+            if seed == 0 {
+                seed = 0x517C_C1B7_2722_0A95;
+            }
+            for i in (1..tracks.len()).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let j = (seed as usize) % (i + 1);
+                tracks.swap(i, j);
+            }
+        }
+        let idx = if shuffle { 0 } else { start_index.min(tracks.len() - 1) };
+        let Some(first) = self.start_context_queue(tracks, idx, source_title) else {
+            return Ok(None);
+        };
+        let fmt = self
+            .play_resolved_track(first, output_supports_lossless)
+            .await?;
+        Ok(Some(fmt))
+    }
+
     /// Advances the queue to the next track and starts playback if available.
     pub async fn play_next_in_queue(
         &self,

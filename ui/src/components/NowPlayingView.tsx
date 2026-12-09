@@ -14,10 +14,12 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { ClickableArtists } from '@/components/CatalogShelfView';
 import { LyricsView } from '@/components/LyricsView';
 import { QueueListView } from '@/components/RightSidePanel';
+import { useProgressRefs } from '@/hooks/useProgressRefs';
 import { highestArtwork } from '@/lib/artwork';
-import { formatAudioBadge, formatTimeMs, type BackdropTrio, type RgbColor } from '@/lib/tauri';
+import { formatAudioBadge, type BackdropTrio, type RgbColor } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
 function rgbStr(c: RgbColor, alpha = 1): string {
@@ -93,20 +95,49 @@ function AmbientMeshBackdrop({
 
     let rafId = 0;
     let lastRender = performance.now();
-    const minFrameMs = 1000 / 30; // Max 30 FPS
+    const minFrameMs = 1000 / 24; // Smooth ambient drift capped at 24 FPS
 
-    const loop = (now: number) => {
-      if (!document.hidden && now - lastRender >= minFrameMs) {
-        const dt = Math.min(0.1, (now - lastRender) / 1000);
-        phaseRef.current += dt;
-        drawFrame(phaseRef.current);
-        lastRender = now;
+    const stopLoop = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
       }
+    };
+
+    const startLoop = () => {
+      if (rafId || document.hidden) return;
+      lastRender = performance.now();
+      const loop = (now: number) => {
+        if (document.hidden) {
+          rafId = 0;
+          return;
+        }
+        if (now - lastRender >= minFrameMs) {
+          const dt = Math.min(0.1, (now - lastRender) / 1000);
+          phaseRef.current += dt;
+          drawFrame(phaseRef.current);
+          lastRender = now;
+        }
+        rafId = window.requestAnimationFrame(loop);
+      };
       rafId = window.requestAnimationFrame(loop);
     };
 
-    rafId = window.requestAnimationFrame(loop);
-    return () => window.cancelAnimationFrame(rafId);
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopLoop();
+      } else {
+        startLoop();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    startLoop();
+
+    return () => {
+      stopLoop();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [backdrop, active]);
 
   return (
@@ -137,7 +168,6 @@ export function NowPlayingView() {
   const playback = usePlayerStore((s) => s.playback);
   const queue = usePlayerStore((s) => s.queue);
   const backdrop = usePlayerStore((s) => s.backdrop);
-  const displayPositionMs = usePlayerStore((s) => s.displayPositionMs);
 
   const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
   const nextTrack = usePlayerStore((s) => s.nextTrack);
@@ -147,16 +177,22 @@ export function NowPlayingView() {
   const toggleMute = usePlayerStore((s) => s.toggleMute);
   const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
   const toggleQueueShuffle = usePlayerStore((s) => s.toggleQueueShuffle);
+  const openAlbum = usePlayerStore((s) => s.openAlbum);
 
   const [rightPane, setRightPane] = useState<'lyrics' | 'queue' | null>('lyrics');
-
-  if (!nowPlayingOpen) return null;
 
   const track = playback.currentTrack;
   const isPlaying = playback.status === 'playing';
   const durationMs = playback.durationMs || track?.durationMs || 0;
-  const progressRatio = durationMs > 0 ? Math.min(1, Math.max(0, displayPositionMs / durationMs)) : 0;
   const qualityBadge = formatAudioBadge(playback.audioFormat);
+
+  const { barRef, elapsedRef, remainingRef } = useProgressRefs({
+    playing: isPlaying,
+    enabled: nowPlayingOpen && Boolean(track),
+    fallbackDurationMs: durationMs,
+  });
+
+  if (!nowPlayingOpen) return null;
 
   const handleScrub = (e: React.MouseEvent<HTMLDivElement>) => {
     if (durationMs <= 0) return;
@@ -173,13 +209,13 @@ export function NowPlayingView() {
     >
       <AmbientMeshBackdrop backdrop={backdrop} active={isPlaying} />
 
-      {/* Top Bar */}
+      {/* Top Bar (semi-transparent pills without extra backdrop-filter over canvas) */}
       <div className="relative z-10 flex h-14 shrink-0 items-center justify-between px-6">
         <button
           type="button"
           onClick={() => setNowPlayingOpen(false)}
           aria-label="Minimize Now Playing"
-          className="liquid-glass-thin flex h-9 items-center gap-1.5 rounded-full px-3.5 text-[13px] font-semibold text-white/90 transition-transform hover:scale-[1.02] active:scale-95"
+          className="flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/12 px-3.5 text-[13px] font-semibold text-white/90 transition-colors hover:bg-white/20 active:scale-95"
         >
           <ChevronDown className="h-4 w-4" />
           <span>Close</span>
@@ -190,8 +226,8 @@ export function NowPlayingView() {
             type="button"
             onClick={() => setRightPane((p) => (p === 'lyrics' ? null : 'lyrics'))}
             aria-pressed={rightPane === 'lyrics'}
-            className={`liquid-glass-thin flex h-9 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold transition-colors ${
-              rightPane === 'lyrics' ? 'bg-white/25 text-white' : 'text-white/75 hover:text-white'
+            className={`flex h-9 items-center gap-1.5 rounded-full border border-white/15 px-3.5 text-[12px] font-semibold transition-colors ${
+              rightPane === 'lyrics' ? 'bg-white/25 text-white' : 'bg-white/10 text-white/75 hover:text-white'
             }`}
           >
             <Mic2 className="h-3.5 w-3.5" />
@@ -202,8 +238,8 @@ export function NowPlayingView() {
             type="button"
             onClick={() => setRightPane((p) => (p === 'queue' ? null : 'queue'))}
             aria-pressed={rightPane === 'queue'}
-            className={`liquid-glass-thin flex h-9 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold transition-colors ${
-              rightPane === 'queue' ? 'bg-white/25 text-white' : 'text-white/75 hover:text-white'
+            className={`flex h-9 items-center gap-1.5 rounded-full border border-white/15 px-3.5 text-[12px] font-semibold transition-colors ${
+              rightPane === 'queue' ? 'bg-white/25 text-white' : 'bg-white/10 text-white/75 hover:text-white'
             }`}
           >
             <ListOrdered className="h-3.5 w-3.5" />
@@ -258,36 +294,68 @@ export function NowPlayingView() {
             <h2 className="truncate text-[22px] leading-[28px] font-bold tracking-[-0.015em] text-white">
               {track ? track.title : 'Nothing Playing'}
             </h2>
-            <p className="truncate text-[15px] leading-[20px] text-white/70">
-              {track
-                ? `${track.artist}${track.albumName ? ` — ${track.albumName}` : ''}`
-                : 'Select a track from Home or Search'}
-            </p>
+            <div className="truncate text-[15px] leading-[20px] text-white/75">
+              {track ? (
+                <>
+                  <ClickableArtists
+                    artists={track.artists}
+                    fallback={track.artist}
+                    className="hover:text-white"
+                  />
+                  {track.albumName && (
+                    <>
+                      {' — '}
+                      {track.albumId ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openAlbum(track.albumId!, {
+                              title: track.albumName ?? undefined,
+                              thumbnailUrl: track.thumbnailUrl,
+                            })
+                          }
+                          className="hover:text-white hover:underline"
+                        >
+                          {track.albumName}
+                        </button>
+                      ) : (
+                        <span>{track.albumName}</span>
+                      )}
+                    </>
+                  )}
+                </>
+              ) : (
+                'Select a track from Home or Search'
+              )}
+            </div>
           </div>
 
-          {/* Interactive Scrubber (4px -> 8px hover) */}
+          {/* Interactive Scrubber (DOM-ref driven, 4px -> 8px hover) */}
           <div className="group/scrub mt-5 w-full space-y-1.5">
             <div
               role="slider"
               aria-label="Seek position"
               aria-valuemin={0}
               aria-valuemax={durationMs}
-              aria-valuenow={Math.round(displayPositionMs)}
               tabIndex={0}
               onClick={handleScrub}
               className="flex h-4 cursor-pointer items-center"
             >
               <div className="h-[4px] w-full overflow-hidden rounded-full bg-white/25 transition-[height] duration-150 group-hover/scrub:h-[8px]">
                 <div
-                  className="h-full rounded-full bg-white transition-[width] duration-75"
-                  style={{ width: `${progressRatio * 100}%` }}
+                  ref={barRef}
+                  className="h-full w-full origin-left rounded-full bg-white will-change-transform"
+                  style={{ transform: 'scaleX(0)' }}
                 />
               </div>
             </div>
 
             <div className="flex items-center justify-between">
-              <span className="tabular-nums text-[11px] font-semibold text-white/65">
-                {formatTimeMs(displayPositionMs)}
+              <span
+                ref={elapsedRef}
+                className="tabular-nums text-[11px] font-semibold text-white/65"
+              >
+                0:00
               </span>
 
               <button
@@ -298,8 +366,11 @@ export function NowPlayingView() {
                 {qualityBadge}
               </button>
 
-              <span className="tabular-nums text-[11px] font-semibold text-white/65">
-                -{formatTimeMs(Math.max(0, durationMs - displayPositionMs))}
+              <span
+                ref={remainingRef}
+                className="tabular-nums text-[11px] font-semibold text-white/65"
+              >
+                -0:00
               </span>
             </div>
           </div>

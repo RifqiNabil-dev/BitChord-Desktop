@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use bitchord_core::innertube::{HomeFeed, MoodCategoryGroup, SearchFilter};
+use bitchord_core::innertube::{
+    AlbumDetail, ArtistDetail, BrowseCategoryPage, CatalogShelf, HomeFeed, MoodCategoryGroup,
+    SearchCatalogResult, SearchFilter, SearchSuggestions,
+};
 use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
     AddonConfig, AudioFormatInfo, LyricDocument, PaletteColors, PlaybackState, QueueTimeline,
@@ -67,6 +70,44 @@ pub async fn get_moods_and_genres(
 }
 
 #[tauri::command]
+pub async fn get_explore_feed(state: State<'_, AppState>) -> Result<Vec<CatalogShelf>, IpcError> {
+    state
+        .engine
+        .innertube
+        .browse_explore()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_browse_category(
+    state: State<'_, AppState>,
+    browse_id: String,
+    params: Option<String>,
+    title: Option<String>,
+) -> Result<BrowseCategoryPage, IpcError> {
+    state
+        .engine
+        .innertube
+        .browse_category(&browse_id, params.as_deref(), title.as_deref())
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_search_suggestions(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<SearchSuggestions, IpcError> {
+    state
+        .engine
+        .innertube
+        .search_suggestions(&query)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn search_tracks(
     state: State<'_, AppState>,
     query: String,
@@ -76,6 +117,68 @@ pub async fn search_tracks(
         .engine
         .innertube
         .search(&query, filter.unwrap_or(SearchFilter::Songs))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn search_catalog(
+    state: State<'_, AppState>,
+    query: String,
+    filter: Option<SearchFilter>,
+) -> Result<SearchCatalogResult, IpcError> {
+    state
+        .engine
+        .innertube
+        .search_catalog(&query, filter.unwrap_or(SearchFilter::All))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_album_detail(
+    state: State<'_, AppState>,
+    browse_id: String,
+) -> Result<AlbumDetail, IpcError> {
+    state
+        .engine
+        .innertube
+        .browse_album(&browse_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_artist_detail(
+    state: State<'_, AppState>,
+    browse_id: String,
+) -> Result<ArtistDetail, IpcError> {
+    state
+        .engine
+        .innertube
+        .browse_artist(&browse_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn play_context(
+    state: State<'_, AppState>,
+    tracks: Vec<Track>,
+    start_index: usize,
+    shuffle: Option<bool>,
+    source_title: Option<String>,
+    output_supports_lossless: Option<bool>,
+) -> Result<Option<AudioFormatInfo>, IpcError> {
+    state
+        .engine
+        .play_context(
+            tracks,
+            start_index,
+            shuffle.unwrap_or(false),
+            source_title.as_deref(),
+            output_supports_lossless.unwrap_or(true),
+        )
         .await
         .map_err(Into::into)
 }

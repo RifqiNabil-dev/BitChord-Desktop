@@ -8,6 +8,7 @@ import {
   getPlaybackState,
   getQueue,
   jumpToQueueIndex,
+  playContext,
   playNextTrack,
   playPreviousTrack,
   playTrack,
@@ -28,9 +29,122 @@ import {
   type Track,
 } from '@/lib/tauri';
 
-export type NavSection = 'home' | 'search' | 'library' | 'playlists' | 'settings';
+export type NavSection =
+  | 'search'
+  | 'home'
+  | 'new'
+  | 'library-recent'
+  | 'library-artists'
+  | 'library-albums'
+  | 'library-songs'
+  | 'library-made-for-you'
+  | 'library-playlists'
+  | 'playlist-favorites'
+  | 'settings';
+
 export type SidePanelTab = 'lyrics' | 'queue' | null;
 export type ThemeMode = 'dark' | 'light' | 'system';
+
+export type DetailRoute =
+  | { kind: 'album'; browseId: string; title?: string; thumbnailUrl?: string | null }
+  | { kind: 'artist'; browseId: string; name?: string; thumbnailUrl?: string | null }
+  | { kind: 'browse'; browseId: string; params?: string | null; title?: string };
+
+export interface SavedAlbum {
+  id: string;
+  title: string;
+  subtitle: string;
+  thumbnailUrl: string | null;
+}
+
+export interface SavedArtist {
+  id: string;
+  name: string;
+  thumbnailUrl: string | null;
+}
+
+const RECENT_KEY = 'bitchord-recent-tracks';
+const FAVORITES_KEY = 'bitchord-favorite-tracks';
+const FAVORITE_IDS_KEY = 'bitchord-favorites';
+const MAX_RECENT = 40;
+
+function readJson<T>(key: string, fallback: T): T {
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(key: string, value: unknown): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+function recordRecentTrack(list: Track[], track: Track): Track[] {
+  const next = [track, ...list.filter((t) => t.videoId !== track.videoId)].slice(0, MAX_RECENT);
+  writeJson(RECENT_KEY, next);
+  return next;
+}
+
+/**
+ * Non-reactive high-precision playback clock.
+ * Updated on discrete Tauri IPC progress/state/seek events with zero React re-renders.
+ * Progress bars and synced lyrics read `getLivePositionMs()` on demand via DOM refs.
+ */
+interface PlaybackClock {
+  positionMs: number;
+  durationMs: number;
+  anchorAt: number;
+  status: PlaybackState['status'];
+  isScrubbing: boolean;
+  scrubPreviewMs: number;
+}
+
+const playbackClock: PlaybackClock = {
+  positionMs: 0,
+  durationMs: 0,
+  anchorAt: typeof performance !== 'undefined' ? performance.now() : 0,
+  status: 'stopped',
+  isScrubbing: false,
+  scrubPreviewMs: 0,
+};
+
+const clockListeners = new Set<() => void>();
+
+function notifyClockListeners(): void {
+  clockListeners.forEach((fn) => fn());
+}
+
+/** Subscribe to discrete clock jumps (seek, track change, play/pause, backend progress anchor). */
+export function subscribePlaybackClock(listener: () => void): () => void {
+  clockListeners.add(listener);
+  return () => {
+    clockListeners.delete(listener);
+  };
+}
+
+/** Returns the current steered playback position in milliseconds without triggering React state. */
+export function getLivePositionMs(nowMs = performance.now()): number {
+  if (playbackClock.isScrubbing) return playbackClock.scrubPreviewMs;
+  if (playbackClock.status === 'stopped') return 0;
+  if (playbackClock.status !== 'playing') return playbackClock.positionMs;
+  const elapsed = Math.max(0, nowMs - playbackClock.anchorAt);
+  const raw = playbackClock.positionMs + elapsed;
+  return playbackClock.durationMs > 0 ? Math.min(raw, playbackClock.durationMs) : raw;
+}
+
+/** Returns the current effective track duration in milliseconds. */
+export function getLiveDurationMs(): number {
+  return playbackClock.durationMs;
+}
 
 interface PlayerStore {
   /* Playback & Queue */
@@ -38,21 +152,28 @@ interface PlayerStore {
   queue: QueueTimeline;
   palette: PaletteColors | null;
   backdrop: BackdropTrio;
+  prevPulse: number;
+  nextPulse: number;
 
-  /* Smooth Local Progress Steering */
-  displayPositionMs: number;
-  lastProgressAnchorMs: number;
-  lastProgressAnchorAt: number;
+  /* Scrubbing Flag (UI visual state only; position itself stays in playbackClock) */
   isScrubbing: boolean;
 
-  /* Navigation & Overlays */
+  /* Navigation & Global Search (React state, no BrowserRouter) */
   activeSection: NavSection;
+  lastNonSettingsSection: NavSection;
+  detailStack: DetailRoute[];
+  searchDraft: string;
+  searchQuery: string;
   sidePanel: SidePanelTab;
   nowPlayingOpen: boolean;
   addonModalOpen: boolean;
   statsOpen: boolean;
   theme: ThemeMode;
   playbackError: string | null;
+
+  /* Local Library State */
+  recentTracks: Track[];
+  favoriteTracks: Track[];
 
   /* State Hydration & Event Reducers */
   hydrate: () => Promise<void>;
@@ -62,11 +183,22 @@ interface PlayerStore {
   applyAudioFormatChanged: (format: AudioFormatInfo | null) => void;
   applyPaletteChanged: (palette: PaletteColors | null) => void;
   applyQueueChanged: (queue: QueueTimeline) => void;
-  tickSteeredProgress: (nowMs: number) => void;
   setScrubbing: (scrubbing: boolean, previewMs?: number) => void;
 
-  /* UI Actions */
+  /* UI & Navigation Actions */
   setActiveSection: (section: NavSection) => void;
+  toggleSettings: () => void;
+  setSearchDraft: (draft: string) => void;
+  submitSearch: (query: string) => void;
+  clearSearch: () => void;
+  openAlbum: (browseId: string, meta?: { title?: string; thumbnailUrl?: string | null }) => void;
+  openArtist: (browseId: string, meta?: { name?: string; thumbnailUrl?: string | null }) => void;
+  openBrowseCategory: (
+    browseId: string,
+    meta?: { params?: string | null; title?: string },
+  ) => void;
+  goBackDetail: () => void;
+  clearDetailStack: () => void;
   toggleSidePanel: (tab: Exclude<SidePanelTab, null>) => void;
   setSidePanel: (tab: SidePanelTab) => void;
   setNowPlayingOpen: (open: boolean) => void;
@@ -74,9 +206,15 @@ interface PlayerStore {
   setStatsOpen: (open: boolean) => void;
   setTheme: (theme: ThemeMode) => void;
   clearPlaybackError: () => void;
+  toggleFavoriteTrack: (track: Track) => void;
 
   /* Playback & Queue Commands */
   playTrackNow: (track: Track) => Promise<void>;
+  playContextNow: (
+    tracks: Track[],
+    startIndex: number,
+    options?: { shuffle?: boolean; sourceTitle?: string },
+  ) => Promise<void>;
   togglePlayPause: () => Promise<void>;
   seek: (positionMs: number) => Promise<void>;
   changeVolume: (volume: number) => Promise<void>;
@@ -134,13 +272,16 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   queue: INITIAL_QUEUE,
   palette: null,
   backdrop: FALLBACK_BACKDROP,
+  prevPulse: 0,
+  nextPulse: 0,
 
-  displayPositionMs: 0,
-  lastProgressAnchorMs: 0,
-  lastProgressAnchorAt: performance.now(),
   isScrubbing: false,
 
   activeSection: 'home',
+  lastNonSettingsSection: 'home',
+  detailStack: [],
+  searchDraft: '',
+  searchQuery: '',
   sidePanel: null,
   nowPlayingOpen: false,
   addonModalOpen: false,
@@ -148,17 +289,19 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   theme: readInitialTheme(),
   playbackError: null,
 
+  recentTracks: readJson<Track[]>(RECENT_KEY, []),
+  favoriteTracks: readJson<Track[]>(FAVORITES_KEY, []),
+
   hydrate: async () => {
     try {
       const [playback, queue] = await Promise.all([getPlaybackState(), getQueue()]);
-      const now = performance.now();
-      set({
-        playback,
-        queue,
-        displayPositionMs: playback.positionMs,
-        lastProgressAnchorMs: playback.positionMs,
-        lastProgressAnchorAt: now,
-      });
+      playbackClock.positionMs = playback.status === 'stopped' ? 0 : playback.positionMs;
+      playbackClock.durationMs = playback.durationMs || playback.currentTrack?.durationMs || 0;
+      playbackClock.anchorAt = performance.now();
+      playbackClock.status = playback.status;
+      playbackClock.isScrubbing = false;
+      set({ playback, queue });
+      notifyClockListeners();
       if (playback.currentTrack?.thumbnailUrl) {
         extractTrackPalette(playback.currentTrack.thumbnailUrl)
           .then((palette) => set({ palette, backdrop: palette.backdrop }))
@@ -170,22 +313,27 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   },
 
   applyStateChanged: (next) => {
-    const now = performance.now();
-    set((state) => {
-      const stopped = next.status === 'stopped';
-      const pos = stopped ? 0 : next.positionMs;
-      return {
-        playback: next,
-        isScrubbing: stopped ? false : state.isScrubbing,
-        displayPositionMs: !stopped && state.isScrubbing ? state.displayPositionMs : pos,
-        lastProgressAnchorMs: pos,
-        lastProgressAnchorAt: now,
-      };
-    });
+    const stopped = next.status === 'stopped';
+    const pos = stopped ? 0 : next.positionMs;
+    playbackClock.positionMs = pos;
+    playbackClock.durationMs = next.durationMs || next.currentTrack?.durationMs || playbackClock.durationMs;
+    playbackClock.anchorAt = performance.now();
+    playbackClock.status = next.status;
+    if (stopped) {
+      playbackClock.isScrubbing = false;
+    }
+    set((state) => ({
+      playback: next,
+      isScrubbing: stopped ? false : state.isScrubbing,
+    }));
+    notifyClockListeners();
   },
 
   applyTrackChanged: (track) => {
-    const now = performance.now();
+    playbackClock.positionMs = 0;
+    playbackClock.durationMs = track?.durationMs ?? 0;
+    playbackClock.anchorAt = performance.now();
+    playbackClock.isScrubbing = false;
     set((state) => ({
       playback: {
         ...state.playback,
@@ -193,11 +341,10 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
         positionMs: 0,
         durationMs: track?.durationMs ?? state.playback.durationMs,
       },
-      displayPositionMs: 0,
-      lastProgressAnchorMs: 0,
-      lastProgressAnchorAt: now,
+      recentTracks: track ? recordRecentTrack(state.recentTracks, track) : state.recentTracks,
       playbackError: null,
     }));
+    notifyClockListeners();
     if (track?.thumbnailUrl) {
       extractTrackPalette(track.thumbnailUrl)
         .then((palette) => set({ palette, backdrop: palette.backdrop }))
@@ -208,23 +355,22 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   },
 
   applyProgress: (positionMs, durationMs) => {
-    const now = performance.now();
-    set((state) => {
-      if (state.playback.status === 'stopped' && positionMs > 0) {
-        return state;
-      }
-      const effectiveDuration = durationMs > 0 ? durationMs : state.playback.durationMs;
-      return {
+    if (playbackClock.status === 'stopped' && positionMs > 0) return;
+    const prevDuration = playbackClock.durationMs;
+    const effectiveDuration = durationMs > 0 ? durationMs : prevDuration;
+    playbackClock.positionMs = positionMs;
+    playbackClock.durationMs = effectiveDuration;
+    playbackClock.anchorAt = performance.now();
+    notifyClockListeners();
+    // Only touch Zustand state if durationMs itself changed (e.g. first frame decoded)
+    if (effectiveDuration !== prevDuration) {
+      set((state) => ({
         playback: {
           ...state.playback,
-          positionMs,
           durationMs: effectiveDuration,
         },
-        lastProgressAnchorMs: positionMs,
-        lastProgressAnchorAt: now,
-        displayPositionMs: state.isScrubbing ? state.displayPositionMs : positionMs,
-      };
-    });
+      }));
+    }
   },
 
   applyAudioFormatChanged: (format) => {
@@ -247,24 +393,118 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     set({ queue });
   },
 
-  tickSteeredProgress: (nowMs) => {
-    const { playback, isScrubbing, lastProgressAnchorMs, lastProgressAnchorAt } = get();
-    if (isScrubbing || playback.status !== 'playing') return;
-    const elapsed = Math.max(0, nowMs - lastProgressAnchorAt);
-    const duration = playback.durationMs || playback.currentTrack?.durationMs || 0;
-    const raw = lastProgressAnchorMs + elapsed;
-    const clamped = duration > 0 ? Math.min(raw, duration) : raw;
-    set({ displayPositionMs: clamped });
+  setScrubbing: (scrubbing, previewMs) => {
+    playbackClock.isScrubbing = scrubbing;
+    if (previewMs !== undefined) {
+      playbackClock.scrubPreviewMs = previewMs;
+    }
+    notifyClockListeners();
+    if (get().isScrubbing !== scrubbing) {
+      set({ isScrubbing: scrubbing });
+    }
   },
 
-  setScrubbing: (scrubbing, previewMs) => {
+  setActiveSection: (section) =>
     set((state) => ({
-      isScrubbing: scrubbing,
-      displayPositionMs: previewMs !== undefined ? previewMs : state.displayPositionMs,
+      activeSection: section,
+      lastNonSettingsSection: section === 'settings' ? state.lastNonSettingsSection : section,
+      detailStack: [],
+    })),
+
+  toggleSettings: () =>
+    set((state) => {
+      if (state.activeSection === 'settings' && state.detailStack.length === 0) {
+        return { activeSection: state.lastNonSettingsSection, detailStack: [] };
+      }
+      return { activeSection: 'settings', detailStack: [] };
+    }),
+
+  setSearchDraft: (draft) => set({ searchDraft: draft }),
+
+  submitSearch: (query) => {
+    const trimmed = query.trim();
+    set((state) => ({
+      searchDraft: trimmed,
+      searchQuery: trimmed,
+      activeSection: 'search',
+      lastNonSettingsSection: 'search',
+      detailStack: [],
+      nowPlayingOpen: false,
+      playbackError: state.playbackError,
     }));
   },
 
-  setActiveSection: (section) => set({ activeSection: section }),
+  clearSearch: () => set({ searchDraft: '', searchQuery: '' }),
+
+  openAlbum: (browseId, meta) => {
+    const trimmed = browseId.trim();
+    if (!trimmed) return;
+    set((state) => {
+      const top = state.detailStack[state.detailStack.length - 1];
+      if (top?.kind === 'album' && top.browseId === trimmed) {
+        return { nowPlayingOpen: false };
+      }
+      return {
+        nowPlayingOpen: false,
+        detailStack: [
+          ...state.detailStack.slice(-19),
+          {
+            kind: 'album',
+            browseId: trimmed,
+            title: meta?.title,
+            thumbnailUrl: meta?.thumbnailUrl ?? null,
+          },
+        ],
+      };
+    });
+  },
+
+  openArtist: (browseId, meta) => {
+    const trimmed = browseId.trim();
+    if (!trimmed) return;
+    set((state) => {
+      const top = state.detailStack[state.detailStack.length - 1];
+      if (top?.kind === 'artist' && top.browseId === trimmed) {
+        return { nowPlayingOpen: false };
+      }
+      return {
+        nowPlayingOpen: false,
+        detailStack: [
+          ...state.detailStack.slice(-19),
+          {
+            kind: 'artist',
+            browseId: trimmed,
+            name: meta?.name,
+            thumbnailUrl: meta?.thumbnailUrl ?? null,
+          },
+        ],
+      };
+    });
+  },
+
+  openBrowseCategory: (browseId, meta) => {
+    const trimmed = browseId.trim();
+    if (!trimmed) return;
+    set((state) => ({
+      nowPlayingOpen: false,
+      detailStack: [
+        ...state.detailStack.slice(-19),
+        {
+          kind: 'browse',
+          browseId: trimmed,
+          params: meta?.params ?? null,
+          title: meta?.title,
+        },
+      ],
+    }));
+  },
+
+  goBackDetail: () =>
+    set((state) => ({
+      detailStack: state.detailStack.slice(0, -1),
+    })),
+
+  clearDetailStack: () => set({ detailStack: [] }),
 
   toggleSidePanel: (tab) =>
     set((state) => ({
@@ -289,10 +529,29 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
   clearPlaybackError: () => set({ playbackError: null }),
 
+  toggleFavoriteTrack: (track) =>
+    set((state) => {
+      const exists = state.favoriteTracks.some((t) => t.videoId === track.videoId);
+      const next = exists
+        ? state.favoriteTracks.filter((t) => t.videoId !== track.videoId)
+        : [track, ...state.favoriteTracks];
+      writeJson(FAVORITES_KEY, next);
+      writeJson(
+        FAVORITE_IDS_KEY,
+        next.map((t) => t.videoId),
+      );
+      return { favoriteTracks: next };
+    }),
+
   playTrackNow: async (track) => {
-    const now = performance.now();
+    playbackClock.positionMs = 0;
+    playbackClock.durationMs = track.durationMs ?? 0;
+    playbackClock.anchorAt = performance.now();
+    playbackClock.status = 'buffering';
+    playbackClock.isScrubbing = false;
     set((state) => ({
       playbackError: null,
+      recentTracks: recordRecentTrack(state.recentTracks, track),
       playback: {
         ...state.playback,
         status: 'buffering',
@@ -300,10 +559,8 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
         positionMs: 0,
         durationMs: track.durationMs ?? 0,
       },
-      displayPositionMs: 0,
-      lastProgressAnchorMs: 0,
-      lastProgressAnchorAt: now,
     }));
+    notifyClockListeners();
     if (track.thumbnailUrl) {
       extractTrackPalette(track.thumbnailUrl)
         .then((palette) => set({ palette, backdrop: palette.backdrop }))
@@ -329,6 +586,60 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     }
   },
 
+  playContextNow: async (tracks, startIndex, options) => {
+    if (tracks.length === 0) return;
+    const shuffle = Boolean(options?.shuffle);
+    const safeIdx = shuffle ? 0 : Math.min(Math.max(0, startIndex), tracks.length - 1);
+    const previewTrack = tracks[safeIdx];
+    playbackClock.positionMs = 0;
+    playbackClock.durationMs = previewTrack?.durationMs ?? 0;
+    playbackClock.anchorAt = performance.now();
+    playbackClock.status = 'buffering';
+    playbackClock.isScrubbing = false;
+
+    set((state) => ({
+      playbackError: null,
+      recentTracks: previewTrack
+        ? recordRecentTrack(state.recentTracks, previewTrack)
+        : state.recentTracks,
+      playback: {
+        ...state.playback,
+        status: 'buffering',
+        currentTrack: previewTrack ?? state.playback.currentTrack,
+        positionMs: 0,
+        durationMs: previewTrack?.durationMs ?? 0,
+      },
+    }));
+    notifyClockListeners();
+
+    if (previewTrack?.thumbnailUrl) {
+      extractTrackPalette(previewTrack.thumbnailUrl)
+        .then((palette) => set({ palette, backdrop: palette.backdrop }))
+        .catch(() => {});
+    }
+
+    try {
+      const format = await playContext(tracks, safeIdx, shuffle, options?.sourceTitle, true);
+      if (format) {
+        set((state) => ({
+          playback: {
+            ...state.playback,
+            audioFormat: format,
+          },
+        }));
+      }
+    } catch (err) {
+      const message =
+        err && typeof err === 'object' && 'message' in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      set((state) => ({
+        playbackError: message,
+        playback: { ...state.playback, status: 'paused' },
+      }));
+    }
+  },
+
   togglePlayPause: async () => {
     const next = await togglePlayback();
     get().applyStateChanged(next);
@@ -336,13 +647,11 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
   seek: async (positionMs) => {
     const clamped = Math.max(0, Math.round(positionMs));
-    const now = performance.now();
-    set({
-      displayPositionMs: clamped,
-      lastProgressAnchorMs: clamped,
-      lastProgressAnchorAt: now,
-      isScrubbing: false,
-    });
+    playbackClock.positionMs = clamped;
+    playbackClock.anchorAt = performance.now();
+    playbackClock.isScrubbing = false;
+    set({ isScrubbing: false });
+    notifyClockListeners();
     try {
       const next = await seekTo(clamped);
       get().applyStateChanged(next);
@@ -373,6 +682,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   },
 
   nextTrack: async () => {
+    set((s) => ({ nextPulse: s.nextPulse + 1 }));
     try {
       await playNextTrack();
     } catch {
@@ -381,8 +691,9 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   },
 
   previousTrack: async () => {
-    const { displayPositionMs, seek } = get();
-    if (displayPositionMs > 3000) {
+    set((s) => ({ prevPulse: s.prevPulse + 1 }));
+    const { seek } = get();
+    if (getLivePositionMs() > 3000) {
       await seek(0);
       return;
     }

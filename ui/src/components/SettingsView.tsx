@@ -17,7 +17,7 @@ export function SettingsView() {
   const { data: appInfo } = useAppInfoQuery();
 
   return (
-    <div className="max-w-2xl space-y-8">
+    <div className="mx-[var(--body-gutter)] max-w-2xl space-y-8 pt-4">
       <div className="border-b border-[var(--labelDivider)] pb-4">
         <h1 className="text-[34px] leading-[40px] font-bold tracking-[-0.02em] text-[var(--systemPrimary)]">
           Settings

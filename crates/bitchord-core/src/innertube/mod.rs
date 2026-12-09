@@ -14,8 +14,11 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::Track;
 
 pub use parser::{
-    parse_home_feed, parse_moods_and_genres, parse_search_results, parse_watch_queue, HomeFeed,
-    HomeShelf, MoodCategory, MoodCategoryGroup, WatchQueue,
+    parse_album_detail, parse_artist_detail, parse_browse_category, parse_explore_feed,
+    parse_home_feed, parse_moods_and_genres, parse_search_catalog, parse_search_results,
+    parse_search_suggestions, parse_watch_queue, AlbumDetail, ArtistDetail, BrowseCategoryPage,
+    CatalogItem, CatalogItemKind, CatalogShelf, HomeFeed, HomeShelf, MoodCategory,
+    MoodCategoryGroup, SearchCatalogResult, SearchSuggestionQuery, SearchSuggestions, WatchQueue,
 };
 pub use stream::{
     compute_probe_range, select_best_audio_format, PlayerClientKind, ResolvedInnerTubeStream,
@@ -36,6 +39,8 @@ pub const WEB_REMIX_FALLBACK_VERSION: &str = "1.20250101.01.00";
 pub const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 /// Home feed browseId.
 pub const BROWSE_HOME_ID: &str = "FEmusic_home";
+/// Explore / New feed browseId.
+pub const BROWSE_EXPLORE_ID: &str = "FEmusic_explore";
 /// Moods & genres browseId.
 pub const BROWSE_MOODS_AND_GENRES_ID: &str = "FEmusic_moods_and_genres";
 
@@ -299,6 +304,110 @@ impl InnerTubeClient {
     pub async fn browse_moods_and_genres(&self) -> CoreResult<Vec<MoodCategoryGroup>> {
         let raw = self.browse(BROWSE_MOODS_AND_GENRES_ID, None).await?;
         Ok(parse_moods_and_genres(&raw))
+    }
+
+    /// Fetches and parses YouTube Music's Explore / New feed (`FEmusic_explore`).
+    pub async fn browse_explore(&self) -> CoreResult<Vec<CatalogShelf>> {
+        let raw = self.browse(BROWSE_EXPLORE_ID, None).await?;
+        Ok(parse_explore_feed(&raw))
+    }
+
+    /// Fetches and parses a Mood/Genre or See All category browse page.
+    pub async fn browse_category(
+        &self,
+        browse_id: &str,
+        params: Option<&str>,
+        fallback_title: Option<&str>,
+    ) -> CoreResult<BrowseCategoryPage> {
+        let trimmed = browse_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "browse_id cannot be empty".to_string(),
+            ));
+        }
+        let raw = self.browse(trimmed, params).await?;
+        Ok(parse_browse_category(
+            &raw,
+            fallback_title.unwrap_or("Browse"),
+        ))
+    }
+
+    /// Fetches autocomplete query completions and instant results (`music/get_search_suggestions`).
+    pub async fn search_suggestions(&self, input: &str) -> CoreResult<SearchSuggestions> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Ok(SearchSuggestions::default());
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("input".to_string(), json!(trimmed));
+        let raw = self
+            .post_music("music/get_search_suggestions", body, true, false)
+            .await?;
+        Ok(parse_search_suggestions(&raw))
+    }
+
+    /// Fetches and parses an Album detail page (`browseId` starting with `MPREb...`).
+    pub async fn browse_album(&self, browse_id: &str) -> CoreResult<AlbumDetail> {
+        let trimmed = browse_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "album browse_id cannot be empty".to_string(),
+            ));
+        }
+        let raw = self.browse(trimmed, None).await?;
+        Ok(parse_album_detail(trimmed, &raw))
+    }
+
+    /// Fetches and parses an Artist detail page (`browseId` starting with `UC...`).
+    pub async fn browse_artist(&self, browse_id: &str) -> CoreResult<ArtistDetail> {
+        let trimmed = browse_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "artist browse_id cannot be empty".to_string(),
+            ));
+        }
+        let raw = self.browse(trimmed, None).await?;
+        Ok(parse_artist_detail(trimmed, &raw))
+    }
+
+    /// Searches YouTube Music catalog returning playable tracks alongside clickable albums and artists.
+    pub async fn search_catalog(
+        &self,
+        query: &str,
+        filter: SearchFilter,
+    ) -> CoreResult<SearchCatalogResult> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(SearchCatalogResult {
+                tracks: Vec::new(),
+                albums: Vec::new(),
+                artists: Vec::new(),
+                playlists: Vec::new(),
+            });
+        }
+        let effective_filter = if filter == SearchFilter::Videos {
+            SearchFilter::Songs
+        } else {
+            filter
+        };
+        if effective_filter.requires_auth()
+            && self.auth.read().expect("auth lock poisoned").is_none()
+        {
+            return Err(CoreError::InnerTube(
+                "Library search requires YouTube Music authentication".to_string(),
+            ));
+        }
+
+        let mut body = serde_json::Map::new();
+        body.insert("query".to_string(), json!(trimmed));
+        if let Some(params) = effective_filter.params() {
+            body.insert("params".to_string(), json!(params));
+        }
+
+        let raw = self
+            .post_music("search", body, !effective_filter.requires_auth(), true)
+            .await?;
+        Ok(parse_search_catalog(&raw))
     }
 
     /// Searches YouTube Music catalog (`POST /youtubei/v1/search`) with `SearchFilter`.

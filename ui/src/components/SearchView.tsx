@@ -1,9 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Disc3, ListEnd, ListStart, Play, Search, X } from 'lucide-react';
-import { useMoodsAndGenresQuery, useSearchTracksQuery } from '@/hooks/useMusicQueries';
+import { useEffect, useMemo, useState } from 'react';
+import { Disc3, ListEnd, ListStart } from 'lucide-react';
+import {
+  CircleArtistCard,
+  ClickableArtists,
+  SquareCatalogCard,
+} from '@/components/CatalogShelfView';
+import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport';
+import { PlayingIndicator } from '@/components/PlayingIndicator';
+import { useMoodsAndGenresQuery, useSearchCatalogQuery } from '@/hooks/useMusicQueries';
 import { sizedArtwork } from '@/lib/artwork';
 import {
   formatTimeMs,
+  type MoodCategory,
   type MoodCategoryGroup,
   type SearchFilter,
   type Track,
@@ -12,7 +20,6 @@ import { usePlayerStore } from '@/stores/usePlayerStore';
 
 const MUSIC_FILTERS: Array<{ id: SearchFilter; label: string }> = [
   { id: 'songs', label: 'Songs' },
-  { id: 'all', label: 'Top Music' },
   { id: 'albums', label: 'Albums' },
   { id: 'artists', label: 'Artists' },
   { id: 'playlists', label: 'Playlists' },
@@ -50,265 +57,309 @@ const FALLBACK_MOOD_GROUPS: MoodCategoryGroup[] = [
   },
 ];
 
+/**
+ * Search view:
+ * - Landing: Moods & Genres 16:9 CategoryTiles (from FEmusic_moods_and_genres)
+ * - Active query (submitted from the permanent Global TopSearchBar): Songs-first results
+ *   with scope tabs: Songs, Albums, Artists, Playlists.
+ */
 export function SearchView() {
-  const [rawQuery, setRawQuery] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [filter, setFilter] = useState<SearchFilter>('songs');
-  const inputRef = useRef<HTMLInputElement>(null);
-
+  const searchQuery = usePlayerStore((s) => s.searchQuery);
+  const submitSearch = usePlayerStore((s) => s.submitSearch);
+  const openBrowseCategory = usePlayerStore((s) => s.openBrowseCategory);
   const playTrackNow = usePlayerStore((s) => s.playTrackNow);
+  const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
   const queueNext = usePlayerStore((s) => s.queueNext);
   const queueEnd = usePlayerStore((s) => s.queueEnd);
+  const openAlbum = usePlayerStore((s) => s.openAlbum);
   const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
+  const playbackStatus = usePlayerStore((s) => s.playback.status);
+  const isPlayingNow = playbackStatus === 'playing' || playbackStatus === 'buffering';
 
-  useEffect(() => {
-    inputRef.current?.focus();
-    const onFocusSearch = () => {
-      inputRef.current?.focus();
-      inputRef.current?.select();
-    };
-    window.addEventListener('bitchord:focus-search', onFocusSearch);
-    return () => window.removeEventListener('bitchord:focus-search', onFocusSearch);
-  }, []);
+  const [filter, setFilter] = useState<SearchFilter>('songs');
 
+  // Always default to Songs whenever a new search query is submitted from TopSearchBar
   useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedQuery(rawQuery.trim()), 260);
-    return () => window.clearTimeout(timer);
-  }, [rawQuery]);
+    setFilter('songs');
+  }, [searchQuery]);
 
   const { data: moodGroupsData, isLoading: moodsLoading } = useMoodsAndGenresQuery();
   const moodGroups =
     moodGroupsData && moodGroupsData.length > 0 ? moodGroupsData : FALLBACK_MOOD_GROUPS;
 
   const {
-    data: rawTracks = [],
+    data: catalog,
     isLoading,
     isError,
     error,
-  } = useSearchTracksQuery(debouncedQuery, filter);
+    refetch,
+  } = useSearchCatalogQuery(searchQuery, filter);
 
-  // Strict YouTube Music audio-only guard (never display YouTube Videos).
-  const tracks = useMemo(() => rawTracks.filter((t) => !t.isVideo), [rawTracks]);
-  const topResults = useMemo(() => tracks.slice(0, 3), [tracks]);
-  const listTracks = useMemo(() => (tracks.length > 3 ? tracks.slice(3) : tracks), [tracks]);
+  const tracks = useMemo(() => (catalog?.tracks ?? []).filter((t) => !t.isVideo), [catalog]);
+  const albums = useMemo(() => catalog?.albums ?? [], [catalog]);
+  const artists = useMemo(() => catalog?.artists ?? [], [catalog]);
+  const playlists = useMemo(() => catalog?.playlists ?? [], [catalog]);
 
-  const selectCategory = (title: string) => {
-    setRawQuery(title);
-    setDebouncedQuery(title);
-    setFilter('songs');
+  const hasCurrentResults =
+    filter === 'songs'
+      ? tracks.length > 0
+      : filter === 'albums'
+        ? albums.length > 0
+        : filter === 'artists'
+          ? artists.length > 0
+          : playlists.length > 0;
+
+  const handleCategoryClick = (cat: MoodCategory) => {
+    if (cat.params && cat.browseId) {
+      openBrowseCategory(cat.browseId, { params: cat.params, title: cat.title });
+    } else {
+      submitSearch(cat.title);
+    }
   };
 
-  return (
-    <div className="space-y-6">
-      {/* Centered Apple Music / BitChord Pill Search Bar */}
-      <div className="sticky top-0 z-20 -mx-[var(--body-gutter)] bg-[var(--pageBG)]/75 px-[var(--body-gutter)] pt-3.5 pb-3 backdrop-blur-2xl">
-        <div className="mx-auto flex w-full max-w-[492px] flex-col items-center gap-3">
-          <div className="relative w-full">
-            <Search
-              className="pointer-events-none absolute top-1/2 left-3.5 h-[15px] w-[15px] -translate-y-1/2 text-[var(--systemSecondary)]"
-              strokeWidth={2.2}
-            />
-            <input
-              ref={inputRef}
-              type="text"
-              value={rawQuery}
-              onChange={(e) => setRawQuery(e.target.value)}
-              placeholder="Artists, Songs, Lyrics, and More"
-              aria-label="Search YouTube Music"
-              className="h-[38px] w-full rounded-full border border-[var(--labelDivider)] bg-[var(--systemQuinary)] pr-9 pl-9 text-[13px] text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] transition-colors focus:border-[var(--keyColor)] focus:outline-none"
-            />
-            {rawQuery && (
-              <button
-                type="button"
-                onClick={() => {
-                  setRawQuery('');
-                  setDebouncedQuery('');
-                  inputRef.current?.focus();
-                }}
-                aria-label="Clear search"
-                className="absolute top-1/2 right-2.5 flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded-full bg-[var(--systemTertiary)] text-black transition-opacity hover:opacity-90"
-              >
-                <X className="h-3 w-3" strokeWidth={2.8} />
-              </button>
-            )}
-          </div>
-
-          {/* Music-only scope chips shown when searching */}
-          {rawQuery.trim().length > 0 && (
-            <div className="flex flex-wrap items-center justify-center gap-1.5">
-              {MUSIC_FILTERS.map((f) => {
-                const active = filter === f.id;
-                return (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setFilter(f.id)}
-                    className={`rounded-full px-3 py-1 text-[12px] font-semibold transition-colors ${
-                      active
-                        ? 'bg-[var(--button-pill-bg)] text-[var(--button-pill-color)]'
-                        : 'bg-[var(--systemQuinary)] text-[var(--systemSecondary)] hover:bg-[var(--systemQuaternary)] hover:text-[var(--systemPrimary)]'
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Landing State: Moods & moments + Genres Category Tiles */}
-      {!debouncedQuery ? (
-        moodsLoading && !moodGroupsData ? (
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+  if (!searchQuery) {
+    return (
+      <div>
+        {moodsLoading && !moodGroupsData ? (
+          <div className="mx-[var(--body-gutter)] mt-8 mb-8 grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4">
             {Array.from({ length: 12 }).map((_, i) => (
               <div
                 key={i}
-                className="aspect-video animate-pulse rounded-[10px] bg-[var(--systemQuinary)]"
+                className="aspect-video animate-pulse rounded-[var(--radius-artwork-large)] bg-[var(--skeleton-fill)]"
               />
             ))}
           </div>
         ) : (
-          <div className="space-y-8">
+          <div>
             {moodGroups.map((group) => (
-              <section key={group.title} className="space-y-3.5" aria-label={group.title}>
-                <h2 className="text-[17px] leading-[22px] font-bold tracking-[-0.01em] text-[var(--systemPrimary)]">
-                  {group.title}
+              <section key={group.title} className="pt-3" aria-label={group.title}>
+                <h2 className="mx-[var(--body-gutter)] type-title-2-emphasized text-[var(--systemPrimary)]">
+                  {group.title || 'Browse Categories'}
                 </h2>
-                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+                <ul className="mx-[var(--body-gutter)] mt-3 mb-8 grid grid-cols-4 gap-5 max-lg:grid-cols-3 max-[607px]:grid-cols-2 max-[607px]:gap-2.5">
                   {group.items.map((cat) => (
-                    <button
-                      key={`${group.title}-${cat.title}`}
-                      type="button"
-                      onClick={() => selectCategory(cat.title)}
-                      style={
-                        {
-                          '--tile-color': cat.color,
-                          background: `radial-gradient(120% 90% at 100% 0%, color-mix(in srgb, ${cat.color} 68%, #ffffff) 0%, transparent 72%), linear-gradient(155deg, color-mix(in srgb, ${cat.color} 78%, #1c1c1e), color-mix(in srgb, ${cat.color} 38%, #0c0c0e))`,
-                        } as React.CSSProperties
-                      }
-                      className="group relative flex aspect-video cursor-pointer items-end overflow-hidden rounded-[10px] px-4 py-3 text-left text-white transition-transform duration-200 hover:scale-[1.018] active:scale-[0.99]"
-                    >
-                      <span
-                        aria-hidden="true"
-                        className="absolute inset-y-0 left-0 w-2"
-                        style={{ backgroundColor: cat.color }}
-                      />
-                      <span
-                        aria-hidden="true"
-                        className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/45 to-transparent"
-                      />
-                      <span className="relative pl-1 text-[16px] leading-[20px] font-bold tracking-[-0.01em] drop-shadow-[0_1px_8px_rgba(0,0,0,0.45)]">
-                        {cat.title}
-                      </span>
-                    </button>
+                    <li key={`${group.title}-${cat.title}-${cat.params ?? ''}`}>
+                      <button
+                        type="button"
+                        onClick={() => handleCategoryClick(cat)}
+                        style={
+                          {
+                            '--tile-color': cat.color,
+                            background: `radial-gradient(120% 90% at 100% 0%, color-mix(in srgb, ${cat.color} 70%, #ffffff) 0%, transparent 70%), linear-gradient(160deg, ${cat.color}, color-mix(in srgb, ${cat.color} 55%, #000000))`,
+                          } as React.CSSProperties
+                        }
+                        className="relative isolate flex aspect-video w-full items-end overflow-hidden rounded-[var(--radius-artwork-large)] px-3.5 py-3 text-left text-white transition-transform duration-200 ease-[var(--ease-out-panel)] hover:scale-[1.015] active:scale-[0.99]"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="absolute inset-y-0 left-0 w-2.5"
+                          style={{ background: cat.color }}
+                        />
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-x-0 bottom-0 h-3/5 bg-gradient-to-t from-black/45 to-transparent"
+                        />
+                        <span className="relative pl-1 type-title-2-emphasized [text-shadow:0_1px_8px_rgba(0,0,0,0.3)]">
+                          {cat.title}
+                        </span>
+                      </button>
+                    </li>
                   ))}
-                </div>
+                </ul>
               </section>
             ))}
           </div>
-        )
-      ) : isLoading ? (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            {[0, 1, 2].map((i) => (
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {/* Segmented Scope Filter Bar: Songs, Albums, Artists, Playlists */}
+      <div className="mx-[var(--body-gutter)] mt-1 mb-5 flex flex-wrap items-center gap-2">
+        <div
+          className="inline-flex gap-0.5 rounded-[9px] bg-[var(--segmentedControlBG)] p-0.5"
+          role="group"
+          aria-label="Filter search results"
+        >
+          {MUSIC_FILTERS.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              aria-pressed={filter === f.id}
+              onClick={() => setFilter(f.id)}
+              className="rounded-[7px] px-3 py-[3px] type-callout-emphasized text-[var(--systemSecondary)] transition-colors aria-pressed:bg-[var(--segmentedControlSelectedBG)] aria-pressed:text-[var(--systemPrimary)] aria-pressed:shadow-[0_1px_3px_rgb(0_0_0/0.12)]"
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {isLoading ? (
+        filter === 'songs' ? (
+          <div className="mx-[var(--body-gutter)] space-y-1.5 pt-1">
+            {Array.from({ length: 10 }).map((_, i) => (
               <div
                 key={i}
-                className="flex h-[96px] items-center gap-3.5 rounded-[10px] bg-[var(--systemQuinary)] p-3"
+                className="flex h-[54px] items-center gap-3 rounded-[8px] bg-[var(--systemQuinary)]/60 px-2"
               >
-                <div className="h-[72px] w-[72px] animate-pulse rounded-[7px] bg-[var(--systemQuaternary)]" />
-                <div className="flex-1 space-y-2">
-                  <div className="h-4 w-3/4 animate-pulse rounded bg-[var(--systemQuaternary)]" />
-                  <div className="h-3 w-1/2 animate-pulse rounded bg-[var(--systemQuaternary)]" />
-                </div>
-              </div>
-            ))}
-          </div>
-          <div className="space-y-2">
-            {[0, 1, 2, 3, 4].map((i) => (
-              <div
-                key={i}
-                className="flex h-14 items-center gap-3 rounded-[8px] bg-[var(--systemQuinary)]/60 px-3"
-              >
-                <div className="h-10 w-10 animate-pulse rounded-[5px] bg-[var(--systemQuaternary)]" />
+                <div className="size-10 animate-pulse rounded-[5px] bg-[var(--skeleton-fill)]" />
                 <div className="flex-1 space-y-1.5">
-                  <div className="h-3.5 w-48 animate-pulse rounded bg-[var(--systemQuaternary)]" />
-                  <div className="h-3 w-32 animate-pulse rounded bg-[var(--systemQuaternary)]" />
+                  <div className="h-3.5 w-52 animate-pulse rounded bg-[var(--skeleton-fill)]" />
+                  <div className="h-3 w-36 animate-pulse rounded bg-[var(--skeleton-fill)]" />
                 </div>
               </div>
             ))}
           </div>
-        </div>
+        ) : (
+          <div className="mx-[var(--body-gutter)] grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-x-5 gap-y-6 pt-1">
+            {Array.from({ length: 10 }).map((_, i) => (
+              <div key={i} className="space-y-2">
+                <div
+                  className={`aspect-square w-full animate-pulse bg-[var(--skeleton-fill)] ${
+                    filter === 'artists' ? 'rounded-full' : 'rounded-[7px]'
+                  }`}
+                />
+                <div className="h-3.5 w-3/4 animate-pulse rounded bg-[var(--skeleton-fill)]" />
+                <div className="h-3 w-1/2 animate-pulse rounded bg-[var(--skeleton-fill)]" />
+              </div>
+            ))}
+          </div>
+        )
       ) : isError ? (
-        <div className="rounded-[12px] border border-[var(--systemRed)]/30 bg-[var(--systemRed)]/10 p-4 text-[13px] text-[var(--systemPrimary)]">
-          {error instanceof Error ? error.message : 'Search request failed'}
+        <div className="mx-[var(--body-gutter)] mt-6 rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-6">
+          <div className="type-title-3-emphasized text-[var(--systemPrimary)]">Search failed</div>
+          <p className="mt-1 type-body text-[var(--systemSecondary)]">
+            {error instanceof Error ? error.message : 'Unable to reach YouTube Music.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => refetch()}
+            className="mt-4 rounded-full bg-[var(--button-pill-background-color)] px-4 py-1.5 type-body-emphasized text-[var(--button-pill-color)]"
+          >
+            Try Again
+          </button>
         </div>
-      ) : tracks.length === 0 ? (
-        <div className="py-16 text-center text-[14px] text-[var(--systemSecondary)]">
-          No YouTube Music results found for &ldquo;{debouncedQuery}&rdquo;.
+      ) : !hasCurrentResults ? (
+        <div className="mx-[var(--body-gutter)] py-20 text-center">
+          <div className="type-title-2-emphasized text-[var(--systemPrimary)]">No Results</div>
+          <p className="mt-1 type-body text-[var(--systemSecondary)]">
+            Try a new search for something other than &ldquo;{searchQuery}&rdquo;.
+          </p>
         </div>
       ) : (
-        <div className="space-y-7">
-          {/* Top Results (3-column Apple Music style highlight cards) */}
-          {topResults.length > 0 && (
-            <section className="space-y-3" aria-label="Top Results">
-              <h2 className="text-[17px] leading-[22px] font-bold tracking-[-0.01em] text-[var(--systemPrimary)]">
-                Top Results
-              </h2>
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                {topResults.map((track) => {
+        <div>
+          {filter === 'songs' && (
+            <section className="mx-[var(--body-gutter)]" aria-label="Songs">
+              <div className="divide-y divide-[var(--labelDivider)]/60 border-t border-b border-[var(--labelDivider)]/60">
+                {tracks.map((track: Track) => {
                   const isCurrent = currentVideoId === track.videoId;
+                  const rowPlaying = isCurrent && isPlayingNow;
                   return (
                     <div
-                      key={`top-${track.videoId}`}
-                      onClick={() => playTrackNow(track)}
-                      className="group relative flex cursor-pointer items-center gap-3.5 rounded-[10px] bg-[var(--systemQuinary)] p-3 transition-colors hover:bg-[var(--systemQuaternary)]"
+                      key={track.videoId}
+                      onClick={() => (isCurrent ? togglePlayPause() : playTrackNow(track))}
+                      className={`group/row flex h-[54px] cursor-pointer items-center gap-3 rounded-[8px] px-2 transition-colors ${
+                        isCurrent
+                          ? 'bg-[color-mix(in_srgb,var(--systemPrimary)_10%,transparent)]'
+                          : 'hover:bg-[var(--tracklistHoverColor)]'
+                      }`}
                     >
-                      <div className="relative h-[72px] w-[72px] shrink-0 overflow-hidden rounded-[7px] bg-[var(--systemQuaternary)]">
+                      <div className="artwork-stroke relative size-10 shrink-0 overflow-hidden rounded-[var(--radius-artwork-small)] bg-[var(--genericJoeColor)]">
                         {track.thumbnailUrl ? (
                           <img
-                            src={sizedArtwork(track.thumbnailUrl, 120) ?? track.thumbnailUrl}
+                            src={sizedArtwork(track.thumbnailUrl, 60) ?? track.thumbnailUrl}
                             alt={track.title}
                             referrerPolicy="no-referrer"
                             loading="lazy"
-                            className="h-full w-full object-cover"
+                            className="size-full object-cover"
                           />
                         ) : (
-                          <div className="flex h-full w-full items-center justify-center">
-                            <Disc3 className="h-6 w-6 text-[var(--systemTertiary)]" />
+                          <div className="grid size-full place-items-center text-[var(--systemTertiary)]">
+                            <Disc3 size={16} />
                           </div>
                         )}
-                        <div className="absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition-opacity group-hover:opacity-100">
-                          <Play className="ml-0.5 h-5 w-5 fill-white text-white" />
+                        {isCurrent && (
+                          <PlayingIndicator
+                            playing={rowPlaying}
+                            className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 group-hover/row:invisible"
+                          />
+                        )}
+                        <div className="absolute inset-0 grid place-items-center bg-[var(--lockupHoverBGColor)] text-white opacity-0 transition-opacity duration-100 ease-in group-hover/row:opacity-100">
+                          {rowPlaying ? <PauseIcon size={17} /> : <PlayIcon size={17} />}
                         </div>
                       </div>
 
-                      <div className="min-w-0 flex-1 pr-6">
-                        <div
-                          className={`line-clamp-2 text-[14px] leading-[18px] font-semibold ${
-                            isCurrent ? 'text-[var(--keyColor)]' : 'text-[var(--systemPrimary)]'
-                          }`}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center">
+                          <span
+                            className={`truncate type-body ${
+                              isCurrent ? 'text-[var(--keyColor)]' : 'text-[var(--systemPrimary)]'
+                            }`}
+                          >
+                            {track.title}
+                          </span>
+                          {track.isExplicit && <ExplicitBadge />}
+                        </div>
+                        <div className="truncate type-callout text-[var(--systemSecondary)]">
+                          <ClickableArtists artists={track.artists} fallback={track.artist} />
+                          {track.albumName && (
+                            <>
+                              {' · '}
+                              {track.albumId ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openAlbum(track.albumId!, {
+                                      title: track.albumName ?? undefined,
+                                      thumbnailUrl: track.thumbnailUrl,
+                                    });
+                                  }}
+                                  className="hover:text-[var(--systemPrimary)] hover:underline"
+                                >
+                                  {track.albumName}
+                                </button>
+                              ) : (
+                                <span>{track.albumName}</span>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/row:opacity-100">
+                        <button
+                          type="button"
+                          title="Play Next"
+                          aria-label={`Play ${track.title} next`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            queueNext(track);
+                          }}
+                          className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
                         >
-                          {track.title}
-                        </div>
-                        <div className="mt-0.5 truncate text-[12px] text-[var(--systemSecondary)]">
-                          Song · {track.artist || 'YouTube Music'}
-                        </div>
+                          <ListStart size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          title="Add to Queue"
+                          aria-label={`Add ${track.title} to queue`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            queueEnd(track);
+                          }}
+                          className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
+                        >
+                          <ListEnd size={14} />
+                        </button>
                       </div>
 
-                      <button
-                        type="button"
-                        title="Add to Queue"
-                        aria-label={`Add ${track.title} to queue`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          queueEnd(track);
-                        }}
-                        className="absolute right-2 bottom-2 rounded-full p-1.5 text-[var(--systemSecondary)] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-white/10 hover:text-[var(--systemPrimary)]"
-                      >
-                        <ListEnd className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="w-12 text-right type-body tabular-nums text-[var(--systemSecondary)]">
+                        {track.durationMs ? formatTimeMs(track.durationMs) : '—'}
+                      </div>
                     </div>
                   );
                 })}
@@ -316,95 +367,41 @@ export function SearchView() {
             </section>
           )}
 
-          {/* Songs Tracklist */}
-          <section className="space-y-2.5" aria-label="Songs">
-            <h2 className="text-[17px] leading-[22px] font-bold tracking-[-0.01em] text-[var(--systemPrimary)]">
-              Songs
-            </h2>
-            <div className="divide-y divide-[var(--labelDivider)]/50">
-              {listTracks.map((track: Track) => {
-                const isCurrent = currentVideoId === track.videoId;
-                return (
-                  <div
-                    key={track.videoId}
-                    onClick={() => playTrackNow(track)}
-                    className="group flex h-[56px] cursor-pointer items-center gap-3 rounded-[6px] px-2.5 transition-colors hover:bg-[var(--tracklistHoverColor)]"
-                  >
-                    <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-[5px] bg-[var(--systemQuinary)]">
-                      {track.thumbnailUrl ? (
-                        <img
-                          src={sizedArtwork(track.thumbnailUrl, 60) ?? track.thumbnailUrl}
-                          alt={track.title}
-                          referrerPolicy="no-referrer"
-                          loading="lazy"
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full items-center justify-center">
-                          <Disc3 className="h-4 w-4 text-[var(--systemTertiary)]" />
-                        </div>
-                      )}
-                      <div className="absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition-opacity group-hover:opacity-100">
-                        <Play className="ml-0.5 h-4 w-4 fill-white text-white" />
-                      </div>
-                    </div>
+          {filter === 'albums' && (
+            <section className="mx-[var(--body-gutter)]" aria-label="Albums">
+              <ul className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-x-5 gap-y-6 min-[1260px]:grid-cols-5 min-[1580px]:grid-cols-6">
+                {albums.map((album) => (
+                  <li key={`search-album-${album.id}`}>
+                    <SquareCatalogCard item={album} />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
 
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={`truncate text-[13px] leading-[16px] font-semibold ${
-                            isCurrent ? 'text-[var(--keyColor)]' : 'text-[var(--systemPrimary)]'
-                          }`}
-                        >
-                          {track.title}
-                        </span>
-                        {track.isExplicit && (
-                          <span className="shrink-0 rounded bg-[var(--systemQuaternary)] px-1 py-px text-[9px] font-bold text-[var(--systemSecondary)]">
-                            E
-                          </span>
-                        )}
-                      </div>
-                      <div className="truncate text-[12px] leading-[15px] text-[var(--systemSecondary)]">
-                        {track.artist}
-                        {track.albumName ? ` · ${track.albumName}` : ''}
-                      </div>
-                    </div>
+          {filter === 'artists' && (
+            <section className="mx-[var(--body-gutter)]" aria-label="Artists">
+              <ul className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-x-5 gap-y-6 min-[1260px]:grid-cols-6">
+                {artists.map((artist) => (
+                  <li key={`search-artist-${artist.id}`}>
+                    <CircleArtistCard item={artist} />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
 
-                    <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-                      <button
-                        type="button"
-                        title="Play Next"
-                        aria-label={`Play ${track.title} next`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          queueNext(track);
-                        }}
-                        className="rounded-md p-1.5 text-[var(--systemSecondary)] hover:bg-white/10 hover:text-[var(--systemPrimary)]"
-                      >
-                        <ListStart className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        title="Add to Queue"
-                        aria-label={`Add ${track.title} to queue`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          queueEnd(track);
-                        }}
-                        className="rounded-md p-1.5 text-[var(--systemSecondary)] hover:bg-white/10 hover:text-[var(--systemPrimary)]"
-                      >
-                        <ListEnd className="h-4 w-4" />
-                      </button>
-                    </div>
-
-                    <div className="tabular-nums w-12 text-right text-[12px] text-[var(--systemTertiary)]">
-                      {track.durationMs ? formatTimeMs(track.durationMs) : '—'}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
+          {filter === 'playlists' && (
+            <section className="mx-[var(--body-gutter)]" aria-label="Playlists">
+              <ul className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-x-5 gap-y-6 min-[1260px]:grid-cols-5 min-[1580px]:grid-cols-6">
+                {playlists.map((playlist) => (
+                  <li key={`search-playlist-${playlist.id}`}>
+                    <SquareCatalogCard item={playlist} />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
         </div>
       )}
     </div>

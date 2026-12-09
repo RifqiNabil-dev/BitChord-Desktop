@@ -1,0 +1,393 @@
+import { useMemo } from 'react';
+import { Disc3, Heart, ListEnd, ListMusic, ListStart, Shuffle } from 'lucide-react';
+import {
+  CatalogShelfView,
+  CircleArtistCard,
+  ClickableArtists,
+  SquareCatalogCard,
+} from '@/components/CatalogShelfView';
+import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport';
+import { PlayingIndicator } from '@/components/PlayingIndicator';
+import { useHomeFeedQuery } from '@/hooks/useMusicQueries';
+import { sizedArtwork } from '@/lib/artwork';
+import {
+  formatTimeMs,
+  type CatalogItem,
+  type CatalogShelf,
+  type HomeShelf,
+  type Track,
+} from '@/lib/tauri';
+import { usePlayerStore, type NavSection } from '@/stores/usePlayerStore';
+
+const TITLES: Record<string, string> = {
+  'library-recent': 'Recently Played',
+  'library-artists': 'Artists',
+  'library-albums': 'Albums',
+  'library-songs': 'Songs',
+  'library-made-for-you': 'Made for You',
+  'library-playlists': 'All Playlists',
+  'playlist-favorites': 'Favorite Songs',
+};
+
+function homeShelfToCatalog(shelf: HomeShelf): CatalogShelf {
+  if (shelf.items && shelf.items.length > 0) {
+    return { title: shelf.title, layout: shelf.layout || 'square', items: shelf.items };
+  }
+  return {
+    title: shelf.title,
+    layout: shelf.layout || 'square',
+    items: shelf.tracks.map((t) => ({
+      kind: 'song',
+      id: t.videoId,
+      title: t.title,
+      subtitle: t.artist || t.albumName || '',
+      artists: t.artists,
+      albumId: t.albumId,
+      albumName: t.albumName,
+      thumbnailUrl: t.thumbnailUrl,
+      durationMs: t.durationMs,
+      isExplicit: Boolean(t.isExplicit),
+    })),
+  };
+}
+
+function PlaylistTrackRows({ tracks, sourceTitle }: { tracks: Track[]; sourceTitle: string }) {
+  const playContextNow = usePlayerStore((s) => s.playContextNow);
+  const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
+  const queueNext = usePlayerStore((s) => s.queueNext);
+  const queueEnd = usePlayerStore((s) => s.queueEnd);
+  const openAlbum = usePlayerStore((s) => s.openAlbum);
+  const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
+  const status = usePlayerStore((s) => s.playback.status);
+  const isPlaying = status === 'playing' || status === 'buffering';
+
+  return (
+    <div className="mx-[var(--body-gutter)] mt-6">
+      <div className="mb-5 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => playContextNow(tracks, 0, { shuffle: true, sourceTitle })}
+          aria-label={`Shuffle ${sourceTitle}`}
+          className="grid size-9 place-items-center rounded-full border-[0.75px] border-[var(--systemQuaternary)] bg-[var(--systemQuinary)] text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)]"
+        >
+          <Shuffle size={17} strokeWidth={2.2} />
+        </button>
+        <button
+          type="button"
+          onClick={() => playContextNow(tracks, 0, { shuffle: false, sourceTitle })}
+          className="inline-flex h-9 min-w-[140px] items-center justify-center gap-1.5 rounded-full bg-[var(--button-pill-background-color)] px-4 type-title-3-emphasized text-[var(--button-pill-color)] transition-opacity hover:opacity-90"
+        >
+          <PlayIcon size={17} />
+          <span>Play</span>
+        </button>
+      </div>
+
+      {/* Column Header matching upstream TrackList.tsx playlist variant */}
+      <div className="grid h-8 grid-cols-[minmax(0,36.5fr)_minmax(0,25.25fr)_minmax(0,25.25fr)_minmax(0,13fr)] items-center type-callout-emphasized text-[var(--systemSecondary)] max-md:hidden">
+        <div className="ps-2">Song</div>
+        <div className="pe-2.5">Artist</div>
+        <div className="pe-4">Album</div>
+        <div className="pe-4 text-right">Time</div>
+      </div>
+
+      <div className="divide-y divide-[var(--labelDivider)]/60 border-t border-b border-[var(--labelDivider)]/60">
+        {tracks.map((track, idx) => {
+          const isCurrent = currentVideoId === track.videoId;
+          const rowPlaying = isCurrent && isPlaying;
+          return (
+            <div
+              key={`${track.videoId}-${idx}`}
+              onClick={() =>
+                isCurrent
+                  ? togglePlayPause()
+                  : playContextNow(tracks, idx, { shuffle: false, sourceTitle })
+              }
+              className={`group/row grid h-[54px] cursor-pointer grid-cols-[minmax(0,36.5fr)_minmax(0,25.25fr)_minmax(0,25.25fr)_minmax(0,13fr)] items-center rounded-[10px] transition-colors max-md:grid-cols-[minmax(0,1fr)_auto] ${
+                isCurrent
+                  ? 'bg-[color-mix(in_srgb,var(--systemPrimary)_10%,transparent)]'
+                  : 'hover:bg-[var(--tracklistHoverColor)]'
+              }`}
+            >
+              <div className="flex min-w-0 items-center gap-3 ps-2 pe-2">
+                <div className="artwork-stroke relative size-10 shrink-0 overflow-hidden rounded-[var(--radius-artwork-small)] bg-[var(--genericJoeColor)]">
+                  {track.thumbnailUrl ? (
+                    <img
+                      src={sizedArtwork(track.thumbnailUrl, 60) ?? track.thumbnailUrl}
+                      alt={track.title}
+                      referrerPolicy="no-referrer"
+                      loading="lazy"
+                      className="size-full object-cover"
+                    />
+                  ) : (
+                    <div className="grid size-full place-items-center text-[var(--systemTertiary)]">
+                      <Disc3 size={16} />
+                    </div>
+                  )}
+                  {isCurrent && (
+                    <PlayingIndicator
+                      playing={rowPlaying}
+                      className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 group-hover/row:invisible"
+                    />
+                  )}
+                  <span className="absolute inset-0 grid place-items-center bg-[var(--lockupHoverBGColor)] text-white opacity-0 transition-opacity group-hover/row:opacity-100">
+                    {rowPlaying ? <PauseIcon size={16} /> : <PlayIcon size={16} />}
+                  </span>
+                </div>
+                <div className="flex min-w-0 items-center">
+                  <span
+                    className={`truncate type-body ${
+                      isCurrent ? 'text-[var(--keyColor)]' : 'text-[var(--systemPrimary)]'
+                    }`}
+                  >
+                    {track.title}
+                  </span>
+                  {track.isExplicit && <ExplicitBadge />}
+                </div>
+              </div>
+
+              <div className="truncate pe-2.5 type-body text-[var(--systemSecondary)] max-md:hidden">
+                <ClickableArtists artists={track.artists} fallback={track.artist} />
+              </div>
+
+              <div className="truncate pe-4 type-body text-[var(--systemSecondary)] max-md:hidden">
+                {track.albumName ? (
+                  track.albumId ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openAlbum(track.albumId!, {
+                          title: track.albumName ?? undefined,
+                          thumbnailUrl: track.thumbnailUrl,
+                        });
+                      }}
+                      className="hover:text-[var(--systemPrimary)] hover:underline"
+                    >
+                      {track.albumName}
+                    </button>
+                  ) : (
+                    track.albumName
+                  )
+                ) : (
+                  '—'
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-1 pe-3">
+                <div className="hidden items-center gap-0.5 group-hover/row:flex">
+                  <button
+                    type="button"
+                    title="Play Next"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      queueNext(track);
+                    }}
+                    className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
+                  >
+                    <ListStart size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    title="Add to Queue"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      queueEnd(track);
+                    }}
+                    className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
+                  >
+                    <ListEnd size={14} />
+                  </button>
+                </div>
+                <span className="type-body tabular-nums text-[var(--systemSecondary)] group-hover/row:hidden">
+                  {track.durationMs ? formatTimeMs(track.durationMs) : '—'}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export function LibraryView({ section }: { section: NavSection }) {
+  const recentTracks = usePlayerStore((s) => s.recentTracks);
+  const favoriteTracks = usePlayerStore((s) => s.favoriteTracks);
+  const setActiveSection = usePlayerStore((s) => s.setActiveSection);
+  const { data: homeFeed } = useHomeFeedQuery();
+
+  const title = TITLES[section] ?? 'Library';
+
+  const derivedArtists = useMemo<CatalogItem[]>(() => {
+    const map = new Map<string, CatalogItem>();
+    for (const track of [...favoriteTracks, ...recentTracks]) {
+      for (const a of track.artists) {
+        if (!a.browseId || map.has(a.browseId)) continue;
+        map.set(a.browseId, {
+          kind: 'artist',
+          id: a.browseId,
+          title: a.name,
+          subtitle: 'Artist',
+          artists: [],
+          albumId: null,
+          albumName: null,
+          thumbnailUrl: track.thumbnailUrl,
+          durationMs: null,
+          isExplicit: false,
+        });
+      }
+    }
+    return [...map.values()];
+  }, [favoriteTracks, recentTracks]);
+
+  const derivedAlbums = useMemo<CatalogItem[]>(() => {
+    const map = new Map<string, CatalogItem>();
+    for (const track of [...favoriteTracks, ...recentTracks]) {
+      if (!track.albumId || !track.albumName || map.has(track.albumId)) continue;
+      map.set(track.albumId, {
+        kind: 'album',
+        id: track.albumId,
+        title: track.albumName,
+        subtitle: track.artist,
+        artists: track.artists,
+        albumId: track.albumId,
+        albumName: track.albumName,
+        thumbnailUrl: track.thumbnailUrl,
+        durationMs: null,
+        isExplicit: Boolean(track.isExplicit),
+      });
+    }
+    return [...map.values()];
+  }, [favoriteTracks, recentTracks]);
+
+  const emptyBlock = (heading: string, detail: string) => (
+    <div className="mx-[var(--body-gutter)] mt-8 flex flex-col items-center justify-center rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-6 py-16 text-center">
+      <div className="type-title-2-emphasized text-[var(--systemPrimary)]">{heading}</div>
+      <p className="mt-1.5 max-w-md type-body text-[var(--systemSecondary)]">{detail}</p>
+      <button
+        type="button"
+        onClick={() => setActiveSection('search')}
+        className="mt-5 rounded-full bg-[var(--button-pill-background-color)] px-5 py-2 type-body-emphasized text-[var(--button-pill-color)] transition-opacity hover:opacity-90"
+      >
+        Discover Music
+      </button>
+    </div>
+  );
+
+  return (
+    <div>
+      <div className="mx-[var(--body-gutter)] pt-4">
+        <h1 className="type-header-emphasized text-[var(--systemPrimary)]">{title}</h1>
+      </div>
+
+      {section === 'library-recent' &&
+        (recentTracks.length > 0 ? (
+          <PlaylistTrackRows tracks={recentTracks} sourceTitle="Recently Played" />
+        ) : (
+          emptyBlock(
+            'No listening history yet',
+            'Songs you play in BitChord appear here immediately for quick replay.',
+          )
+        ))}
+
+      {(section === 'library-songs' || section === 'playlist-favorites') &&
+        (favoriteTracks.length > 0 ? (
+          <PlaylistTrackRows tracks={favoriteTracks} sourceTitle="Favorite Songs" />
+        ) : (
+          emptyBlock(
+            'No Favorite Songs yet',
+            'Tap the star icon in the floating player bar to save your favorite tracks here.',
+          )
+        ))}
+
+      {section === 'library-artists' &&
+        (derivedArtists.length > 0 ? (
+          <ul className="mx-[var(--body-gutter)] mt-6 grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-x-5 gap-y-6">
+            {derivedArtists.map((artist) => (
+              <li key={artist.id}>
+                <CircleArtistCard item={artist} />
+              </li>
+            ))}
+          </ul>
+        ) : (
+          emptyBlock(
+            'No Artists yet',
+            'Artists from your recently played and favorited tracks will appear here.',
+          )
+        ))}
+
+      {section === 'library-albums' &&
+        (derivedAlbums.length > 0 ? (
+          <ul className="mx-[var(--body-gutter)] mt-6 grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-x-5 gap-y-6 min-[1260px]:grid-cols-5 min-[1580px]:grid-cols-6">
+            {derivedAlbums.map((album) => (
+              <li key={album.id}>
+                <SquareCatalogCard item={album} />
+              </li>
+            ))}
+          </ul>
+        ) : (
+          emptyBlock(
+            'No Albums yet',
+            'Albums from your recently played and favorited songs will be collected here.',
+          )
+        ))}
+
+      {section === 'library-made-for-you' &&
+        (homeFeed && homeFeed.shelves.length > 0 ? (
+          <div>
+            {homeFeed.shelves.slice(0, 4).map((shelf, idx) => (
+              <CatalogShelfView
+                key={`mfy-${shelf.title}-${idx}`}
+                shelf={homeShelfToCatalog(shelf)}
+              />
+            ))}
+          </div>
+        ) : (
+          emptyBlock(
+            'Personalized mixes',
+            'Explore and play songs from Home or New to build your Made for You mixes.',
+          )
+        ))}
+
+      {section === 'library-playlists' && (
+        <ul className="mx-[var(--body-gutter)] mt-6 grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-x-5 gap-y-6 min-[1260px]:grid-cols-5">
+          <li>
+            <button
+              type="button"
+              onClick={() => setActiveSection('playlist-favorites')}
+              className="group flex w-full flex-col text-left"
+            >
+              <div className="artwork-stroke relative grid aspect-square w-full place-items-center overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[linear-gradient(145deg,#fa233b,#8b1130)] text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
+                <Heart size={46} className="fill-white/90 text-white" />
+              </div>
+              <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
+                Favorite Songs
+              </span>
+              <span className="truncate type-callout text-[var(--systemSecondary)]">
+                {favoriteTracks.length} {favoriteTracks.length === 1 ? 'song' : 'songs'}
+              </span>
+            </button>
+          </li>
+
+          <li>
+            <button
+              type="button"
+              onClick={() => setActiveSection('library-recent')}
+              className="group flex w-full flex-col text-left"
+            >
+              <div className="artwork-stroke relative grid aspect-square w-full place-items-center overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[linear-gradient(145deg,#3b82f6,#1e293b)] text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
+                <ListMusic size={46} />
+              </div>
+              <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
+                Recently Played
+              </span>
+              <span className="truncate type-callout text-[var(--systemSecondary)]">
+                {recentTracks.length} {recentTracks.length === 1 ? 'song' : 'songs'}
+              </span>
+            </button>
+          </li>
+        </ul>
+      )}
+    </div>
+  );
+}

@@ -57,9 +57,79 @@ export interface QueueTimeline {
   shuffleEnabled: boolean;
 }
 
+export type CatalogItemKind = 'song' | 'album' | 'artist' | 'playlist';
+
+export interface CatalogItem {
+  kind: CatalogItemKind;
+  id: string;
+  title: string;
+  subtitle: string;
+  artists: ArtistRef[];
+  albumId: string | null;
+  albumName: string | null;
+  thumbnailUrl: string | null;
+  durationMs: number | null;
+  isExplicit: boolean;
+}
+
+export interface CatalogShelf {
+  title: string;
+  layout: string;
+  items: CatalogItem[];
+}
+
+export interface AlbumDetail {
+  id: string;
+  title: string;
+  subtitle: string;
+  meta: string;
+  description: string | null;
+  thumbnailUrl: string | null;
+  artists: ArtistRef[];
+  isExplicit: boolean;
+  tracks: Track[];
+  moreShelves: CatalogShelf[];
+}
+
+export interface ArtistDetail {
+  id: string;
+  name: string;
+  description: string | null;
+  heroImage: string | null;
+  audience: string | null;
+  topSongs: Track[];
+  shelves: CatalogShelf[];
+}
+
+export interface SearchCatalogResult {
+  tracks: Track[];
+  albums: CatalogItem[];
+  artists: CatalogItem[];
+  playlists?: CatalogItem[];
+}
+
+export interface SearchSuggestionQuery {
+  text: string;
+  typed: string;
+  rest: string;
+}
+
+export interface SearchSuggestions {
+  queries: SearchSuggestionQuery[];
+  items: CatalogItem[];
+}
+
+export interface BrowseCategoryPage {
+  title: string;
+  shelves: CatalogShelf[];
+  tracks: Track[];
+}
+
 export interface HomeShelf {
   title: string;
   tracks: Track[];
+  items?: CatalogItem[];
+  layout?: string;
 }
 
 export interface HomeFeed {
@@ -263,11 +333,111 @@ export async function getMoodsAndGenres(): Promise<MoodCategoryGroup[]> {
   return invoke<MoodCategoryGroup[]>('get_moods_and_genres');
 }
 
+export async function getExploreFeed(): Promise<CatalogShelf[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<CatalogShelf[]>('get_explore_feed');
+}
+
+export async function getBrowseCategory(
+  browseId: string,
+  params?: string | null,
+  title?: string | null,
+): Promise<BrowseCategoryPage> {
+  if (!isTauriRuntime()) {
+    return { title: title ?? 'Browse', shelves: [], tracks: [] };
+  }
+  return invoke<BrowseCategoryPage>('get_browse_category', {
+    browseId,
+    params: params ?? null,
+    title: title ?? null,
+  });
+}
+
+export async function getSearchSuggestions(query: string): Promise<SearchSuggestions> {
+  if (!isTauriRuntime() || !query.trim()) {
+    return { queries: [], items: [] };
+  }
+  return invoke<SearchSuggestions>('get_search_suggestions', { query });
+}
+
 export async function searchTracks(query: string, filter: SearchFilter = 'songs'): Promise<Track[]> {
   if (!isTauriRuntime()) {
     return [];
   }
   return invoke<Track[]>('search_tracks', { query, filter });
+}
+
+export async function searchCatalog(
+  query: string,
+  filter: SearchFilter = 'all',
+): Promise<SearchCatalogResult> {
+  if (!isTauriRuntime()) {
+    return { tracks: [], albums: [], artists: [], playlists: [] };
+  }
+  return invoke<SearchCatalogResult>('search_catalog', { query, filter });
+}
+
+export async function getAlbumDetail(browseId: string): Promise<AlbumDetail> {
+  if (!isTauriRuntime()) {
+    return {
+      id: browseId,
+      title: 'Album Preview',
+      subtitle: 'Album',
+      meta: '',
+      description: null,
+      thumbnailUrl: null,
+      artists: [],
+      isExplicit: false,
+      tracks: [],
+      moreShelves: [],
+    };
+  }
+  return invoke<AlbumDetail>('get_album_detail', { browseId });
+}
+
+export async function getArtistDetail(browseId: string): Promise<ArtistDetail> {
+  if (!isTauriRuntime()) {
+    return {
+      id: browseId,
+      name: 'Artist Preview',
+      description: null,
+      heroImage: null,
+      audience: null,
+      topSongs: [],
+      shelves: [],
+    };
+  }
+  return invoke<ArtistDetail>('get_artist_detail', { browseId });
+}
+
+export async function playContext(
+  tracks: Track[],
+  startIndex: number,
+  shuffle = false,
+  sourceTitle?: string,
+  outputSupportsLossless = true,
+): Promise<AudioFormatInfo | null> {
+  if (!isTauriRuntime()) {
+    return {
+      codec: 'FLAC',
+      sampleRateHz: 96000,
+      bitDepth: 24,
+      bitrateKbps: 2800,
+      channels: 2,
+      sourceName: 'Browser Preview',
+      isLossless: true,
+      isHiRes: true,
+    };
+  }
+  return invoke<AudioFormatInfo | null>('play_context', {
+    tracks,
+    startIndex,
+    shuffle,
+    sourceTitle: sourceTitle ?? null,
+    outputSupportsLossless,
+  });
 }
 
 export async function getPlaybackState(): Promise<PlaybackState> {

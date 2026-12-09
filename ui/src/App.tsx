@@ -1,8 +1,13 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { AlertCircle, Library, ListMusic, X } from 'lucide-react';
+import { AlertCircle, X } from 'lucide-react';
 import { AddonManagerModal } from '@/components/AddonManagerModal';
+import { AlbumView } from '@/components/AlbumView';
+import { ArtistView } from '@/components/ArtistView';
+import { BrowseCategoryView } from '@/components/BrowseCategoryView';
 import { HomeView } from '@/components/HomeView';
+import { LibraryView } from '@/components/LibraryView';
+import { NewView } from '@/components/NewView';
 import { NowPlayingView } from '@/components/NowPlayingView';
 import { PlayerBar } from '@/components/PlayerBar';
 import { RightSidePanel } from '@/components/RightSidePanel';
@@ -11,6 +16,7 @@ import { SettingsView } from '@/components/SettingsView';
 import { Sidebar } from '@/components/Sidebar';
 import { StatsForNerdsPopover } from '@/components/StatsForNerdsPopover';
 import { TitleBar } from '@/components/TitleBar';
+import { TopSearchBar } from '@/components/TopSearchBar';
 import { useAppInfoQuery } from '@/hooks/useMusicQueries';
 import {
   isTauriRuntime,
@@ -21,49 +27,35 @@ import {
   listenQueueChanged,
   listenTrackChanged,
 } from '@/lib/tauri';
-import { applyThemeToDocument, usePlayerStore } from '@/stores/usePlayerStore';
+import { applyThemeToDocument, usePlayerStore, type NavSection } from '@/stores/usePlayerStore';
 
-function PlaceholderCollectionView({
-  title,
-  description,
-  icon: Icon,
-}: {
-  title: string;
-  description: string;
-  icon: typeof Library;
-}) {
-  const setActiveSection = usePlayerStore((s) => s.setActiveSection);
+function isLibraryNav(section: NavSection): boolean {
   return (
-    <div className="space-y-6">
-      <div className="border-b border-[var(--labelDivider)] pb-4">
-        <h1 className="text-[34px] leading-[40px] font-bold tracking-[-0.02em] text-[var(--systemPrimary)]">
-          {title}
-        </h1>
-      </div>
-      <div className="flex flex-col items-center justify-center rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] py-16 text-center">
-        <Icon className="mb-3 h-9 w-9 text-[var(--keyColor)] opacity-80" />
-        <div className="text-[16px] font-semibold text-[var(--systemPrimary)]">{title} Ready</div>
-        <p className="mt-1 max-w-md text-[13px] text-[var(--systemSecondary)]">{description}</p>
-        <button
-          type="button"
-          onClick={() => setActiveSection('search')}
-          className="mt-5 rounded-full bg-[var(--button-pill-bg)] px-5 py-2 text-[13px] font-semibold text-[var(--button-pill-color)] transition-transform active:scale-95"
-        >
-          Discover Music
-        </button>
-      </div>
-    </div>
+    section === 'library-recent' ||
+    section === 'library-artists' ||
+    section === 'library-albums' ||
+    section === 'library-songs' ||
+    section === 'library-made-for-you' ||
+    section === 'library-playlists' ||
+    section === 'playlist-favorites'
   );
 }
 
 export function App() {
   const activeSection = usePlayerStore((s) => s.activeSection);
-  const status = usePlayerStore((s) => s.playback.status);
+  const detailStack = usePlayerStore((s) => s.detailStack);
+  const currentDetail = detailStack[detailStack.length - 1] ?? null;
   const theme = usePlayerStore((s) => s.theme);
   const playbackError = usePlayerStore((s) => s.playbackError);
   const clearPlaybackError = usePlayerStore((s) => s.clearPlaybackError);
+  const mainRef = useRef<HTMLElement>(null);
 
   const { data: appInfo } = useAppInfoQuery();
+
+  // Scroll content area to top when switching sections or opening detail pages
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }, [activeSection, currentDetail?.kind, currentDetail?.browseId]);
 
   // Apply theme & listen to system theme changes
   useEffect(() => {
@@ -112,19 +104,7 @@ export function App() {
     };
   }, []);
 
-  // Smooth local progress steering loop while playing
-  useEffect(() => {
-    if (status !== 'playing') return;
-    let rafId = 0;
-    const step = (now: number) => {
-      usePlayerStore.getState().tickSteeredProgress(now);
-      rafId = window.requestAnimationFrame(step);
-    };
-    rafId = window.requestAnimationFrame(step);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [status]);
-
-  // Desktop keyboard shortcuts (Space, Ctrl+Arrows, Ctrl+F / '/', Escape)
+  // Desktop keyboard shortcuts (Space, Ctrl+Arrows, Ctrl+F / '/', Alt+Left, Escape)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -145,15 +125,22 @@ export function App() {
           store.setNowPlayingOpen(false);
         } else if (store.sidePanel) {
           store.setSidePanel(null);
+        } else if (store.detailStack.length > 0) {
+          store.goBackDetail();
         }
+        return;
+      }
+
+      if (e.altKey && e.key === 'ArrowLeft' && store.detailStack.length > 0) {
+        e.preventDefault();
+        store.goBackDetail();
         return;
       }
 
       if ((e.ctrlKey && e.key.toLowerCase() === 'f') || (!inInput && e.key === '/')) {
         e.preventDefault();
         store.setNowPlayingOpen(false);
-        store.setActiveSection('search');
-        window.setTimeout(() => window.dispatchEvent(new Event('bitchord:focus-search')), 30);
+        window.dispatchEvent(new Event('bitchord:focus-search'));
         return;
       }
 
@@ -186,56 +173,79 @@ export function App() {
 
   return (
     <div className="flex h-full w-full flex-col bg-[var(--pageBG)] text-[var(--systemPrimary)]">
+      {/* Preserved Custom Windows 11 TitleBar (36px) */}
       <TitleBar />
 
-      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      {/* Main Frame matching upstream AppShell.tsx: glass Sidebar + full-bleed scrolling page + RightSidePanel + Floating PlayerBar */}
+      <div className="relative min-h-0 flex-1 overflow-hidden bg-[var(--pageBG)]">
         <Sidebar addonCount={appInfo?.installedAddons ?? 0} />
 
         <main
-          className={`relative min-w-0 flex-1 overflow-y-auto px-[var(--body-gutter)] pb-28 ${
-            activeSection === 'search' ? 'pt-0' : 'pt-7'
-          }`}
+          ref={mainRef}
+          id="scrollable-page"
+          className="absolute inset-0 overflow-x-hidden overflow-y-auto overscroll-contain pl-[var(--web-navigation-width)]"
         >
-          {playbackError && (
-            <div className="mb-5 flex items-center justify-between rounded-[10px] border border-[var(--systemRed)]/35 bg-[var(--systemRed)]/10 px-4 py-2.5 text-[13px]">
-              <div className="flex items-center gap-2">
-                <AlertCircle className="h-4 w-4 shrink-0 text-[var(--systemRed)]" />
-                <span>{playbackError}</span>
-              </div>
-              <button
-                type="button"
-                onClick={clearPlaybackError}
-                aria-label="Dismiss error"
-                className="rounded p-1 hover:bg-white/10"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          )}
+          {/* Permanent Global Top Search Bar with frosted-glass autocomplete dropdown */}
+          <TopSearchBar />
 
-          {activeSection === 'home' && <HomeView />}
-          {activeSection === 'search' && <SearchView />}
-          {activeSection === 'library' && (
-            <PlaceholderCollectionView
-              title="Library"
-              description="Saved tracks, albums, and playback history persisted locally in SQLite will appear here."
-              icon={Library}
-            />
-          )}
-          {activeSection === 'playlists' && (
-            <PlaceholderCollectionView
-              title="Playlists"
-              description="Create and organize local playlists or import YouTube Music playlists."
-              icon={ListMusic}
-            />
-          )}
-          {activeSection === 'settings' && <SettingsView />}
+          <div className="min-h-full pb-[calc(var(--player-pill-height)+var(--player-bottom-offset)+44px)]">
+            {playbackError && (
+              <div className="mx-[var(--body-gutter)] mt-3 mb-2 flex items-center justify-between rounded-[10px] border border-[var(--systemRed)]/35 bg-[var(--systemRed)]/10 px-4 py-2.5 type-body">
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-[var(--systemRed)]" />
+                  <span>{playbackError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={clearPlaybackError}
+                  aria-label="Dismiss error"
+                  className="rounded p-1 hover:bg-white/10"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            {currentDetail ? (
+              currentDetail.kind === 'album' ? (
+                <AlbumView
+                  key={`album-${currentDetail.browseId}`}
+                  browseId={currentDetail.browseId}
+                  initialTitle={currentDetail.title}
+                  initialThumbnail={currentDetail.thumbnailUrl}
+                />
+              ) : currentDetail.kind === 'artist' ? (
+                <ArtistView
+                  key={`artist-${currentDetail.browseId}`}
+                  browseId={currentDetail.browseId}
+                  initialName={currentDetail.name}
+                  initialThumbnail={currentDetail.thumbnailUrl}
+                />
+              ) : (
+                <BrowseCategoryView
+                  key={`browse-${currentDetail.browseId}-${currentDetail.params ?? ''}`}
+                  browseId={currentDetail.browseId}
+                  params={currentDetail.params}
+                  initialTitle={currentDetail.title}
+                />
+              )
+            ) : (
+              <>
+                {activeSection === 'home' && <HomeView />}
+                {activeSection === 'new' && <NewView />}
+                {activeSection === 'search' && <SearchView />}
+                {isLibraryNav(activeSection) && <LibraryView section={activeSection} />}
+                {activeSection === 'settings' && <SettingsView />}
+              </>
+            )}
+          </div>
         </main>
 
         <RightSidePanel />
         <PlayerBar />
       </div>
 
+      {/* Preserved Full-Screen Now Playing, Add-on Manager Modal, and Stats for Nerds Popover */}
       <NowPlayingView />
       <AddonManagerModal />
       <StatsForNerdsPopover />

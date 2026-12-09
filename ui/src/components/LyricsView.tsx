@@ -1,16 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Mic2, Sparkles } from 'lucide-react';
 import { useTrackLyricsQuery } from '@/hooks/useMusicQueries';
 import type { LyricLine } from '@/lib/tauri';
-import { usePlayerStore } from '@/stores/usePlayerStore';
+import {
+  getLivePositionMs,
+  subscribePlaybackClock,
+  usePlayerStore,
+} from '@/stores/usePlayerStore';
 
 interface LyricsViewProps {
   /** Compact mode for the 300px right side panel; full mode for Full-Screen Now Playing. */
   variant?: 'panel' | 'fullscreen';
 }
 
-const DISTANCE_OPACITY = [1.0, 0.8, 0.7, 0.58, 0.46];
-const DISTANCE_BLUR = [0, 1, 1, 1.7, 2.4];
+const DISTANCE_OPACITY = [1.0, 0.72, 0.56, 0.44, 0.34];
 
 function findActiveLineIndex(lines: LyricLine[], positionMs: number): number {
   let active = -1;
@@ -25,10 +28,43 @@ function findActiveLineIndex(lines: LyricLine[], positionMs: number): number {
   return active;
 }
 
-export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
+function findActiveWordIndex(line: LyricLine | undefined, positionMs: number): number {
+  if (!line || line.syllables.length === 0) return -1;
+  let active = -1;
+  for (let i = 0; i < line.syllables.length; i++) {
+    const syl = line.syllables[i];
+    if (positionMs >= syl.startMs) {
+      active = i;
+    } else {
+      break;
+    }
+  }
+  return active;
+}
+
+function isInterludeActive(lines: LyricLine[], activeLineIndex: number, positionMs: number): boolean {
+  if (activeLineIndex < 0) return false;
+  const cur = lines[activeLineIndex];
+  const next = lines[activeLineIndex + 1];
+  if (!cur?.endMs || !next?.startMs) return false;
+  return positionMs > cur.endMs + 400 && next.startMs - positionMs > 1200;
+}
+
+interface LyricSyncState {
+  activeLineIndex: number;
+  activeWordIndex: number;
+  showInterlude: boolean;
+}
+
+const INITIAL_SYNC: LyricSyncState = {
+  activeLineIndex: -1,
+  activeWordIndex: -1,
+  showInterlude: false,
+};
+
+export const LyricsView = memo(function LyricsView({ variant = 'panel' }: LyricsViewProps) {
   const track = usePlayerStore((s) => s.playback.currentTrack);
   const status = usePlayerStore((s) => s.playback.status);
-  const positionMs = usePlayerStore((s) => s.displayPositionMs);
   const seek = usePlayerStore((s) => s.seek);
 
   const { data: doc, isLoading } = useTrackLyricsQuery(track);
@@ -39,30 +75,91 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
   const isAutoScrollingRef = useRef(false);
 
   const [manualScrollActive, setManualScrollActive] = useState(false);
+  const [syncState, setSyncState] = useState<LyricSyncState>(INITIAL_SYNC);
 
   const lines = doc?.lines ?? [];
-  const isSynced = doc?.syncType === 'wordSynced' || doc?.syncType === 'lineSynced';
-  // Slight +80ms visual lead while playing compensates for WASAPI output buffer latency.
-  const lyricClockMs = status === 'playing' ? positionMs + 80 : positionMs;
+  const isWordSynced = doc?.syncType === 'wordSynced';
+  const isSynced = isWordSynced || doc?.syncType === 'lineSynced';
 
-  const activeIndex = useMemo(() => {
-    if (!isSynced || lines.length === 0 || status === 'stopped') return -1;
-    return findActiveLineIndex(lines, lyricClockMs);
-  }, [isSynced, lines, lyricClockMs, status]);
+  // Only update React state when activeLineIndex, activeWordIndex, or interlude changes.
+  useEffect(() => {
+    if (!isSynced || lines.length === 0 || status === 'stopped') {
+      setSyncState((prev) =>
+        prev.activeLineIndex === -1 && prev.activeWordIndex === -1 && !prev.showInterlude
+          ? prev
+          : INITIAL_SYNC,
+      );
+      return;
+    }
 
-  // Interlude indicator when gap before next line is > 4 seconds and current line ended.
-  const showInterlude = useMemo(() => {
-    if (!isSynced || activeIndex < 0) return false;
-    const cur = lines[activeIndex];
-    const next = lines[activeIndex + 1];
-    if (!cur?.endMs || !next?.startMs) return false;
-    return lyricClockMs > cur.endMs + 400 && next.startMs - lyricClockMs > 1200;
-  }, [isSynced, activeIndex, lines, lyricClockMs]);
+    const evaluate = () => {
+      const posMs = getLivePositionMs();
+      const lyricClockMs = status === 'playing' ? posMs + 80 : posMs;
+      const nextLine = findActiveLineIndex(lines, lyricClockMs);
+      const nextWord =
+        isWordSynced && nextLine >= 0 ? findActiveWordIndex(lines[nextLine], lyricClockMs) : -1;
+      const nextInterlude = isInterludeActive(lines, nextLine, lyricClockMs);
+
+      setSyncState((prev) => {
+        if (
+          prev.activeLineIndex === nextLine &&
+          prev.activeWordIndex === nextWord &&
+          prev.showInterlude === nextInterlude
+        ) {
+          return prev;
+        }
+        return {
+          activeLineIndex: nextLine,
+          activeWordIndex: nextWord,
+          showInterlude: nextInterlude,
+        };
+      });
+    };
+
+    evaluate();
+    const unsubscribe = subscribePlaybackClock(evaluate);
+
+    // Low-frequency polling (50ms for word-sync, 120ms for line-sync), paused when hidden/paused.
+    let timerId: number | null = null;
+    const intervalMs = isWordSynced ? 50 : 120;
+
+    const stopTimer = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+
+    const startTimer = () => {
+      if (timerId !== null || status !== 'playing' || document.hidden) return;
+      timerId = window.setInterval(evaluate, intervalMs);
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        stopTimer();
+      } else {
+        evaluate();
+        startTimer();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    startTimer();
+
+    return () => {
+      stopTimer();
+      unsubscribe();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isSynced, isWordSynced, lines, status]);
+
+  const { activeLineIndex, activeWordIndex, showInterlude } = syncState;
 
   // Auto-scroll active line into center unless user manually scrolled.
   useEffect(() => {
-    if (manualScrollActive || activeIndex < 0) return;
-    const target = lineRefs.current[activeIndex];
+    if (manualScrollActive || activeLineIndex < 0) return;
+    const target = lineRefs.current[activeLineIndex];
     if (!target) return;
     isAutoScrollingRef.current = true;
     target.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -70,9 +167,8 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
       isAutoScrollingRef.current = false;
     }, 350);
     return () => window.clearTimeout(clear);
-  }, [activeIndex, manualScrollActive]);
+  }, [activeLineIndex, manualScrollActive]);
 
-  // Manual scroll handler with 600ms (active line visible) / 5000ms (scrolled away) resume.
   const handleManualScroll = () => {
     if (isAutoScrollingRef.current) return;
     setManualScrollActive(true);
@@ -80,13 +176,10 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
       window.clearTimeout(resumeTimerRef.current);
       resumeTimerRef.current = null;
     }
-    if (status !== 'playing') {
-      // Keep manual scroll position while paused.
-      return;
-    }
+    if (status !== 'playing') return;
 
     const container = containerRef.current;
-    const activeEl = activeIndex >= 0 ? lineRefs.current[activeIndex] : null;
+    const activeEl = activeLineIndex >= 0 ? lineRefs.current[activeLineIndex] : null;
     let activeInViewport = false;
     if (container && activeEl) {
       const cRect = container.getBoundingClientRect();
@@ -160,8 +253,8 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
       >
         <div className={isFullscreen ? 'space-y-6' : 'space-y-4'}>
           {lines.map((line, idx) => {
-            const isActive = idx === activeIndex;
-            const distance = activeIndex >= 0 ? Math.min(4, Math.abs(idx - activeIndex)) : 0;
+            const isActive = idx === activeLineIndex;
+            const distance = activeLineIndex >= 0 ? Math.min(4, Math.abs(idx - activeLineIndex)) : 0;
             const opacity = !isSynced
               ? 0.9
               : manualScrollActive
@@ -169,8 +262,6 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
                 : isActive
                   ? 1
                   : DISTANCE_OPACITY[distance];
-            const blurPx =
-              !isSynced || manualScrollActive || isActive ? 0 : DISTANCE_BLUR[distance];
 
             const isRightDuet = line.agent === 'v2' || line.agent === 'v2000';
             const fontSizeClass = isFullscreen
@@ -194,12 +285,11 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
                       seek(line.startMs);
                     }
                   }}
-                  className={`block w-full leading-[1.22] font-bold tracking-[-0.015em] transition-all duration-300 ${
+                  className={`block w-full leading-[1.22] font-bold tracking-[-0.015em] transition-[opacity,transform] duration-250 ${
                     isRightDuet ? 'text-right' : 'text-left'
                   } ${fontSizeClass} ${line.startMs != null ? 'cursor-pointer hover:opacity-100' : 'cursor-default'}`}
                   style={{
                     opacity,
-                    filter: blurPx > 0 ? `blur(${blurPx}px)` : 'none',
                     transform: isActive && isSynced ? 'scale(1.03)' : 'scale(1)',
                     transformOrigin: isRightDuet ? 'right center' : 'left center',
                     color: isFullscreen ? '#ffffff' : 'var(--systemPrimary)',
@@ -208,25 +298,17 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
                   {line.syllables.length > 0 && isSynced ? (
                     <span>
                       {line.syllables.map((syl, sIdx) => {
-                        const span = Math.max(1, syl.endMs - syl.startMs);
-                        const progress =
-                          lyricClockMs <= syl.startMs
-                            ? 0
-                            : lyricClockMs >= syl.endMs
-                              ? 1
-                              : (lyricClockMs - syl.startMs) / span;
-                        const isSinging = progress > 0 && progress < 1;
+                        const isPast = isActive
+                          ? sIdx < activeWordIndex
+                          : activeLineIndex >= 0 && idx < activeLineIndex;
+                        const isSinging = isActive && sIdx === activeWordIndex;
                         return (
                           <span
                             key={sIdx}
-                            className="inline-block whitespace-pre-wrap transition-transform duration-150"
+                            className="inline-block whitespace-pre-wrap transition-[opacity,transform] duration-150"
                             style={{
-                              opacity: progress >= 1 ? 1 : progress > 0 ? 0.55 + progress * 0.45 : 0.45,
-                              transform: isSinging ? 'translateY(-2px)' : 'translateY(0)',
-                              textShadow:
-                                isSinging && span > 450
-                                  ? '0 0 18px rgba(255,255,255,0.45)'
-                                  : 'none',
+                              opacity: isPast || isSinging ? 1 : 0.45,
+                              transform: isSinging ? 'translateY(-1.5px)' : 'translateY(0)',
                             }}
                           >
                             {syl.text}
@@ -252,9 +334,9 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
         </div>
       </div>
 
-      {/* Floating Provider Pill */}
+      {/* Provider Pill: semi-transparent without backdrop-filter */}
       <div className="pointer-events-none absolute right-3 bottom-3 flex items-center gap-1.5">
-        <span className="liquid-glass-thin pointer-events-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-semibold text-white/80">
+        <span className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/50 px-2.5 py-1 text-[10px] font-semibold text-white/85">
           <Sparkles className="h-3 w-3 text-[var(--keyColor)]" />
           <span>{doc.provider}</span>
           <span className="opacity-60">·</span>
@@ -263,4 +345,4 @@ export function LyricsView({ variant = 'panel' }: LyricsViewProps) {
       </div>
     </div>
   );
-}
+});

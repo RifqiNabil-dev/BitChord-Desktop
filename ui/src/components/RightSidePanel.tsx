@@ -1,4 +1,5 @@
-import { Disc3, ListOrdered, Mic2, Trash2, X } from 'lucide-react';
+import { memo } from 'react';
+import { Disc3, Infinity as InfinityIcon, X } from 'lucide-react';
 import { LyricsView } from '@/components/LyricsView';
 import { sizedArtwork } from '@/lib/artwork';
 import { formatTimeMs, type QueueTier, type Track } from '@/lib/tauri';
@@ -9,7 +10,7 @@ interface IndexedTrack {
   index: number;
 }
 
-export function QueueListView({ compact = false }: { compact?: boolean }) {
+export const QueueListView = memo(function QueueListView({ compact = false }: { compact?: boolean }) {
   const queue = usePlayerStore((s) => s.queue);
   const jumpToQueue = usePlayerStore((s) => s.jumpToQueue);
   const removeFromQueue = usePlayerStore((s) => s.removeFromQueue);
@@ -25,188 +26,180 @@ export function QueueListView({ compact = false }: { compact?: boolean }) {
   const userQueue = byTier('USER_QUEUE');
   const contextQueue = byTier('CONTEXT');
   const autoplayQueue = byTier('AUTOPLAY');
+  const playingFrom = currentTrack?.playbackSource ?? null;
 
   const renderRow = ({ track, index }: IndexedTrack) => (
-    <div
+    <li
       key={track.queueEntryId ?? `${track.videoId}-${index}`}
       onClick={() => jumpToQueue(index)}
-      className="group flex cursor-pointer items-center gap-2.5 rounded-[7px] px-2 py-1.5 transition-colors hover:bg-[var(--tracklistHoverColor)]"
+      className="group/row relative grid h-[55px] cursor-pointer grid-cols-[40px_minmax(0,1fr)_40px] items-center gap-x-3 rounded-[6px] px-2.5 [contain:layout_style] hover:bg-[var(--systemQuinary)]"
     >
-      <div className="h-9 w-9 shrink-0 overflow-hidden rounded-[5px] bg-[var(--systemQuaternary)]">
-        {track.thumbnailUrl ? (
-          <img
-            src={sizedArtwork(track.thumbnailUrl, 60) ?? track.thumbnailUrl}
-            alt={track.title}
-            referrerPolicy="no-referrer"
-            className="h-full w-full object-cover"
-          />
-        ) : (
-          <div className="flex h-full w-full items-center justify-center">
-            <Disc3 className="h-4 w-4 text-[var(--systemTertiary)]" />
-          </div>
+      <div className="relative size-10">
+        <div className="artwork-stroke relative size-10 overflow-hidden rounded-[5px] bg-[var(--genericJoeColor)]">
+          {track.thumbnailUrl ? (
+            <img
+              src={sizedArtwork(track.thumbnailUrl, 60) ?? track.thumbnailUrl}
+              alt={track.title}
+              referrerPolicy="no-referrer"
+              className="size-full object-cover"
+            />
+          ) : (
+            <div className="grid size-full place-items-center text-[var(--systemTertiary)]">
+              <Disc3 size={16} />
+            </div>
+          )}
+        </div>
+        {track.queueEntryId && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              removeFromQueue(track.queueEntryId!);
+            }}
+            aria-label={`Remove ${track.title}`}
+            className="absolute -top-1.5 -left-1.5 hidden size-[22px] place-items-center rounded-full bg-[var(--opaqueShelfBG)] text-[var(--systemPrimary)] shadow-[0_1px_3px_#0006] group-hover/row:grid"
+          >
+            <X size={12} strokeWidth={3} />
+          </button>
         )}
       </div>
 
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-[13px] font-semibold text-[var(--systemPrimary)]">
-          {track.title}
-        </div>
-        <div className="truncate text-[11px] text-[var(--systemSecondary)]">{track.artist}</div>
+      <div className="flex min-w-0 flex-col text-start">
+        <span className="truncate type-body text-[var(--systemPrimary)]">{track.title}</span>
+        <span className="truncate type-body text-[var(--systemSecondary)]">{track.artist}</span>
       </div>
 
-      {track.queueEntryId ? (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            removeFromQueue(track.queueEntryId!);
-          }}
-          aria-label={`Remove ${track.title} from queue`}
-          className="rounded p-1 text-[var(--systemTertiary)] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-white/10 hover:text-[var(--systemRed)]"
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </button>
-      ) : (
-        <span className="tabular-nums text-[11px] text-[var(--systemTertiary)]">
-          {track.durationMs ? formatTimeMs(track.durationMs) : ''}
-        </span>
-      )}
-    </div>
+      <span className="justify-self-end type-body tabular-nums text-[var(--systemSecondary)]">
+        {track.durationMs ? formatTimeMs(track.durationMs) : ''}
+      </span>
+    </li>
   );
 
   return (
-    <div className={`no-scrollbar h-full overflow-y-auto ${compact ? 'px-3 py-3' : 'px-5 py-4'} space-y-5`}>
-      {/* Now Playing */}
-      {currentTrack && (
-        <section className="space-y-1.5">
-          <div className="px-2 text-[11px] font-semibold tracking-wider text-[var(--systemTertiary)] uppercase">
-            Now Playing
+    <div className="flex h-full flex-col">
+      {!compact && (
+        <div className="flex items-center gap-2 px-5 pt-5 pb-3">
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <h3 className="type-title-2-emphasized">Up Next</h3>
+            {playingFrom && (
+              <p className="truncate type-callout text-[var(--systemSecondary)]">
+                Playing from {playingFrom}
+              </p>
+            )}
           </div>
-          <div className="flex items-center gap-2.5 rounded-[8px] bg-[var(--navSidebarSelectedState)] px-2 py-2">
-            <div className="h-10 w-10 shrink-0 overflow-hidden rounded-[5px] bg-[var(--systemQuaternary)]">
-              {currentTrack.thumbnailUrl ? (
-                <img
-                  src={sizedArtwork(currentTrack.thumbnailUrl, 60) ?? currentTrack.thumbnailUrl}
-                  alt={currentTrack.title}
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full object-cover"
-                />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center">
-                  <Disc3 className="h-4 w-4 text-[var(--keyColor)]" />
-                </div>
-              )}
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-[13px] font-semibold text-[var(--keyColor)]">
-                {currentTrack.title}
-              </div>
-              <div className="truncate text-[11px] text-[var(--systemSecondary)]">
-                {currentTrack.artist}
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* Tier 1: User Queue */}
-      {userQueue.length > 0 && (
-        <section className="space-y-1">
-          <div className="flex items-center justify-between px-2">
-            <span className="text-[11px] font-semibold tracking-wider text-[var(--systemTertiary)] uppercase">
-              Up Next · User Queue ({userQueue.length})
-            </span>
+          {userQueue.length > 0 && (
             <button
               type="button"
               onClick={clearManualQueue}
-              className="text-[12px] font-semibold text-[var(--keyColor)] hover:underline"
+              className="type-title-3 text-[var(--keyColor)] hover:underline"
             >
               Clear
             </button>
-          </div>
-          <div className="space-y-0.5">{userQueue.map(renderRow)}</div>
-        </section>
+          )}
+        </div>
       )}
 
-      {/* Tier 2: Context */}
-      {contextQueue.length > 0 && (
-        <section className="space-y-1">
-          <div className="px-2 text-[11px] font-semibold tracking-wider text-[var(--systemTertiary)] uppercase">
-            Playing From Context ({contextQueue.length})
-          </div>
-          <div className="space-y-0.5">{contextQueue.map(renderRow)}</div>
-        </section>
-      )}
+      {upcoming.length === 0 ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 pb-20 text-center type-callout text-[var(--systemSecondary)]">
+          <p className="type-callout-emphasized text-[var(--systemPrimary)]">Nothing in Up Next</p>
+          <p>Songs you play next or add to queue appear here.</p>
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2.5 pb-[120px]">
+          {userQueue.length > 0 && (
+            <div className="mb-3">
+              {compact && (
+                <div className="mx-2.5 mb-1 flex items-center justify-between">
+                  <span className="type-callout-emphasized text-[var(--systemSecondary)]">
+                    User Queue
+                  </span>
+                  <button
+                    type="button"
+                    onClick={clearManualQueue}
+                    className="type-callout-emphasized text-[var(--keyColor)] hover:underline"
+                  >
+                    Clear
+                  </button>
+                </div>
+              )}
+              <ol className="flex flex-col">{userQueue.map(renderRow)}</ol>
+            </div>
+          )}
 
-      {/* Tier 3: Autoplay */}
-      {autoplayQueue.length > 0 && (
-        <section className="space-y-1">
-          <div className="px-2 text-[11px] font-semibold tracking-wider text-[var(--systemTertiary)] uppercase">
-            Autoplay Radio ({autoplayQueue.length})
-          </div>
-          <div className="space-y-0.5">{autoplayQueue.map(renderRow)}</div>
-        </section>
-      )}
+          {contextQueue.length > 0 && (
+            <div className="mb-3">
+              {userQueue.length > 0 && (
+                <h4 className="mx-2.5 mt-3 mb-1 type-callout-emphasized text-[var(--systemSecondary)]">
+                  {playingFrom ? `Continue from ${playingFrom}` : 'Continue Playing'}
+                </h4>
+              )}
+              <ol className="flex flex-col">{contextQueue.map(renderRow)}</ol>
+            </div>
+          )}
 
-      {!currentTrack && upcoming.length === 0 && (
-        <div className="flex flex-col items-center justify-center py-16 text-center text-[var(--systemTertiary)]">
-          <ListOrdered className="mb-3 h-8 w-8 opacity-50" />
-          <div className="text-[14px] font-semibold text-[var(--systemSecondary)]">Queue is Empty</div>
-          <div className="mt-1 text-[12px]">
-            Use Play Next or Add to Queue on any track to build your 3-tier timeline.
-          </div>
+          {autoplayQueue.length > 0 && (
+            <div className="mt-4">
+              <h4 className="mx-2.5 mb-0.5 flex items-center gap-1.5 type-callout-emphasized text-[var(--systemPrimary)]">
+                <InfinityIcon size={14} strokeWidth={2.4} /> AutoPlay
+              </h4>
+              <p className="mx-2.5 mb-2 type-callout text-[var(--systemSecondary)]">
+                Similar music, from YouTube Music&rsquo;s radio.
+              </p>
+              <ol className="flex flex-col">{autoplayQueue.map(renderRow)}</ol>
+            </div>
+          )}
         </div>
       )}
     </div>
   );
-}
+});
 
-export function RightSidePanel() {
+export const RightSidePanel = memo(function RightSidePanel() {
   const sidePanel = usePlayerStore((s) => s.sidePanel);
   const setSidePanel = usePlayerStore((s) => s.setSidePanel);
+  const clearManualQueue = usePlayerStore((s) => s.clearManualQueue);
+  const playingFrom = usePlayerStore((s) => s.playback.currentTrack?.playbackSource ?? null);
+  const hasUserQueue = usePlayerStore((s) => {
+    const cur = s.queue.currentIndex ?? -1;
+    return s.queue.tracks.some((t, idx) => idx > cur && t.queueTier === 'USER_QUEUE');
+  });
 
   if (!sidePanel) return null;
 
   return (
     <aside
-      className="glass-surface z-20 flex w-[var(--sidepanel-width)] shrink-0 flex-col border-y-0 border-r-0"
-      aria-label={sidePanel === 'lyrics' ? 'Lyrics panel' : 'Up Next queue panel'}
+      aria-label={sidePanel === 'queue' ? 'Up Next' : 'Lyrics'}
+      className="glass-material shadow-glass animate-slide-in absolute inset-y-0 right-0 z-30 flex w-[var(--side-panel-width)] flex-col border-l border-[var(--labelDivider)] will-change-transform [contain:layout_style]"
     >
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--labelDivider)] px-3">
-        <div className="flex items-center gap-1 rounded-full bg-[var(--systemQuinary)] p-0.5">
-          <button
-            type="button"
-            onClick={() => setSidePanel('lyrics')}
-            className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-semibold transition-colors ${
-              sidePanel === 'lyrics'
-                ? 'bg-[var(--navSidebarSelectedState)] text-[var(--systemPrimary)]'
-                : 'text-[var(--systemSecondary)] hover:text-[var(--systemPrimary)]'
-            }`}
-          >
-            <Mic2 className="h-3.5 w-3.5" />
-            <span>Lyrics</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSidePanel('queue')}
-            className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-semibold transition-colors ${
-              sidePanel === 'queue'
-                ? 'bg-[var(--navSidebarSelectedState)] text-[var(--systemPrimary)]'
-                : 'text-[var(--systemSecondary)] hover:text-[var(--systemPrimary)]'
-            }`}
-          >
-            <ListOrdered className="h-3.5 w-3.5" />
-            <span>Up Next</span>
-          </button>
+      <div className="flex shrink-0 items-center justify-between gap-2 px-5 pt-5 pb-3">
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <h3 className="type-title-2-emphasized text-[var(--systemPrimary)]">
+            {sidePanel === 'queue' ? 'Up Next' : 'Lyrics'}
+          </h3>
+          {sidePanel === 'queue' && playingFrom && (
+            <p className="truncate type-callout text-[var(--systemSecondary)]">
+              Playing from {playingFrom}
+            </p>
+          )}
         </div>
+
+        {sidePanel === 'queue' && hasUserQueue && (
+          <button
+            type="button"
+            onClick={clearManualQueue}
+            className="mr-1 type-title-3 text-[var(--keyColor)] hover:underline"
+          >
+            Clear
+          </button>
+        )}
 
         <button
           type="button"
           onClick={() => setSidePanel(null)}
-          aria-label="Close side panel"
-          className="rounded-full p-1.5 text-[var(--systemSecondary)] hover:bg-white/10 hover:text-[var(--systemPrimary)]"
+          aria-label="Close panel"
+          className="grid size-8 flex-none place-items-center rounded-full bg-[var(--systemQuinary)] text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)]"
         >
-          <X className="h-4 w-4" />
+          <X size={15} strokeWidth={2.2} />
         </button>
       </div>
 
@@ -215,4 +208,4 @@ export function RightSidePanel() {
       </div>
     </aside>
   );
-}
+});
