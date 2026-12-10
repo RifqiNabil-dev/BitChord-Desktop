@@ -43,8 +43,9 @@ const controlBtn =
   'inline-flex items-center justify-center rounded-[6px] leading-none transition-colors disabled:opacity-40';
 const toggleBtn = `${controlBtn} size-7 text-[var(--systemSecondary)] hover:text-[var(--systemPrimary)] aria-pressed:bg-[var(--systemQuinary)] aria-pressed:text-[var(--systemPrimary)]`;
 const transportBtn = `${controlBtn} size-7 text-[var(--systemPrimary)]`;
-const actionBtn =
-  'inline-flex h-7 w-6 items-center justify-center rounded-[6px] leading-none text-[var(--systemSecondary)] transition-colors hover:text-[var(--systemPrimary)] aria-pressed:bg-[var(--systemQuinary)] aria-pressed:text-[var(--systemPrimary)]';
+const actionBtnBase =
+  'h-7 w-6 items-center justify-center rounded-[6px] leading-none text-[var(--systemSecondary)] transition-colors hover:text-[var(--systemPrimary)] aria-pressed:bg-[var(--systemQuinary)] aria-pressed:text-[var(--systemPrimary)]';
+const actionBtn = `inline-flex ${actionBtnBase}`;
 
 export function PlayerBar() {
   const { t } = useI18n();
@@ -251,9 +252,9 @@ export function PlayerBar() {
   return (
     <div
       data-panel-open={sidePanel !== null}
-      className="pointer-events-none absolute right-0 bottom-[var(--player-bottom-offset)] left-[var(--web-navigation-width)] z-30 flex justify-center px-5 duration-[var(--duration-panel)] ease-[var(--ease-out-panel)] min-[1280px]:transition-transform min-[1280px]:will-change-transform min-[1280px]:data-[panel-open=true]:-translate-x-[calc(var(--side-panel-width)/2)] max-[1279px]:transition-[padding-inline-end] max-[1279px]:data-[panel-open=true]:pe-[calc(var(--side-panel-width)+20px)]"
+      className="@container pointer-events-none absolute right-0 bottom-[var(--player-bottom-offset)] left-[var(--web-navigation-width)] z-30 flex justify-center px-5 duration-[var(--duration-panel)] ease-[var(--ease-out-panel)] min-[1280px]:transition-transform min-[1280px]:will-change-transform min-[1280px]:data-[panel-open=true]:-translate-x-[calc(var(--side-panel-width)/2)] max-[1279px]:transition-[padding-inline-end] max-[1279px]:data-[panel-open=true]:pe-[calc(var(--side-panel-width)+20px)]"
     >
-      <div className="relative h-[var(--player-pill-height)] w-[min(668px,100%)] rounded-full">
+      <div className="relative h-[var(--player-pill-height)] w-fit min-w-[min(520px,100%)] max-w-[min(668px,100%)] rounded-full">
         <div
           role="region"
           aria-label="Player"
@@ -275,13 +276,13 @@ export function PlayerBar() {
             transform: pressed ? 'scale(0.986)' : undefined,
             transition: 'transform 0.24s var(--spring-soft)',
           }}
-          className={`glass-pill group/pill pointer-events-auto relative size-full rounded-full px-4 ${
+          className={`glass-pill group/pill pointer-events-auto relative size-full rounded-full px-3 @[540px]:px-4 ${
             track ? 'cursor-pointer' : ''
           }`}
         >
-          <div className="grid size-full grid-cols-[184px_minmax(180px,427px)_minmax(57px,auto)] items-center">
+          <div className="grid size-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2">
             {/* Left: Apple Music Transport Controls */}
-            <div className="mr-2 flex h-full -translate-y-px items-center justify-between">
+            <div className="flex h-full shrink-0 -translate-y-px items-center gap-0.5 @[540px]:gap-3">
               <button
                 type="button"
                 className={`${controlBtn} pointer-events-auto relative size-7 ${
@@ -307,7 +308,7 @@ export function PlayerBar() {
                 )}
               </button>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-0.5 @[540px]:gap-1.5">
                 <button
                   type="button"
                   className={transportBtn}
@@ -366,7 +367,7 @@ export function PlayerBar() {
             </div>
 
             {/* Center: Upstream LCD (Artwork + Metadata + Dynamic Audio Quality Pill + Scrubber) */}
-            <div className="h-full min-w-0 px-3">
+            <div className="h-full min-w-0 overflow-hidden px-1 @[540px]:px-2">
               {!track ? (
                 <div className="grid h-full place-items-center text-[var(--systemTertiary)]">
                   <LogoMark size={26} />
@@ -432,7 +433,7 @@ export function PlayerBar() {
                             setStatsOpen(true);
                           }}
                           title="Audio Pipeline • Stats for Nerds"
-                          className={`tabular-nums shrink-0 rounded-full px-1.5 py-px text-[9.5px] leading-[13px] font-semibold transition-colors ${
+                          className={`hidden @[540px]:inline-flex items-center tabular-nums shrink-0 rounded-full px-1.5 py-px text-[9.5px] leading-[13px] font-semibold transition-colors ${
                             isHiRes
                               ? 'bg-[var(--keyColor)]/20 text-[var(--keyColor)] ring-1 ring-[var(--keyColor)]/35 hover:bg-[var(--keyColor)]/30'
                               : isLossless
@@ -511,13 +512,13 @@ export function PlayerBar() {
                 }
               }}
               onPointerLeave={scheduleCloseVolume}
-              className="relative flex h-full -translate-y-px items-center justify-end gap-[9px]"
+              className="relative flex h-full shrink-0 -translate-y-px items-center justify-end gap-1 @[540px]:gap-[9px]"
             >
               {/* Inline Volume Slider */}
               <div
                 data-volume-trigger
                 onPointerEnter={openVolume}
-                className={`group/volhit absolute top-1/2 right-[33px] -mt-4 flex h-8 w-24 items-center transition-[opacity,transform] duration-150 ${
+                className={`group/volhit absolute top-1/2 right-7 -mt-4 flex h-8 w-20 items-center transition-[opacity,transform] duration-150 @[460px]:w-24 @[540px]:right-[33px] ${
                   volumeOpen
                     ? 'pointer-events-auto translate-x-0 opacity-100'
                     : 'pointer-events-none translate-x-2 opacity-0'
@@ -560,7 +561,7 @@ export function PlayerBar() {
                     aria-label={isLiked ? t('playerRemoveLiked') : t('playerAddLiked')}
                     title={isLiked ? t('playerRemoveLiked') : t('playerAddLiked')}
                     aria-pressed={isLiked}
-                    className={`${actionBtn} ${fadeOnVolume} ${
+                    className={`hidden @[460px]:inline-flex ${actionBtnBase} ${fadeOnVolume} ${
                       isLiked ? 'text-[var(--keyColor)] hover:text-[var(--keyColor)]' : ''
                     }`}
                   >
