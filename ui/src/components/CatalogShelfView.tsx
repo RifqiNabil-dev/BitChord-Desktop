@@ -17,7 +17,7 @@ export function catalogItemToTrack(item: CatalogItem): Track {
     albumName: item.albumName,
     durationMs: item.durationMs,
     thumbnailUrl: item.thumbnailUrl,
-    isVideo: false,
+    isVideo: Boolean(item.isVideo),
     isExplicit: item.isExplicit,
     queueTier: 'CONTEXT',
     queueEntryId: null,
@@ -261,6 +261,110 @@ export function SquareCatalogCard({ item }: { item: CatalogItem }) {
   );
 }
 
+/** Widescreen 16:9 Music Video Lockup Card (plays audio-only with automatic ATV resolution). */
+export function VideoCatalogCard({
+  item,
+  onPlay,
+}: {
+  item: CatalogItem;
+  onPlay?: () => void;
+}) {
+  const { t } = useI18n();
+  const playTrackNow = usePlayerStore((s) => s.playTrackNow);
+  const queueEnd = usePlayerStore((s) => s.queueEnd);
+  const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
+  const isPlaying = usePlayerStore(
+    (s) => s.playback.status === 'playing' || s.playback.status === 'buffering',
+  );
+
+  const isCurrent = currentVideoId === item.id;
+  const triggerPlay = () => {
+    if (onPlay) {
+      onPlay();
+    } else {
+      playTrackNow(catalogItemToTrack(item));
+    }
+  };
+
+  return (
+    <div
+      className="group/card flex min-w-0 cursor-pointer flex-col [contain:layout_style]"
+      onClick={triggerPlay}
+    >
+      <div className="artwork-stroke relative aspect-video w-full overflow-hidden rounded-[var(--radius-artwork,var(--radius-artwork-medium))] bg-[var(--genericJoeColor)]">
+        {item.thumbnailUrl ? (
+          <img
+            src={item.thumbnailUrl}
+            alt={item.title}
+            referrerPolicy="no-referrer"
+            loading="lazy"
+            decoding="async"
+            className="size-full object-cover"
+          />
+        ) : (
+          <div className="grid size-full place-items-center text-[var(--systemTertiary)]">
+            <Disc3 size={36} />
+          </div>
+        )}
+
+        {isCurrent && (
+          <PlayingIndicator
+            playing={isPlaying}
+            className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 group-hover/card:invisible"
+          />
+        )}
+
+        <div className="pointer-events-none absolute inset-0 z-10 rounded-[inherit] bg-[var(--lockupHoverBGColor)] opacity-0 transition-opacity duration-100 ease-in group-hover/card:opacity-100" />
+
+        <button
+          type="button"
+          aria-label={`Play ${item.title}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            triggerPlay();
+          }}
+          className="absolute bottom-2.5 left-2.5 z-20 grid size-[30px] place-items-center rounded-full bg-black/65 text-white opacity-0 transition-[opacity,background-color] duration-100 ease-in group-hover/card:opacity-100 hover:bg-[var(--keyColorBG)]"
+        >
+          <PlayIcon size={16} />
+        </button>
+
+        <button
+          type="button"
+          aria-label={`${t('playerAddToQueue')} ${item.title}`}
+          title={t('playerAddToQueue')}
+          onClick={(e) => {
+            e.stopPropagation();
+            queueEnd(catalogItemToTrack(item));
+          }}
+          className="absolute top-2 right-2 z-20 grid size-7 place-items-center rounded-full bg-black/65 text-white opacity-0 transition-[opacity,background-color] duration-100 ease-in group-hover/card:opacity-100 hover:bg-[var(--keyColorBG)]"
+        >
+          <ListPlus size={14} />
+        </button>
+      </div>
+
+      <div className="mt-2 flex min-w-0 flex-col gap-px">
+        <div className="flex min-w-0 items-center type-callout">
+          <span
+            className={`truncate group-hover/card:underline ${
+              isCurrent ? 'text-[var(--keyColor)]' : 'text-[var(--systemPrimary)]'
+            }`}
+          >
+            {item.title}
+          </span>
+          {item.isExplicit && <ExplicitBadge />}
+        </div>
+        <div className="truncate type-callout text-[var(--systemSecondary)]">
+          {item.artists.some((a) => a.browseId) ? (
+            <ClickableArtists artists={item.artists} fallback={item.subtitle} />
+          ) : (
+            item.subtitle || item.artists.map((a) => a.name).join(', ')
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Circular Artist Lockup Card matching upstream CircleLockup */
 export function CircleArtistCard({ item }: { item: CatalogItem }) {
   const openArtist = usePlayerStore((s) => s.openArtist);
@@ -435,14 +539,17 @@ export function CatalogShelfView({
 
   const isCircle = shelf.layout === 'circle' || shelf.items.every((i) => i.kind === 'artist');
   const isTracks = shelf.layout === 'tracks' && shelf.items.every((i) => i.kind === 'song');
+  const isVideo = shelf.layout === 'video';
 
   const layoutVars = isCircle
     ? '[--rows:1] [--row-gap:24px] [--xs-width:118px] [--cols-s:6] [--cols-m:8] [--cols-l:10] [--cols-xl:10]'
     : isTracks
       ? '[--rows:4] [--row-gap:0px] [--xs-width:270px] [--cols-s:2] [--cols-m:3] [--cols-l:4] [--cols-xl:4]'
-      : '[--rows:1] [--row-gap:24px] [--xs-width:144px] [--cols-s:4] [--cols-m:5] [--cols-l:6] [--cols-xl:6]';
+      : isVideo
+        ? '[--rows:1] [--row-gap:24px] [--xs-width:240px] [--cols-s:3] [--cols-m:3] [--cols-l:4] [--cols-xl:5]'
+        : '[--rows:1] [--row-gap:24px] [--xs-width:144px] [--cols-s:4] [--cols-m:5] [--cols-l:6] [--cols-xl:6]';
 
-  const shelfTracks = isTracks ? shelf.items.map(catalogItemToTrack) : [];
+  const shelfTracks = isTracks || isVideo ? shelf.items.map(catalogItemToTrack) : [];
 
   return (
     <section
@@ -483,6 +590,11 @@ export function CatalogShelfView({
               ) : isTracks ? (
                 <TrackLockupRow
                   track={shelfTracks[idx]!}
+                  onPlay={() => playContextNow(shelfTracks, idx, { sourceTitle: shelf.title })}
+                />
+              ) : isVideo ? (
+                <VideoCatalogCard
+                  item={item}
                   onPlay={() => playContextNow(shelfTracks, idx, { sourceTitle: shelf.title })}
                 />
               ) : (

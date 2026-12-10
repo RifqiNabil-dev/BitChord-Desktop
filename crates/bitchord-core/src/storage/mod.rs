@@ -2317,9 +2317,13 @@ mod tests {
 
     #[test]
     fn test_ui_content_preferences_and_zoom_validation() {
+        assert!(UiContentPreferences::default().prefer_music_only);
+        let from_empty_json: UiContentPreferences = serde_json::from_str("{}").unwrap();
+        assert!(from_empty_json.prefer_music_only);
+
         let db = Database::open_in_memory().unwrap();
         let defaults = db.get_ui_content_preferences().unwrap();
-        assert!(!defaults.prefer_music_only);
+        assert!(defaults.prefer_music_only);
         assert!(!defaults.hide_recents);
         assert!(!defaults.hide_videos_from_home);
         assert!(!defaults.hide_top_picks);
@@ -2330,7 +2334,7 @@ mod tests {
 
         let updated = db
             .set_ui_content_preferences(&UiContentPreferences {
-                prefer_music_only: true,
+                prefer_music_only: false,
                 hide_recents: true,
                 hide_videos_from_home: true,
                 hide_top_picks: false,
@@ -2340,6 +2344,8 @@ mod tests {
                 app_language: "EN".to_string(),
             })
             .unwrap();
+        assert!(!updated.prefer_music_only);
+        assert!(!db.get_ui_content_preferences().unwrap().prefer_music_only);
         assert_eq!(updated.app_language, "en");
         assert_eq!(updated.ui_zoom_percent, 120);
         assert!(!updated.blur_unfocused_lyrics);

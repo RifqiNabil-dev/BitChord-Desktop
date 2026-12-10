@@ -1601,7 +1601,7 @@ fn default_app_language() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct UiContentPreferences {
     /// When enabled, prefer official audio-only tracks (ATV) over music videos on YouTube Music.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub prefer_music_only: bool,
     /// Hide the Recently Played / Listen Again shelf from the Home feed.
     #[serde(default)]
@@ -1629,7 +1629,7 @@ pub struct UiContentPreferences {
 impl Default for UiContentPreferences {
     fn default() -> Self {
         Self {
-            prefer_music_only: false,
+            prefer_music_only: true,
             hide_recents: false,
             hide_videos_from_home: false,
             hide_top_picks: false,

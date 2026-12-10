@@ -1014,7 +1014,7 @@ impl PlayerEngine {
                 .db
                 .get_ui_content_preferences()
                 .map(|p| p.prefer_music_only)
-                .unwrap_or(false)
+                .unwrap_or(true)
         {
             if let Ok(Some(atv_track)) = self.innertube.resolve_official_audio_track(&track).await {
                 if self.play_request_gen.load(Ordering::Acquire) != req_gen {

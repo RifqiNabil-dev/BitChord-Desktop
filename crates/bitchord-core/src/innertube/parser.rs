@@ -27,6 +27,8 @@ pub struct CatalogItem {
     pub thumbnail_url: Option<String>,
     pub duration_ms: Option<u64>,
     pub is_explicit: bool,
+    #[serde(default)]
+    pub is_video: bool,
 }
 
 /// A titled shelf of catalog items (used on Artist pages, Album "More By", etc.).
@@ -588,6 +590,7 @@ fn track_to_catalog_item(t: &Track) -> CatalogItem {
         thumbnail_url: t.thumbnail_url.clone(),
         duration_ms: t.duration_ms,
         is_explicit: t.is_explicit.unwrap_or(false),
+        is_video: t.is_video,
     }
 }
 
@@ -689,6 +692,7 @@ pub fn parse_two_row_catalog_item(item: &Value) -> Option<CatalogItem> {
         thumbnail_url,
         duration_ms: None,
         is_explicit: has_explicit_badge(item).unwrap_or(false),
+        is_video: false,
     })
 }
 
@@ -763,6 +767,7 @@ pub fn parse_responsive_catalog_item(item: &Value) -> Option<CatalogItem> {
         thumbnail_url,
         duration_ms: None,
         is_explicit: has_explicit_badge(item).unwrap_or(false),
+        is_video: false,
     })
 }
 
@@ -1219,6 +1224,7 @@ pub fn parse_search_catalog(root: &Value) -> SearchCatalogResult {
                                     .and_then(extract_best_thumbnail),
                                 duration_ms: None,
                                 is_explicit: has_explicit_badge(card).unwrap_or(false),
+                                is_video: false,
                             };
                             match kind {
                                 CatalogItemKind::Album if seen_albums.insert(ci.id.clone()) => {
@@ -1344,7 +1350,79 @@ pub fn parse_search_suggestions(root: &Value) -> SearchSuggestions {
     SearchSuggestions { queries, items }
 }
 
-/// Parses YouTube Music `browse("FEmusic_explore")` into music discovery shelves (New albums & singles, Trending, etc.).
+/// Parses a `musicTwoRowItemRenderer` inside the Explore feed (`FEmusic_explore`),
+/// preserving music video items instead of filtering them out.
+fn parse_explore_two_row_item(item: &Value, force_video: bool) -> Option<CatalogItem> {
+    if let Some(mut track) = parse_two_row_item(item) {
+        if force_video {
+            track.is_video = true;
+        }
+        return Some(track_to_catalog_item(&track));
+    }
+    parse_two_row_catalog_item(item)
+}
+
+/// Parses a `musicCarouselShelfRenderer` inside `FEmusic_explore`.
+/// Unlike `parse_carousel_catalog_shelf`, this retains Trending video/live entries
+/// and parses "New music videos" shelves with `layout: "video"`.
+fn parse_explore_carousel_shelf(carousel: &Value) -> Option<CatalogShelf> {
+    let title = carousel
+        .pointer("/header/musicCarouselShelfBasicHeaderRenderer/title")
+        .and_then(extract_text)?;
+    let lower = title.to_ascii_lowercase();
+    if lower.contains("podcast") || lower.contains("episode") {
+        return None;
+    }
+
+    let is_video_shelf = lower.contains("video");
+    let mut items = Vec::new();
+    let mut from_list = false;
+    if let Some(raw_items) = carousel.get("contents").and_then(Value::as_array) {
+        from_list = raw_items
+            .first()
+            .is_some_and(|i| i.get("musicResponsiveListItemRenderer").is_some());
+        for entry in raw_items {
+            if let Some(two_row) = entry.get("musicTwoRowItemRenderer") {
+                if let Some(ci) = parse_explore_two_row_item(two_row, is_video_shelf) {
+                    items.push(ci);
+                }
+            } else if let Some(resp) = entry.get("musicResponsiveListItemRenderer") {
+                if let Some(mut t) = parse_responsive_list_item(resp) {
+                    if is_video_shelf {
+                        t.is_video = true;
+                    }
+                    items.push(track_to_catalog_item(&t));
+                } else if let Some(ci) = parse_responsive_catalog_item(resp) {
+                    items.push(ci);
+                }
+            }
+        }
+    }
+
+    if items.is_empty() {
+        return None;
+    }
+
+    let layout = if is_video_shelf
+        || (!from_list
+            && items
+                .iter()
+                .all(|i| i.kind == CatalogItemKind::Song && i.is_video))
+    {
+        "video".to_string()
+    } else {
+        infer_shelf_layout(&items, from_list)
+    };
+
+    Some(CatalogShelf {
+        title,
+        layout,
+        items,
+    })
+}
+
+/// Parses YouTube Music `browse("FEmusic_explore")` into music discovery shelves
+/// (New albums & singles, Trending, New music videos, etc.).
 pub fn parse_explore_feed(root: &Value) -> Vec<CatalogShelf> {
     let sections = root
         .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
@@ -1357,7 +1435,7 @@ pub fn parse_explore_feed(root: &Value) -> Vec<CatalogShelf> {
     let mut shelves = Vec::new();
     for section in sections {
         if let Some(carousel) = section.get("musicCarouselShelfRenderer") {
-            if let Some(shelf) = parse_carousel_catalog_shelf(carousel) {
+            if let Some(shelf) = parse_explore_carousel_shelf(carousel) {
                 shelves.push(shelf);
             }
         } else if let Some(shelf) = section.get("musicShelfRenderer") {
@@ -1366,17 +1444,19 @@ pub fn parse_explore_feed(root: &Value) -> Vec<CatalogShelf> {
                 .and_then(extract_text)
                 .unwrap_or_else(|| "Trending".to_string());
             let lower = title.to_ascii_lowercase();
-            if lower.contains("video") || lower.contains("podcast") || lower.contains("episode") {
+            if lower.contains("podcast") || lower.contains("episode") {
                 continue;
             }
+            let is_video_shelf = lower.contains("video");
             let mut items = Vec::new();
             if let Some(contents) = shelf.get("contents").and_then(Value::as_array) {
                 for entry in contents {
                     if let Some(resp) = entry.get("musicResponsiveListItemRenderer") {
-                        if let Some(t) = parse_responsive_list_item(resp) {
-                            if !t.is_video {
-                                items.push(track_to_catalog_item(&t));
+                        if let Some(mut t) = parse_responsive_list_item(resp) {
+                            if is_video_shelf {
+                                t.is_video = true;
                             }
+                            items.push(track_to_catalog_item(&t));
                         } else if let Some(ci) = parse_responsive_catalog_item(resp) {
                             items.push(ci);
                         }
@@ -1384,7 +1464,11 @@ pub fn parse_explore_feed(root: &Value) -> Vec<CatalogShelf> {
                 }
             }
             if !items.is_empty() {
-                let layout = infer_shelf_layout(&items, true);
+                let layout = if is_video_shelf {
+                    "video".to_string()
+                } else {
+                    infer_shelf_layout(&items, true)
+                };
                 shelves.push(CatalogShelf {
                     title,
                     layout,
@@ -2249,29 +2333,164 @@ mod tests {
                         "tabRenderer": {
                             "content": {
                                 "sectionListRenderer": {
-                                    "contents": [{
-                                        "musicCarouselShelfRenderer": {
-                                            "header": {
-                                                "musicCarouselShelfBasicHeaderRenderer": {
-                                                    "title": { "runs": [{ "text": "New albums & singles" }] }
-                                                }
-                                            },
-                                            "contents": [{
-                                                "musicTwoRowItemRenderer": {
-                                                    "title": { "runs": [{ "text": "In Rainbows" }] },
-                                                    "subtitle": { "runs": [{ "text": "Album • Radiohead" }] },
-                                                    "navigationEndpoint": {
-                                                        "browseEndpoint": {
-                                                            "browseId": "MPREb_test",
-                                                            "browseEndpointContextSupportedConfigs": {
-                                                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                    "contents": [
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "New albums & singles" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "In Rainbows" }] },
+                                                        "subtitle": { "runs": [{ "text": "Album • Radiohead" }] },
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "MPREb_test",
+                                                                "browseEndpointContextSupportedConfigs": {
+                                                                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                                                }
                                                             }
                                                         }
                                                     }
-                                                }
-                                            }]
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Trending" }] }
+                                                    }
+                                                },
+                                                "contents": [
+                                                    {
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "playlistItemData": { "videoId": "atv_trend_1" },
+                                                            "flexColumns": [
+                                                                {
+                                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                                        "text": { "runs": [{ "text": "Official Song" }] }
+                                                                    }
+                                                                },
+                                                                {
+                                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                                        "text": {
+                                                                            "runs": [{
+                                                                                "text": "Artist A",
+                                                                                "navigationEndpoint": {
+                                                                                    "browseEndpoint": { "browseId": "UC_artist_a" }
+                                                                                }
+                                                                            }]
+                                                                        }
+                                                                    }
+                                                                }
+                                                            ],
+                                                            "navigationEndpoint": {
+                                                                "watchEndpoint": {
+                                                                    "videoId": "atv_trend_1",
+                                                                    "watchEndpointMusicSupportedConfigs": {
+                                                                        "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_ATV" }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "playlistItemData": { "videoId": "omv_trend_live" },
+                                                            "flexColumns": [
+                                                                {
+                                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                                        "text": { "runs": [{ "text": "Live Performance (Official Video)" }] }
+                                                                    }
+                                                                },
+                                                                {
+                                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                                        "text": {
+                                                                            "runs": [{
+                                                                                "text": "Artist B",
+                                                                                "navigationEndpoint": {
+                                                                                    "browseEndpoint": { "browseId": "UC_artist_b" }
+                                                                                }
+                                                                            }]
+                                                                        }
+                                                                    }
+                                                                }
+                                                            ],
+                                                            "navigationEndpoint": {
+                                                                "watchEndpoint": {
+                                                                    "videoId": "omv_trend_live",
+                                                                    "watchEndpointMusicSupportedConfigs": {
+                                                                        "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_OMV" }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "New music videos" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Midnight City (Official Video)" }] },
+                                                        "subtitle": {
+                                                            "runs": [
+                                                                {
+                                                                    "text": "M83",
+                                                                    "navigationEndpoint": {
+                                                                        "browseEndpoint": { "browseId": "UC_m83" }
+                                                                    }
+                                                                },
+                                                                { "text": " • " },
+                                                                { "text": "1.2M views" }
+                                                            ]
+                                                        },
+                                                        "thumbnailRenderer": {
+                                                            "musicThumbnailRenderer": {
+                                                                "thumbnail": {
+                                                                    "thumbnails": [{ "url": "https://i.ytimg.com/vi/mv_vid_1/hqdefault.jpg", "width": 480, "height": 270 }]
+                                                                }
+                                                            }
+                                                        },
+                                                        "navigationEndpoint": {
+                                                            "watchEndpoint": {
+                                                                "videoId": "mv_vid_1",
+                                                                "watchEndpointMusicSupportedConfigs": {
+                                                                    "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_OMV" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Popular podcasts" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Episode 1" }] },
+                                                        "navigationEndpoint": {
+                                                            "watchEndpoint": { "videoId": "pod_1" }
+                                                        }
+                                                    }
+                                                }]
+                                            }
                                         }
-                                    }]
+                                    ]
                                 }
                             }
                         }
@@ -2280,9 +2499,39 @@ mod tests {
             }
         });
         let explore_shelves = parse_explore_feed(&explore_resp);
-        assert_eq!(explore_shelves.len(), 1);
+        assert_eq!(explore_shelves.len(), 3);
+
         assert_eq!(explore_shelves[0].title, "New albums & singles");
+        assert_eq!(explore_shelves[0].layout, "square");
         assert_eq!(explore_shelves[0].items[0].kind, CatalogItemKind::Album);
+        assert!(!explore_shelves[0].items[0].is_video);
+
+        assert_eq!(explore_shelves[1].title, "Trending");
+        assert_eq!(explore_shelves[1].layout, "tracks");
+        assert_eq!(explore_shelves[1].items.len(), 2);
+        assert_eq!(explore_shelves[1].items[0].id, "atv_trend_1");
+        assert!(!explore_shelves[1].items[0].is_video);
+        assert_eq!(explore_shelves[1].items[1].id, "omv_trend_live");
+        assert!(explore_shelves[1].items[1].is_video);
+
+        assert_eq!(explore_shelves[2].title, "New music videos");
+        assert_eq!(explore_shelves[2].layout, "video");
+        assert_eq!(explore_shelves[2].items.len(), 1);
+        assert_eq!(explore_shelves[2].items[0].kind, CatalogItemKind::Song);
+        assert_eq!(explore_shelves[2].items[0].id, "mv_vid_1");
+        assert!(explore_shelves[2].items[0].is_video);
+
+        // Non-explore carousel shelf parser must still drop "New music videos" and video items.
+        let non_explore_video_carousel = explore_resp
+            .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/2/musicCarouselShelfRenderer")
+            .unwrap();
+        assert!(parse_carousel_catalog_shelf(non_explore_video_carousel).is_none());
+        let non_explore_trending_carousel = explore_resp
+            .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/1/musicCarouselShelfRenderer")
+            .unwrap();
+        let filtered_trending = parse_carousel_catalog_shelf(non_explore_trending_carousel).unwrap();
+        assert_eq!(filtered_trending.items.len(), 1);
+        assert_eq!(filtered_trending.items[0].id, "atv_trend_1");
     }
 
     #[test]
@@ -2430,6 +2679,7 @@ mod tests {
                         "https://lh3.googleusercontent.com/pl1=w226-h226-l90-rj".to_string(),
                     ),
                     is_explicit: false,
+                    is_video: false,
                     artists: Vec::new(),
                     album_id: None,
                     album_name: None,

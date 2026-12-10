@@ -73,6 +73,7 @@ export interface CatalogItem {
   thumbnailUrl: string | null;
   durationMs: number | null;
   isExplicit: boolean;
+  isVideo?: boolean;
 }
 
 export interface CatalogShelf {
@@ -258,7 +259,7 @@ export interface UiContentPreferences {
 }
 
 export const DEFAULT_UI_CONTENT_PREFERENCES: UiContentPreferences = {
-  preferMusicOnly: false,
+  preferMusicOnly: true,
   hideRecents: false,
   hideVideosFromHome: false,
   hideTopPicks: false,
