@@ -12,7 +12,37 @@ export function TitleBar() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const win = getCurrentWindow();
-    win.isMaximized().then(setMaximized).catch(() => {});
+    let mounted = true;
+    let unlisten: (() => void) | undefined;
+
+    const syncMaximized = () => {
+      win
+        .isMaximized()
+        .then((isMax) => {
+          if (mounted) setMaximized(isMax);
+        })
+        .catch(() => {});
+    };
+
+    syncMaximized();
+
+    win
+      .onResized(() => {
+        syncMaximized();
+      })
+      .then((fn) => {
+        if (mounted) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
   }, []);
 
   const handleMinimize = async () => {

@@ -190,7 +190,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     if win.is_visible().unwrap_or(false) {
                         let _ = win.hide();
                     } else {
-                        let _ = win.unminimize();
+                        if win.is_minimized().unwrap_or(false) {
+                            let _ = win.unminimize();
+                        }
                         let _ = win.show();
                         let _ = win.set_focus();
                     }
@@ -212,7 +214,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             } = event
             {
                 if let Some(win) = tray.app_handle().get_webview_window("main") {
-                    let _ = win.unminimize();
+                    if win.is_minimized().unwrap_or(false) {
+                        let _ = win.unminimize();
+                    }
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
@@ -238,7 +242,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn win32_show_and_diagnose(hwnd_raw: isize) {
+fn win32_show_and_diagnose(hwnd_raw: isize, maximize: bool) {
     use core::ffi::c_void;
     use windows::Win32::Foundation::{HANDLE, HWND, RECT};
     use windows::Win32::System::StationsAndDesktops::{
@@ -247,7 +251,7 @@ fn win32_show_and_diagnose(hwnd_raw: isize) {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, GetWindowLongW, GetWindowRect, IsWindowVisible, SetForegroundWindow,
-        ShowWindow, GWL_EXSTYLE, GWL_STYLE, SW_RESTORE, SW_SHOWNORMAL,
+        ShowWindow, GWL_EXSTYLE, GWL_STYLE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
     };
 
     unsafe {
@@ -288,8 +292,12 @@ fn win32_show_and_diagnose(hwnd_raw: isize) {
         }
 
         let hwnd = HWND(hwnd_raw as *mut c_void);
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        if maximize {
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        } else {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
 
@@ -348,9 +356,10 @@ pub fn run() {
             );
 
             for (label, window) in windows {
+                let is_main = label == "main";
                 tracing::info!(%label, "Showing and focusing webview window");
                 let _ = window.set_decorations(false);
-                if label == "main" {
+                if is_main {
                     if let Err(err) = window.set_zoom(saved_zoom_percent as f64 / 100.0) {
                         tracing::warn!(%err, saved_zoom_percent, "Failed to restore saved WebView2 zoom");
                     }
@@ -360,16 +369,26 @@ pub fn run() {
                     let _ = window_vibrancy::apply_mica(&window, Some(true));
                 }
                 let _ = window.set_skip_taskbar(false);
-                let _ = window.center();
-                let _ = window.unminimize();
+                if !is_main {
+                    let _ = window.center();
+                }
+                if window.is_minimized().unwrap_or(false) {
+                    let _ = window.unminimize();
+                }
                 let _ = window.show();
+                if is_main {
+                    let _ = window.maximize();
+                }
                 let _ = window.set_focus();
 
                 #[cfg(target_os = "windows")]
                 match window.hwnd() {
                     Ok(hwnd) => {
                         let hwnd_raw = hwnd.0 as isize;
-                        win32_show_and_diagnose(hwnd_raw);
+                        win32_show_and_diagnose(hwnd_raw, is_main);
+                        if is_main {
+                            let _ = window.maximize();
+                        }
                         if smtc_controller.is_none() {
                             match smtc::SmtcController::attach(hwnd_raw, Arc::clone(&engine)) {
                                 Ok(ctrl) => smtc_controller = Some(Arc::new(ctrl)),
