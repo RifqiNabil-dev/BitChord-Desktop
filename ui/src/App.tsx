@@ -20,8 +20,14 @@ import { Sidebar } from '@/components/Sidebar';
 import { StatsForNerdsPopover } from '@/components/StatsForNerdsPopover';
 import { TitleBar } from '@/components/TitleBar';
 import { TopSearchBar } from '@/components/TopSearchBar';
-import { useAppInfoQuery } from '@/hooks/useMusicQueries';
 import {
+  useAppInfoQuery,
+  useSetUiZoomLevelMutation,
+  useUiContentPreferencesQuery,
+} from '@/hooks/useMusicQueries';
+import {
+  DEFAULT_UI_CONTENT_PREFERENCES,
+  VALID_UI_ZOOM_LEVELS,
   isTauriRuntime,
   listenAudioFormatChanged,
   listenDiscordRpcStatusChanged,
@@ -58,6 +64,22 @@ export function App() {
   const queryClient = useQueryClient();
 
   const { data: appInfo } = useAppInfoQuery();
+  const { data: uiPrefs } = useUiContentPreferencesQuery();
+  const setZoomMutation = useSetUiZoomLevelMutation();
+  const zoomRef = useRef<number>(DEFAULT_UI_CONTENT_PREFERENCES.uiZoomPercent);
+  const setZoomMutateRef = useRef(setZoomMutation.mutate);
+
+  useEffect(() => {
+    zoomRef.current = uiPrefs?.uiZoomPercent ?? DEFAULT_UI_CONTENT_PREFERENCES.uiZoomPercent;
+  }, [uiPrefs?.uiZoomPercent]);
+
+  useEffect(() => {
+    document.documentElement.lang = uiPrefs?.appLanguage === 'en' ? 'en' : 'id';
+  }, [uiPrefs?.appLanguage]);
+
+  useEffect(() => {
+    setZoomMutateRef.current = setZoomMutation.mutate;
+  }, [setZoomMutation.mutate]);
 
   // Scroll content area to top when switching sections or opening detail pages
   useEffect(() => {
@@ -124,9 +146,52 @@ export function App() {
     };
   }, [queryClient]);
 
-  // Desktop keyboard shortcuts (Space, Ctrl+Arrows, Ctrl+F / '/', Alt+Left, Escape)
+  // Desktop keyboard shortcuts (Zoom Ctrl+/-/0, Space, Ctrl+Arrows, Ctrl+F / '/', Alt+Left, Escape)
   useEffect(() => {
+    const stepZoom = (delta: -1 | 1) => {
+      const current = zoomRef.current;
+      const idx = VALID_UI_ZOOM_LEVELS.findIndex((lvl) => lvl === current);
+      const safeIdx =
+        idx >= 0
+          ? idx
+          : VALID_UI_ZOOM_LEVELS.reduce(
+              (bestIdx, lvl, i) =>
+                Math.abs(lvl - current) < Math.abs(VALID_UI_ZOOM_LEVELS[bestIdx] - current)
+                  ? i
+                  : bestIdx,
+              3,
+            );
+      const nextIdx = Math.min(VALID_UI_ZOOM_LEVELS.length - 1, Math.max(0, safeIdx + delta));
+      const nextZoom = VALID_UI_ZOOM_LEVELS[nextIdx];
+      if (nextZoom !== current) {
+        zoomRef.current = nextZoom;
+        setZoomMutateRef.current(nextZoom);
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
+      // Intercept Ctrl + '=', '+', '-', '0' globally to prevent unsynchronized native browser zoom
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.key === '=' || e.key === '+' || e.code === 'NumpadAdd') {
+          e.preventDefault();
+          stepZoom(1);
+          return;
+        }
+        if (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') {
+          e.preventDefault();
+          stepZoom(-1);
+          return;
+        }
+        if (e.key === '0' || e.code === 'Numpad0') {
+          e.preventDefault();
+          if (zoomRef.current !== 100) {
+            zoomRef.current = 100;
+            setZoomMutateRef.current(100);
+          }
+          return;
+        }
+      }
+
       const target = e.target as HTMLElement | null;
       const inInput =
         target instanceof HTMLInputElement ||

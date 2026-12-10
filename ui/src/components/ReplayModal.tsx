@@ -1,5 +1,6 @@
 import { Disc3, Headphones, Loader2, Music2, Play, RefreshCw, Sparkles, User, X } from 'lucide-react';
 import { useReplayStatsQuery } from '@/hooks/useMusicQueries';
+import { useI18n } from '@/lib/i18n';
 import type { ReplaySongStat, Track } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -21,17 +22,18 @@ function songStatToTrack(song: ReplaySongStat): Track {
   };
 }
 
-function formatMinutesLabel(minutes: number, durationMs: number): string {
+function formatMinutesLabel(minutes: number, durationMs: number, minShort: string): string {
   if (minutes > 0) {
-    return `${minutes.toLocaleString()} min`;
+    return `${minutes.toLocaleString()} ${minShort}`;
   }
   if (durationMs > 0) {
-    return '< 1 min';
+    return `< 1 ${minShort}`;
   }
-  return '0 min';
+  return `0 ${minShort}`;
 }
 
 export function ReplayModal() {
+  const { t } = useI18n();
   const open = usePlayerStore((s) => s.replayModalOpen);
   const setOpen = usePlayerStore((s) => s.setReplayModalOpen);
   const playTrackNow = usePlayerStore((s) => s.playTrackNow);
@@ -88,13 +90,11 @@ export function ReplayModal() {
                 </h2>
                 {stats?.isDecemberSeason && (
                   <span className="rounded-full bg-[var(--keyColor)]/20 px-2.5 py-0.5 text-[10.5px] font-semibold text-[var(--keyColor)]">
-                    December Season
+                    {t('replayDecemberSeason')}
                   </span>
                 )}
               </div>
-              <p className="text-[12px] text-[var(--systemSecondary)]">
-                Your local listening highlights from this year
-              </p>
+              <p className="text-[12px] text-[var(--systemSecondary)]">{t('replaySubtitle')}</p>
             </div>
           </div>
 
@@ -103,7 +103,7 @@ export function ReplayModal() {
               type="button"
               onClick={() => refetch()}
               disabled={isFetching}
-              aria-label="Refresh Replay statistics"
+              aria-label={t('commonRefresh')}
               className="rounded-full p-2 text-[var(--systemSecondary)] transition-colors hover:bg-white/10 hover:text-[var(--systemPrimary)] disabled:opacity-50"
             >
               <RefreshCw className={`h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} />
@@ -111,7 +111,7 @@ export function ReplayModal() {
             <button
               type="button"
               onClick={() => setOpen(false)}
-              aria-label="Close Replay"
+              aria-label={t('commonClose')}
               className="rounded-full p-2 text-[var(--systemSecondary)] transition-colors hover:bg-white/10 hover:text-[var(--systemPrimary)]"
             >
               <X className="h-4 w-4" />
@@ -124,17 +124,16 @@ export function ReplayModal() {
           {isLoading ? (
             <div className="flex flex-col items-center justify-center gap-3 py-16 text-[var(--systemSecondary)]">
               <Loader2 className="h-6 w-6 animate-spin text-[var(--keyColor)]" />
-              <span className="text-[13px]">Calculating your Replay {year}...</span>
+              <span className="text-[13px]">{t('replayCalculating', { year })}</span>
             </div>
           ) : !hasHistory ? (
             <div className="rounded-[16px] border border-dashed border-[var(--labelDivider)] bg-[var(--systemQuinary)]/60 px-6 py-14 text-center">
               <Headphones className="mx-auto mb-3 h-9 w-9 text-[var(--systemTertiary)]" />
               <div className="text-[16px] font-bold text-[var(--systemPrimary)]">
-                No listening history for {year} yet
+                {t('replayNoHistoryTitle', { year })}
               </div>
               <p className="mx-auto mt-1.5 max-w-md text-[12.5px] leading-relaxed text-[var(--systemSecondary)]">
-                Every song you listen to for at least 15 seconds is automatically recorded locally
-                in BitChord throughout the year. Start playing music to build your Replay {year}.
+                {t('replayNoHistoryDesc', { year })}
               </p>
             </div>
           ) : (
@@ -143,7 +142,7 @@ export function ReplayModal() {
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="rounded-[16px] border border-white/12 bg-white/[0.06] p-5 backdrop-blur-md sm:col-span-2">
                   <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemSecondary)] uppercase">
-                    Minutes Listened
+                    {t('replayMinutesListenedHeading')}
                   </div>
                   <div className="mt-1.5 flex items-baseline gap-2.5">
                     <span className="tabular-nums text-[44px] leading-none font-bold tracking-[-0.03em] text-[var(--systemPrimary)]">
@@ -154,7 +153,7 @@ export function ReplayModal() {
                           : '0'}
                     </span>
                     <span className="text-[14px] font-medium text-[var(--systemSecondary)]">
-                      minutes in {year}
+                      {t('replayMinutesInYear', { year })}
                     </span>
                   </div>
                   <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--systemSecondary)]">
@@ -162,13 +161,13 @@ export function ReplayModal() {
                       <strong className="font-semibold text-[var(--systemPrimary)]">
                         {totalPlays.toLocaleString()}
                       </strong>{' '}
-                      {totalPlays === 1 ? 'play' : 'plays'} recorded
+                      {t('replayPlaysRecorded')}
                     </span>
                     <span className="tabular-nums">
                       <strong className="font-semibold text-[var(--systemPrimary)]">
                         {topArtists.length}
                       </strong>{' '}
-                      top {topArtists.length === 1 ? 'artist' : 'artists'}
+                      {t('replayTopArtistsCount')}
                     </span>
                   </div>
                 </div>
@@ -176,7 +175,7 @@ export function ReplayModal() {
                 {/* #1 Highlight Pill */}
                 <div className="flex flex-col justify-between rounded-[16px] border border-white/12 bg-white/[0.06] p-5 backdrop-blur-md">
                   <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--keyColor)] uppercase">
-                    #1 Artist
+                    {t('replayTopArtistBadge')}
                   </div>
                   <div className="mt-2">
                     <div className="truncate text-[17px] font-bold text-[var(--systemPrimary)]">
@@ -187,8 +186,12 @@ export function ReplayModal() {
                         {formatMinutesLabel(
                           topArtists[0].minutesListened,
                           topArtists[0].totalDurationMs,
+                          t('replayMinShort'),
                         )}{' '}
-                        · {topArtists[0].playCount} {topArtists[0].playCount === 1 ? 'play' : 'plays'}
+                        · {topArtists[0].playCount}{' '}
+                        {topArtists[0].playCount === 1
+                          ? t('replayPlaySingular')
+                          : t('replayPlayPlural')}
                       </div>
                     )}
                   </div>
@@ -200,10 +203,10 @@ export function ReplayModal() {
                 <section className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <h3 className="text-[13px] font-bold tracking-[0.04em] text-[var(--systemPrimary)] uppercase">
-                      Top Artists
+                      {t('replayTopArtistsHeading')}
                     </h3>
                     <span className="text-[11px] text-[var(--systemTertiary)]">
-                      By time listened
+                      {t('replayByTimeListened')}
                     </span>
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -232,8 +235,15 @@ export function ReplayModal() {
                             {artist.artist}
                           </div>
                           <div className="tabular-nums truncate text-[11.5px] text-[var(--systemSecondary)]">
-                            {formatMinutesLabel(artist.minutesListened, artist.totalDurationMs)} ·{' '}
-                            {artist.playCount} {artist.playCount === 1 ? 'play' : 'plays'}
+                            {formatMinutesLabel(
+                              artist.minutesListened,
+                              artist.totalDurationMs,
+                              t('replayMinShort'),
+                            )}{' '}
+                            · {artist.playCount}{' '}
+                            {artist.playCount === 1
+                              ? t('replayPlaySingular')
+                              : t('replayPlayPlural')}
                           </div>
                         </div>
                       </div>
@@ -247,10 +257,10 @@ export function ReplayModal() {
                 <section className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <h3 className="text-[13px] font-bold tracking-[0.04em] text-[var(--systemPrimary)] uppercase">
-                      Top Songs
+                      {t('replayTopSongsHeading')}
                     </h3>
                     <span className="text-[11px] text-[var(--systemTertiary)]">
-                      Click to play
+                      {t('replayClickToPlay')}
                     </span>
                   </div>
                   <div className="divide-y divide-[var(--labelDivider)] overflow-hidden rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]/80">
@@ -292,10 +302,17 @@ export function ReplayModal() {
                         </div>
                         <div className="tabular-nums shrink-0 text-right">
                           <div className="text-[12px] font-semibold text-[var(--systemPrimary)]">
-                            {song.playCount} {song.playCount === 1 ? 'play' : 'plays'}
+                            {song.playCount}{' '}
+                            {song.playCount === 1
+                              ? t('replayPlaySingular')
+                              : t('replayPlayPlural')}
                           </div>
                           <div className="text-[11px] text-[var(--systemTertiary)]">
-                            {formatMinutesLabel(song.minutesListened, song.totalDurationMs)}
+                            {formatMinutesLabel(
+                              song.minutesListened,
+                              song.totalDurationMs,
+                              t('replayMinShort'),
+                            )}
                           </div>
                         </div>
                       </button>
@@ -308,7 +325,7 @@ export function ReplayModal() {
               {topAlbums.length > 0 && (
                 <section className="space-y-2.5">
                   <h3 className="text-[13px] font-bold tracking-[0.04em] text-[var(--systemPrimary)] uppercase">
-                    Top Albums
+                    {t('replayTopAlbumsHeading')}
                   </h3>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     {topAlbums.slice(0, 6).map((album, idx) => (
@@ -336,7 +353,12 @@ export function ReplayModal() {
                             {album.album}
                           </div>
                           <div className="tabular-nums truncate text-[11.5px] text-[var(--systemSecondary)]">
-                            {album.artist} · {formatMinutesLabel(album.minutesListened, album.totalDurationMs)}
+                            {album.artist} ·{' '}
+                            {formatMinutesLabel(
+                              album.minutesListened,
+                              album.totalDurationMs,
+                              t('replayMinShort'),
+                            )}
                           </div>
                         </div>
                       </div>

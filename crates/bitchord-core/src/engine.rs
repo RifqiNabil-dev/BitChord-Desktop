@@ -16,10 +16,10 @@ use crate::lyrics::{LyricsManager, LyricsQuery};
 use crate::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, AudioOutputDevice, BackupImportSummary,
     DiscordRpcSettings, DiscordRpcStatus, DspSettings, LocalFolder, LocalLibrarySettings,
-    LocalScanSummary, LocalTrack, LyricDocument, NetworkShareConfig, PaletteColors,
-    PlaybackHistoryEntry, PlaybackState, PlaybackStatus, QueueTier, QueueTimeline, RepeatMode,
-    ReplayStats, StoredAuthSession, Track, YouTubeAccountSummary, YouTubeAuthStatus,
-    MIN_HISTORY_LISTEN_MS,
+    LocalScanSummary, LocalTrack, LyricDocument, LyricsSourcesConfig, NetworkShareConfig,
+    PaletteColors, PlaybackHistoryEntry, PlaybackState, PlaybackStatus, QueueTier, QueueTimeline,
+    RepeatMode, ReplayStats, StoredAuthSession, Track, UiContentPreferences,
+    YouTubeAccountSummary, YouTubeAuthStatus, MIN_HISTORY_LISTEN_MS,
 };
 use crate::palette::extract_palette_from_url;
 use crate::storage::Database;
@@ -605,6 +605,28 @@ impl PlayerEngine {
             .events
             .send(EngineEvent::StateChanged(buffering_state));
 
+        // When `prefer_music_only` is enabled, automatically resolve official ATV audio
+        // tracks instead of music video uploads before add-on / InnerTube stream lookup.
+        if !is_local_track_id(&track.video_id)
+            && track.is_video
+            && self
+                .db
+                .get_ui_content_preferences()
+                .map(|p| p.prefer_music_only)
+                .unwrap_or(false)
+        {
+            if let Ok(Some(atv_track)) = self.innertube.resolve_official_audio_track(&track).await {
+                tracing::info!(
+                    original_video_id = %track.video_id,
+                    atv_video_id = %atv_track.video_id,
+                    title = %atv_track.title,
+                    "Resolved official ATV audio version for prefer_music_only"
+                );
+                track = atv_track;
+                let _ = self.events.send(EngineEvent::TrackChanged(Some(track.clone())));
+            }
+        }
+
         // Ensure duration_ms is populated before add-on resolution so TrackMatcher's strict ±4s
         // duration gate always rejects sped-up / slowed / extended takes from add-ons.
         if !is_local_track_id(&track.video_id)
@@ -1095,6 +1117,37 @@ impl PlayerEngine {
     /// Fetches synced lyrics for a track using the multi-provider race + 12h SQLite cache.
     pub async fn fetch_lyrics(&self, query: &LyricsQuery) -> CoreResult<Option<LyricDocument>> {
         self.lyrics.fetch_query(query).await
+    }
+
+    /// Reads persisted UI/content preferences (music-only, Home filters, zoom, blur, language).
+    pub fn get_ui_content_preferences(&self) -> CoreResult<UiContentPreferences> {
+        self.db.get_ui_content_preferences()
+    }
+
+    /// Updates and persists UI/content preferences in SQLite `app_settings`.
+    pub fn update_ui_content_preferences(
+        &self,
+        prefs: UiContentPreferences,
+    ) -> CoreResult<UiContentPreferences> {
+        self.db.set_ui_content_preferences(&prefs)
+    }
+
+    /// Validates and persists the discrete UI zoom level (`70..=130`, step 10) in SQLite.
+    pub fn set_ui_zoom_level(&self, zoom_percent: u32) -> CoreResult<u32> {
+        self.db.set_ui_zoom_percent(zoom_percent)
+    }
+
+    /// Reads the persisted priority order and enabled flags for all 11 lyrics providers.
+    pub fn get_lyrics_sources_config(&self) -> CoreResult<LyricsSourcesConfig> {
+        self.db.get_lyrics_sources_config()
+    }
+
+    /// Updates and persists the lyrics providers priority & enabled list in SQLite.
+    pub fn update_lyrics_sources_config(
+        &self,
+        config: LyricsSourcesConfig,
+    ) -> CoreResult<LyricsSourcesConfig> {
+        self.db.set_lyrics_sources_config(&config)
     }
 
     /// Extracts dominant colors and `BackdropTrio` from an artwork URL and broadcasts `PaletteChanged`.

@@ -5,17 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
-use tokio::time::timeout;
 
 use crate::error::{CoreError, CoreResult};
 use crate::innertube::InnerTubeClient;
 use crate::lyrics::parsers::{clean_artist_name, clean_track_title, is_valid_isrc};
-use crate::lyrics::providers::{
-    fetch_better_lyrics, fetch_better_lyrics_portato, fetch_bini_lyrics, fetch_genius,
-    fetch_kugou, fetch_lrc_red, fetch_lrclib, fetch_lyrics_plus, fetch_unison,
-    fetch_youtube_music, fetch_youtube_transcript, NormalizedLyricsQuery,
-};
+use crate::lyrics::providers::{run_configured_lyrics_race, NormalizedLyricsQuery};
 use crate::models::{LyricDocument, LyricSyncType};
 use crate::storage::Database;
 
@@ -73,6 +67,39 @@ impl LyricsProviderKind {
             .unwrap_or(usize::MAX)
     }
 
+    pub fn source_id(self) -> &'static str {
+        match self {
+            Self::LrcRed => "LRC_RED",
+            Self::BiniLyrics => "BINI_LYRICS",
+            Self::BetterLyrics => "BETTER_LYRICS",
+            Self::BetterLyricsPortato => "BETTER_LYRICS_PORTATO",
+            Self::LyricsPlus => "LYRICS_PLUS",
+            Self::Unison => "UNISON",
+            Self::YouTubeTranscript => "YOUTUBE_TRANSCRIPT",
+            Self::YouTubeMusic => "YOUTUBE_MUSIC",
+            Self::KuGou => "KUGOU",
+            Self::LrcLib => "LRCLIB",
+            Self::Genius => "GENIUS",
+        }
+    }
+
+    pub fn from_source_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_uppercase().as_str() {
+            "LRC_RED" => Some(Self::LrcRed),
+            "BINI_LYRICS" => Some(Self::BiniLyrics),
+            "BETTER_LYRICS" => Some(Self::BetterLyrics),
+            "BETTER_LYRICS_PORTATO" => Some(Self::BetterLyricsPortato),
+            "LYRICS_PLUS" => Some(Self::LyricsPlus),
+            "UNISON" => Some(Self::Unison),
+            "YOUTUBE_TRANSCRIPT" => Some(Self::YouTubeTranscript),
+            "YOUTUBE_MUSIC" => Some(Self::YouTubeMusic),
+            "KUGOU" => Some(Self::KuGou),
+            "LRCLIB" => Some(Self::LrcLib),
+            "GENIUS" => Some(Self::Genius),
+            _ => None,
+        }
+    }
+
     pub fn is_word_capable(self) -> bool {
         matches!(
             self,
@@ -99,7 +126,7 @@ pub struct LyricsQuery {
 
 /// Validates that a timed lyric document's timeline is consistent with the track's actual
 /// duration (rejecting mismatched versions/covers whose lyrics end far too early or too late).
-fn timeline_fits_duration(
+pub(crate) fn timeline_fits_duration(
     kind: LyricsProviderKind,
     doc: &LyricDocument,
     duration_secs: Option<u64>,
@@ -143,9 +170,10 @@ fn timeline_fits_duration(
 
 /// Selects the best winning candidate according to BitChord's race rules:
 /// 1. `WordSynced` > `LineSynced` > `Plain`
-/// 2. Within the same `LyricSyncType`, lower `LyricsProviderKind::priority_rank()` wins.
-pub fn select_winning_lyrics(
+/// 2. Within the same `LyricSyncType`, earlier position in `priority_order` wins.
+pub fn select_winning_lyrics_with_priority(
     candidates: Vec<(LyricsProviderKind, LyricDocument)>,
+    priority_order: &[LyricsProviderKind],
 ) -> Option<LyricDocument> {
     candidates
         .into_iter()
@@ -156,9 +184,20 @@ pub fn select_winning_lyrics(
                 LyricSyncType::LineSynced => 1u8,
                 LyricSyncType::Plain => 2u8,
             };
-            (tier, kind.priority_rank())
+            let rank = priority_order
+                .iter()
+                .position(|p| p == kind)
+                .unwrap_or(usize::MAX);
+            (tier, rank)
         })
         .map(|(_, doc)| doc)
+}
+
+/// Selects the best winning candidate using the default provider priority order.
+pub fn select_winning_lyrics(
+    candidates: Vec<(LyricsProviderKind, LyricDocument)>,
+) -> Option<LyricDocument> {
+    select_winning_lyrics_with_priority(candidates, LyricsProviderKind::default_priority())
 }
 
 /// Multi-provider synced lyrics orchestrator with SQLite 12-hour caching.
@@ -270,205 +309,24 @@ impl LyricsManager {
                 .map(ToString::to_string),
         };
 
-        let mut candidates: Vec<(LyricsProviderKind, LyricDocument)> = Vec::new();
-        let mut bini_already_queried = false;
+        let sources_config = self
+            .db
+            .as_ref()
+            .and_then(|db| db.get_lyrics_sources_config().ok())
+            .unwrap_or_default();
 
-        // Pre-race BiniLyrics ISRC identification (<= 2.5s) when ISRC is unknown so LRC_RED
-        // can hit `/s/{ISRC}.ttml` directly.
-        if normalized.isrc.is_none() {
-            bini_already_queried = true;
-            if let Ok(ident) = timeout(
-                BINI_IDENTIFY_TIMEOUT,
-                fetch_bini_lyrics(&self.http, &normalized),
-            )
-            .await
-            {
-                if let Some(isrc) = ident.isrc {
-                    normalized.isrc = Some(isrc);
-                }
-                if let Some(doc) = ident.doc {
-                    if timeline_fits_duration(
-                        LyricsProviderKind::BiniLyrics,
-                        &doc,
-                        normalized.duration_secs,
-                    ) {
-                        candidates.push((LyricsProviderKind::BiniLyrics, doc));
-                    }
-                }
-            }
-        }
-
-        // Launch all 10 synced providers concurrently in a JoinSet.
-        let mut join_set: JoinSet<(LyricsProviderKind, Option<LyricDocument>)> = JoinSet::new();
-
-        {
-            let http = self.http.clone();
-            let q = normalized.clone();
-            join_set.spawn(async move {
-                let res = timeout(LYRICS_PROVIDER_TIMEOUT, fetch_lrc_red(&http, &q))
-                    .await
-                    .ok()
-                    .flatten();
-                (LyricsProviderKind::LrcRed, res)
-            });
-        }
-
-        if !bini_already_queried {
-            let http = self.http.clone();
-            let q = normalized.clone();
-            join_set.spawn(async move {
-                let res = timeout(LYRICS_PROVIDER_TIMEOUT, fetch_bini_lyrics(&http, &q))
-                    .await
-                    .ok()
-                    .and_then(|r| r.doc);
-                (LyricsProviderKind::BiniLyrics, res)
-            });
-        }
-
-        {
-            let http = self.http.clone();
-            let q = normalized.clone();
-            join_set.spawn(async move {
-                let res = timeout(LYRICS_PROVIDER_TIMEOUT, fetch_better_lyrics(&http, &q))
-                    .await
-                    .ok()
-                    .flatten();
-                (LyricsProviderKind::BetterLyrics, res)
-            });
-        }
-
-        {
-            let http = self.http.clone();
-            let q = normalized.clone();
-            join_set.spawn(async move {
-                let res = timeout(
-                    LYRICS_PROVIDER_TIMEOUT,
-                    fetch_better_lyrics_portato(&http, &q),
-                )
-                .await
-                .ok()
-                .flatten();
-                (LyricsProviderKind::BetterLyricsPortato, res)
-            });
-        }
-
-        {
-            let http = self.http.clone();
-            let q = normalized.clone();
-            join_set.spawn(async move {
-                let res = timeout(LYRICS_PROVIDER_TIMEOUT, fetch_lyrics_plus(&http, &q))
-                    .await
-                    .ok()
-                    .flatten();
-                (LyricsProviderKind::LyricsPlus, res)
-            });
-        }
-
-        {
-            let http = self.http.clone();
-            let q = normalized.clone();
-            join_set.spawn(async move {
-                let res = timeout(LYRICS_PROVIDER_TIMEOUT, fetch_unison(&http, &q))
-                    .await
-                    .ok()
-                    .flatten();
-                (LyricsProviderKind::Unison, res)
-            });
-        }
-
-        if let Some(innertube) = self.innertube.clone() {
-            if normalized.video_id.is_some() {
-                let it_tr = innertube.clone();
-                let q_tr = normalized.clone();
-                join_set.spawn(async move {
-                    let res = timeout(
-                        LYRICS_PROVIDER_TIMEOUT,
-                        fetch_youtube_transcript(&it_tr, &q_tr),
-                    )
-                    .await
-                    .ok()
-                    .flatten();
-                    (LyricsProviderKind::YouTubeTranscript, res)
-                });
-
-                let q_ym = normalized.clone();
-                join_set.spawn(async move {
-                    let res = timeout(
-                        LYRICS_PROVIDER_TIMEOUT,
-                        fetch_youtube_music(&innertube, &q_ym),
-                    )
-                    .await
-                    .ok()
-                    .flatten();
-                    (LyricsProviderKind::YouTubeMusic, res)
-                });
-            }
-        }
-
-        {
-            let http = self.http.clone();
-            let q = normalized.clone();
-            join_set.spawn(async move {
-                let res = timeout(LYRICS_PROVIDER_TIMEOUT, fetch_kugou(&http, &q))
-                    .await
-                    .ok()
-                    .flatten();
-                (LyricsProviderKind::KuGou, res)
-            });
-        }
-
-        {
-            let http = self.http.clone();
-            let q = normalized.clone();
-            join_set.spawn(async move {
-                let res = timeout(LYRICS_PROVIDER_TIMEOUT, fetch_lrclib(&http, &q))
-                    .await
-                    .ok()
-                    .flatten();
-                (LyricsProviderKind::LrcLib, res)
-            });
-        }
-
-        let mut remaining_word_capable = 6usize - usize::from(bini_already_queried);
-        while let Some(joined) = join_set.join_next().await {
-            if let Ok((kind, maybe_doc)) = joined {
-                if kind.is_word_capable() && remaining_word_capable > 0 {
-                    remaining_word_capable -= 1;
-                }
-                if let Some(doc) = maybe_doc {
-                    if timeline_fits_duration(kind, &doc, normalized.duration_secs) {
-                        let is_top_word = kind == LyricsProviderKind::LrcRed
-                            && doc.sync_type == LyricSyncType::WordSynced;
-                        candidates.push((kind, doc));
-                        // Short-circuit immediately when top-priority LRC_RED returns word-synced TTML.
-                        if is_top_word {
-                            join_set.abort_all();
-                            break;
-                        }
-                    }
-                }
-                // If prefer_syllable_sync is disabled and we already have any synced result,
-                // or all word-capable providers have finished and we have a synced result, stop early.
-                let has_synced = candidates
-                    .iter()
-                    .any(|(_, d)| d.sync_type != LyricSyncType::Plain);
-                if has_synced && (!self.prefer_syllable_sync || remaining_word_capable == 0) {
-                    join_set.abort_all();
-                    break;
-                }
-            }
-        }
-
-        let mut winner = select_winning_lyrics(candidates);
-
-        // Lazy Genius plain-text fallback: only invoked if all synced providers returned nothing.
-        if winner.is_none() {
-            if let Ok(Some(genius_doc)) =
-                timeout(GENIUS_CALL_TIMEOUT, fetch_genius(&self.genius_http, &normalized)).await
-            {
-                winner = Some(genius_doc);
-            }
-        }
+        let winner = run_configured_lyrics_race(
+            &self.http,
+            &self.genius_http,
+            self.innertube.as_ref(),
+            &mut normalized,
+            &sources_config,
+            self.prefer_syllable_sync,
+            LYRICS_PROVIDER_TIMEOUT,
+            BINI_IDENTIFY_TIMEOUT,
+            GENIUS_CALL_TIMEOUT,
+        )
+        .await;
 
         if let (Some(db), Some(doc)) = (&self.db, &winner) {
             let _ = db.put_cached_lyrics(&cache_key, doc, LYRICS_CACHE_TTL_SECS);
@@ -541,6 +399,25 @@ mod tests {
         ];
         let winner2 = select_winning_lyrics(candidates2).unwrap();
         assert_eq!(winner2.provider, "lyrics_plus");
+
+        // Custom user priority order overrides default priority within the same sync tier.
+        let custom_order = vec![
+            LyricsProviderKind::BetterLyrics,
+            LyricsProviderKind::LrcRed,
+            LyricsProviderKind::LyricsPlus,
+        ];
+        let candidates3 = vec![
+            (
+                LyricsProviderKind::LrcRed,
+                make_doc("lrc_red", LyricSyncType::WordSynced),
+            ),
+            (
+                LyricsProviderKind::BetterLyrics,
+                make_doc("better_lyrics", LyricSyncType::WordSynced),
+            ),
+        ];
+        let winner3 = select_winning_lyrics_with_priority(candidates3, &custom_order).unwrap();
+        assert_eq!(winner3.provider, "better_lyrics");
     }
 
     #[test]

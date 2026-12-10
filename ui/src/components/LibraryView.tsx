@@ -35,6 +35,7 @@ import {
   useYouTubeAuthQuery,
 } from '@/hooks/useMusicQueries';
 import { sizedArtwork } from '@/lib/artwork';
+import { useI18n, type I18nKey } from '@/lib/i18n';
 import {
   formatTimeMs,
   localTrackToTrack,
@@ -46,15 +47,15 @@ import {
 } from '@/lib/tauri';
 import { usePlayerStore, type NavSection } from '@/stores/usePlayerStore';
 
-const TITLES: Record<string, string> = {
-  'library-recent': 'Recently Played',
-  'library-artists': 'Artists',
-  'library-albums': 'Albums',
-  'library-songs': 'Songs',
-  'library-local': 'Local Music',
-  'library-made-for-you': 'Made for You',
-  'library-playlists': 'All Playlists',
-  'playlist-favorites': 'Favorite Songs',
+const TITLE_KEYS: Record<string, I18nKey> = {
+  'library-recent': 'navRecentlyPlayed',
+  'library-artists': 'navArtists',
+  'library-albums': 'navAlbums',
+  'library-songs': 'navSongs',
+  'library-local': 'navLocalMusic',
+  'library-made-for-you': 'navMadeForYou',
+  'library-playlists': 'navAllPlaylists',
+  'playlist-favorites': 'navFavoriteSongs',
 };
 
 function homeShelfToCatalog(shelf: HomeShelf): CatalogShelf {
@@ -86,6 +87,7 @@ export function PlaylistTrackRows({
   tracks: Track[];
   sourceTitle: string;
 }) {
+  const { t } = useI18n();
   const playContextNow = usePlayerStore((s) => s.playContextNow);
   const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
   const queueNext = usePlayerStore((s) => s.queueNext);
@@ -112,16 +114,16 @@ export function PlaylistTrackRows({
           className="inline-flex h-9 min-w-[140px] items-center justify-center gap-1.5 rounded-full bg-[var(--button-pill-background-color)] px-4 type-title-3-emphasized text-[var(--button-pill-color)] transition-opacity hover:opacity-90"
         >
           <PlayIcon size={17} />
-          <span>Play</span>
+          <span>{t('commonPlay')}</span>
         </button>
       </div>
 
       {/* Column Header matching upstream TrackList.tsx playlist variant */}
       <div className="grid h-8 grid-cols-[minmax(0,36.5fr)_minmax(0,25.25fr)_minmax(0,25.25fr)_minmax(0,13fr)] items-center type-callout-emphasized text-[var(--systemSecondary)] max-md:hidden">
-        <div className="ps-2">Song</div>
-        <div className="pe-2.5">Artist</div>
-        <div className="pe-4">Album</div>
-        <div className="pe-4 text-right">Time</div>
+        <div className="ps-2">{t('commonSong')}</div>
+        <div className="pe-2.5">{t('commonArtist')}</div>
+        <div className="pe-4">{t('commonAlbum')}</div>
+        <div className="pe-4 text-right">{t('commonTime')}</div>
       </div>
 
       <div className="divide-y divide-[var(--labelDivider)]/60 border-t border-b border-[var(--labelDivider)]/60">
@@ -211,7 +213,7 @@ export function PlaylistTrackRows({
                 <div className="hidden items-center gap-0.5 group-hover/row:flex">
                   <button
                     type="button"
-                    title="Play Next"
+                    title={t('playerPlayNext')}
                     onClick={(e) => {
                       e.stopPropagation();
                       queueNext(track);
@@ -222,7 +224,7 @@ export function PlaylistTrackRows({
                   </button>
                   <button
                     type="button"
-                    title="Add to Queue"
+                    title={t('playerAddToQueue')}
                     onClick={(e) => {
                       e.stopPropagation();
                       queueEnd(track);
@@ -245,6 +247,7 @@ export function PlaylistTrackRows({
 }
 
 export function LibraryView({ section }: { section: NavSection }) {
+  const { t } = useI18n();
   const recentTracks = usePlayerStore((s) => s.recentTracks);
   const favoriteTracks = usePlayerStore((s) => s.favoriteTracks);
   const setActiveSection = usePlayerStore((s) => s.setActiveSection);
@@ -272,7 +275,11 @@ export function LibraryView({ section }: { section: NavSection }) {
   }, [localTracksRaw, localSourceFilter]);
 
   const title =
-    section === 'playlist-favorites' && signedIn ? 'Liked Music' : (TITLES[section] ?? 'Library');
+    section === 'playlist-favorites' && signedIn
+      ? t('navLikedMusic')
+      : TITLE_KEYS[section]
+        ? t(TITLE_KEYS[section])
+        : t('navLibrary');
 
   const effectiveSongs = useMemo<Track[]>(() => {
     if (!signedIn) return favoriteTracks;
@@ -368,7 +375,7 @@ export function LibraryView({ section }: { section: NavSection }) {
             className="inline-flex items-center gap-1.5 rounded-full bg-[var(--keyColor)]/15 px-5 py-2 type-body-emphasized text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25"
           >
             <LogIn size={15} />
-            <span>Sign in with YouTube Music</span>
+            <span>{t('navSignInYtm')}</span>
           </button>
         )}
         <button
@@ -376,7 +383,7 @@ export function LibraryView({ section }: { section: NavSection }) {
           onClick={() => setActiveSection('search')}
           className="rounded-full bg-[var(--button-pill-background-color)] px-5 py-2 type-body-emphasized text-[var(--button-pill-color)] transition-opacity hover:opacity-90"
         >
-          Discover Music
+          {t('libraryDiscoverMusic')}
         </button>
       </div>
     </div>
@@ -390,12 +397,9 @@ export function LibraryView({ section }: { section: NavSection }) {
 
       {section === 'library-recent' &&
         (recentTracks.length > 0 ? (
-          <PlaylistTrackRows tracks={recentTracks} sourceTitle="Recently Played" />
+          <PlaylistTrackRows tracks={recentTracks} sourceTitle={t('navRecentlyPlayed')} />
         ) : (
-          emptyBlock(
-            'No listening history yet',
-            'Songs you play in BitChord appear here immediately for quick replay.',
-          )
+          emptyBlock(t('libraryNoHistoryTitle'), t('libraryNoHistoryDesc'))
         ))}
 
       {(section === 'library-songs' || section === 'playlist-favorites') &&
@@ -404,14 +408,12 @@ export function LibraryView({ section }: { section: NavSection }) {
         ) : effectiveSongs.length > 0 ? (
           <PlaylistTrackRows
             tracks={effectiveSongs}
-            sourceTitle={signedIn ? 'Liked Music' : 'Favorite Songs'}
+            sourceTitle={signedIn ? t('navLikedMusic') : t('navFavoriteSongs')}
           />
         ) : (
           emptyBlock(
-            signedIn ? 'No Liked Music yet' : 'No Favorite Songs yet',
-            signedIn
-              ? 'Songs you like on YouTube Music will appear here automatically.'
-              : 'Sign in with YouTube Music or tap the star icon in the player bar to save your favorite tracks.',
+            signedIn ? t('libraryNoLikedTitle') : t('libraryNoFavoritesTitle'),
+            signedIn ? t('libraryNoLikedDesc') : t('libraryNoFavoritesDesc'),
           )
         ))}
 
@@ -421,10 +423,10 @@ export function LibraryView({ section }: { section: NavSection }) {
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
-                  { id: 'all', label: `All (${localTracksRaw.length})`, Icon: HardDrive },
+                  { id: 'all', label: `${t('commonAll')} (${localTracksRaw.length})`, Icon: HardDrive },
                   {
                     id: 'local',
-                    label: `Local (${localTracksRaw.filter((t) => t.sourceKind === 'local').length})`,
+                    label: `${t('commonLocal')} (${localTracksRaw.filter((t) => t.sourceKind === 'local').length})`,
                     Icon: FolderOpen,
                   },
                   {
@@ -469,7 +471,9 @@ export function LibraryView({ section }: { section: NavSection }) {
                   size={13}
                   className={localMutations.scan.isPending ? 'animate-spin' : ''}
                 />
-                <span>{localMutations.scan.isPending ? 'Scanning...' : 'Rescan'}</span>
+                <span>
+                  {localMutations.scan.isPending ? t('libraryScanning') : t('libraryRescan')}
+                </span>
               </button>
               <button
                 type="button"
@@ -477,7 +481,7 @@ export function LibraryView({ section }: { section: NavSection }) {
                 className="inline-flex items-center gap-1.5 rounded-full bg-[var(--keyColor)]/15 px-3 py-1.5 text-[12px] font-semibold text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25"
               >
                 <Settings size={13} />
-                <span>Manage Sources</span>
+                <span>{t('libraryManageSources')}</span>
               </button>
             </div>
           </div>
@@ -485,19 +489,19 @@ export function LibraryView({ section }: { section: NavSection }) {
           {loadingLocal && filteredLocalTracks.length === 0 ? (
             trackListSkeleton
           ) : filteredLocalTracks.length > 0 ? (
-            <PlaylistTrackRows tracks={filteredLocalTracks} sourceTitle="Local Music" />
+            <PlaylistTrackRows tracks={filteredLocalTracks} sourceTitle={t('navLocalMusic')} />
           ) : (
             <div className="mx-[var(--body-gutter)] mt-8 flex flex-col items-center justify-center rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-6 py-16 text-center">
               <HardDrive size={36} className="mb-3 text-[var(--systemTertiary)]" />
               <div className="type-title-2-emphasized text-[var(--systemPrimary)]">
                 {localFolders.length === 0
-                  ? 'No local or network music sources yet'
-                  : 'No matching audio tracks found'}
+                  ? t('libraryNoLocalSourcesTitle')
+                  : t('libraryNoLocalMatchesTitle')}
               </div>
               <p className="mt-1.5 max-w-md type-body text-[var(--systemSecondary)]">
                 {localFolders.length === 0
-                  ? 'Add Windows music folders, SMB shares (\\\\server\\share), or WebDAV servers in Settings to index and play FLAC, WAV, ALAC, MP3, M4A, Opus, and OGG files.'
-                  : 'Run a library scan or check your source filter / 30-second non-music filter in Settings.'}
+                  ? t('libraryNoLocalSourcesDesc')
+                  : t('libraryNoLocalMatchesDesc')}
               </p>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                 {localFolders.length > 0 && (
@@ -511,7 +515,7 @@ export function LibraryView({ section }: { section: NavSection }) {
                       size={15}
                       className={localMutations.scan.isPending ? 'animate-spin' : ''}
                     />
-                    <span>Scan Library</span>
+                    <span>{t('libraryScanLibrary')}</span>
                   </button>
                 )}
                 <button
@@ -519,7 +523,7 @@ export function LibraryView({ section }: { section: NavSection }) {
                   onClick={() => setActiveSection('settings')}
                   className="rounded-full bg-[var(--button-pill-background-color)] px-5 py-2 type-body-emphasized text-[var(--button-pill-color)] transition-opacity hover:opacity-90"
                 >
-                  Open Settings
+                  {t('libraryOpenSettings')}
                 </button>
               </div>
             </div>
@@ -539,10 +543,7 @@ export function LibraryView({ section }: { section: NavSection }) {
             ))}
           </ul>
         ) : (
-          emptyBlock(
-            'No Artists yet',
-            'Sign in with YouTube Music or play songs to see your library artists here.',
-          )
+          emptyBlock(t('libraryNoArtistsTitle'), t('libraryNoArtistsDesc'))
         ))}
 
       {section === 'library-albums' &&
@@ -557,10 +558,7 @@ export function LibraryView({ section }: { section: NavSection }) {
             ))}
           </ul>
         ) : (
-          emptyBlock(
-            'No Albums yet',
-            'Sign in with YouTube Music or save albums to see your collection here.',
-          )
+          emptyBlock(t('libraryNoAlbumsTitle'), t('libraryNoAlbumsDesc'))
         ))}
 
       {section === 'library-made-for-you' &&
@@ -574,10 +572,7 @@ export function LibraryView({ section }: { section: NavSection }) {
             ))}
           </div>
         ) : (
-          emptyBlock(
-            'Personalized mixes',
-            'Explore and play songs from Home or New to build your Made for You mixes.',
-          )
+          emptyBlock(t('libraryPersonalizedMixesTitle'), t('libraryPersonalizedMixesDesc'))
         ))}
 
       {section === 'library-playlists' && (
@@ -592,10 +587,10 @@ export function LibraryView({ section }: { section: NavSection }) {
                 <Heart size={46} className="fill-white/90 text-white" />
               </div>
               <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
-                {signedIn ? 'Liked Music' : 'Favorite Songs'}
+                {signedIn ? t('navLikedMusic') : t('navFavoriteSongs')}
               </span>
               <span className="truncate type-callout text-[var(--systemSecondary)]">
-                {effectiveSongs.length} {effectiveSongs.length === 1 ? 'song' : 'songs'}
+                {t('librarySongCount', { count: effectiveSongs.length })}
               </span>
             </button>
           </li>
@@ -610,10 +605,10 @@ export function LibraryView({ section }: { section: NavSection }) {
                 <ListMusic size={46} />
               </div>
               <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
-                Recently Played
+                {t('navRecentlyPlayed')}
               </span>
               <span className="truncate type-callout text-[var(--systemSecondary)]">
-                {recentTracks.length} {recentTracks.length === 1 ? 'song' : 'songs'}
+                {t('librarySongCount', { count: recentTracks.length })}
               </span>
             </button>
           </li>
@@ -628,10 +623,10 @@ export function LibraryView({ section }: { section: NavSection }) {
                 <HardDrive size={46} />
               </div>
               <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
-                Local Music
+                {t('navLocalMusic')}
               </span>
               <span className="truncate type-callout text-[var(--systemSecondary)]">
-                {localTracksRaw.length} {localTracksRaw.length === 1 ? 'song' : 'songs'}
+                {t('librarySongCount', { count: localTracksRaw.length })}
               </span>
             </button>
           </li>
@@ -668,29 +663,11 @@ export function LibraryView({ section }: { section: NavSection }) {
                     {playlist.title}
                   </span>
                   <span className="truncate type-callout text-[var(--systemSecondary)]">
-                    {playlist.subtitle || 'Playlist'}
+                    {playlist.subtitle || t('commonPlaylist')}
                   </span>
                 </button>
               </li>
             ))}
-
-          <li>
-            <button
-              type="button"
-              onClick={() => setActiveSection('library-local')}
-              className="group flex w-full flex-col text-left"
-            >
-              <div className="artwork-stroke relative grid aspect-square w-full place-items-center overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[linear-gradient(145deg,#10b981,#064e3b)] text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
-                <HardDrive size={46} />
-              </div>
-              <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
-                Local Music
-              </span>
-              <span className="truncate type-callout text-[var(--systemSecondary)]">
-                {localTracksRaw.length} {localTracksRaw.length === 1 ? 'song' : 'songs'}
-              </span>
-            </button>
-          </li>
 
           {signedIn &&
             loadingPlaylists &&

@@ -2,6 +2,7 @@ import { ChevronLeft, ListMusic, RefreshCw } from 'lucide-react';
 import { PlaylistTrackRows } from '@/components/LibraryView';
 import { usePlaylistTracksQuery } from '@/hooks/useMusicQueries';
 import { sizedArtwork } from '@/lib/artwork';
+import { useI18n } from '@/lib/i18n';
 import { extractErrorMessage } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -16,10 +17,11 @@ export function PlaylistView({
   initialTitle,
   initialThumbnail,
 }: PlaylistViewProps) {
+  const { t } = useI18n();
   const goBackDetail = usePlayerStore((s) => s.goBackDetail);
   const { data: tracks = [], isLoading, isError, error, refetch } = usePlaylistTracksQuery(browseId);
 
-  const title = initialTitle || 'Playlist';
+  const title = initialTitle || t('commonPlaylist');
   const coverUrl = initialThumbnail || tracks[0]?.thumbnailUrl || null;
 
   return (
@@ -28,13 +30,15 @@ export function PlaylistView({
         <button
           type="button"
           onClick={goBackDetail}
-          aria-label="Back"
-          title="Back"
+          aria-label={t('commonBack')}
+          title={t('commonBack')}
           className="inline-grid size-9 flex-none place-items-center rounded-full bg-[var(--systemQuinary)] text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)]"
         >
           <ChevronLeft size={20} strokeWidth={2.2} />
         </button>
-        <span className="type-callout-emphasized text-[var(--systemSecondary)]">Playlist</span>
+        <span className="type-callout-emphasized text-[var(--systemSecondary)]">
+          {t('commonPlaylist')}
+        </span>
       </div>
 
       <div className="mx-[var(--body-gutter)] mt-5 flex flex-col gap-6 sm:flex-row sm:items-end">
@@ -57,8 +61,8 @@ export function PlaylistView({
           <h1 className="truncate type-header-emphasized text-[var(--systemPrimary)]">{title}</h1>
           <p className="type-body text-[var(--systemSecondary)]">
             {isLoading && tracks.length === 0
-              ? 'Loading tracks...'
-              : `${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'}`}
+              ? t('playlistLoadingTracks')
+              : t('librarySongCount', { count: tracks.length })}
           </p>
         </div>
       </div>
@@ -75,7 +79,7 @@ export function PlaylistView({
       ) : isError ? (
         <div className="mx-[var(--body-gutter)] mt-8 rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-6">
           <div className="type-title-3-emphasized text-[var(--systemPrimary)]">
-            Unable to load {title}
+            {t('playlistUnableToLoad', { title })}
           </div>
           <p className="mt-1 type-body text-[var(--systemSecondary)]">
             {extractErrorMessage(error)}
@@ -86,7 +90,7 @@ export function PlaylistView({
             className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--button-pill-background-color)] px-4 py-1.5 type-body-emphasized text-[var(--button-pill-color)]"
           >
             <RefreshCw size={14} />
-            <span>Retry</span>
+            <span>{t('commonRetry')}</span>
           </button>
         </div>
       ) : tracks.length > 0 ? (
@@ -94,10 +98,10 @@ export function PlaylistView({
       ) : (
         <div className="mx-[var(--body-gutter)] mt-8 flex flex-col items-center justify-center rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-6 py-16 text-center">
           <div className="type-title-2-emphasized text-[var(--systemPrimary)]">
-            This playlist is empty
+            {t('playlistEmptyTitle')}
           </div>
           <p className="mt-1.5 max-w-md type-body text-[var(--systemSecondary)]">
-            Songs added to this YouTube Music playlist will appear here.
+            {t('playlistEmptyDesc')}
           </p>
         </div>
       )}

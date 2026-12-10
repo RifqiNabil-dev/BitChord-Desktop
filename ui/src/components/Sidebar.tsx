@@ -37,6 +37,7 @@ import {
   useYouTubeAuthMutations,
   useYouTubeAuthQuery,
 } from '@/hooks/useMusicQueries';
+import { useI18n, type I18nKey } from '@/lib/i18n';
 import { usePlayerStore, type NavSection } from '@/stores/usePlayerStore';
 
 interface SidebarProps {
@@ -45,22 +46,22 @@ interface SidebarProps {
 
 interface NavItem {
   id: NavSection;
-  label: string;
+  labelKey: I18nKey;
   Icon: (props: NavIconProps) => React.ReactNode;
 }
 
 const PRIMARY: NavItem[] = [
-  { id: 'search', label: 'Search', Icon: SearchIcon },
-  { id: 'home', label: 'Home', Icon: HomeIcon },
-  { id: 'new', label: 'New', Icon: NewIcon },
+  { id: 'search', labelKey: 'navSearch', Icon: SearchIcon },
+  { id: 'home', labelKey: 'navHome', Icon: HomeIcon },
+  { id: 'new', labelKey: 'navNew', Icon: NewIcon },
 ];
 
 const LIBRARY: NavItem[] = [
-  { id: 'library-recent', label: 'Recently Played', Icon: RecentlyAddedIcon },
-  { id: 'library-artists', label: 'Artists', Icon: ArtistsIcon },
-  { id: 'library-albums', label: 'Albums', Icon: AlbumsIcon },
-  { id: 'library-songs', label: 'Songs', Icon: SongsIcon },
-  { id: 'library-made-for-you', label: 'Made for You', Icon: MadeForYouIcon },
+  { id: 'library-recent', labelKey: 'navRecentlyPlayed', Icon: RecentlyAddedIcon },
+  { id: 'library-artists', labelKey: 'navArtists', Icon: ArtistsIcon },
+  { id: 'library-albums', labelKey: 'navAlbums', Icon: AlbumsIcon },
+  { id: 'library-songs', labelKey: 'navSongs', Icon: SongsIcon },
+  { id: 'library-made-for-you', labelKey: 'navMadeForYou', Icon: MadeForYouIcon },
 ];
 
 const itemClass =
@@ -70,6 +71,7 @@ const iconClass =
 const sectionHeaderClass = 'mt-4 px-2 py-1 type-callout-emphasized text-[var(--systemSecondary)]';
 
 export function Sidebar({ addonCount }: SidebarProps) {
+  const { t } = useI18n();
   const activeSection = usePlayerStore((s) => s.activeSection);
   const detailStack = usePlayerStore((s) => s.detailStack);
   const currentDetail = detailStack[detailStack.length - 1] ?? null;
@@ -162,7 +164,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
     }
   };
 
-  const renderNavItem = ({ id, label, Icon }: NavItem) => {
+  const renderNavItem = ({ id, labelKey, Icon }: NavItem) => {
     const selected = !hasDetailOpen && activeSection === id;
     return (
       <li key={id}>
@@ -173,7 +175,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
           className={itemClass}
         >
           <Icon size={24} className={iconClass} />
-          <span className="min-w-0 truncate">{label}</span>
+          <span className="min-w-0 truncate">{t(labelKey)}</span>
         </button>
       </li>
     );
@@ -206,7 +208,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
       <div className="relative z-1 min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-1 [mask-image:linear-gradient(180deg,transparent_0%,#000_10px,#000_calc(100%-12px),transparent_100%)]">
         <ul className="flex flex-col">{PRIMARY.map(renderNavItem)}</ul>
 
-        <h2 className={sectionHeaderClass}>Library</h2>
+        <h2 className={sectionHeaderClass}>{t('navLibrary')}</h2>
         <ul className="flex flex-col">
           {LIBRARY.map(renderNavItem)}
           <li>
@@ -219,7 +221,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
               <span className={iconClass}>
                 <HardDrive size={17} strokeWidth={1.9} />
               </span>
-              <span className="min-w-0 flex-1 truncate">Local Music</span>
+              <span className="min-w-0 flex-1 truncate">{t('navLocalMusic')}</span>
               {localTracks.length > 0 && (
                 <span className="tabular-nums ml-auto text-[11px] text-[var(--systemTertiary)]">
                   {localTracks.length}
@@ -229,7 +231,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
           </li>
         </ul>
 
-        <h2 className={sectionHeaderClass}>Playlists</h2>
+        <h2 className={sectionHeaderClass}>{t('navPlaylists')}</h2>
         <ul className="flex flex-col">
           <li>
             <button
@@ -239,7 +241,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
               className={itemClass}
             >
               <AllPlaylistsIcon size={24} className={iconClass} />
-              <span className="min-w-0 truncate">All Playlists</span>
+              <span className="min-w-0 truncate">{t('navAllPlaylists')}</span>
             </button>
           </li>
           <li>
@@ -253,7 +255,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
                 <Heart size={16} strokeWidth={1.9} />
               </span>
               <span className="min-w-0 flex-1 truncate">
-                {signedIn ? 'Liked Music' : 'Favorite Songs'}
+                {signedIn ? t('navLikedMusic') : t('navFavoriteSongs')}
               </span>
               {favoritesPlaying ? (
                 <PlayingIndicator
@@ -334,7 +336,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
                 {authStatus?.displayName || 'YouTube Music'}
               </div>
               <div className="truncate text-[10.5px] leading-[13px] text-[var(--systemSecondary)]">
-                {authStatus?.email || 'Switch account'}
+                {authStatus?.email || t('navSwitchAccountLower')}
               </div>
             </div>
             <ChevronsUpDown
@@ -351,7 +353,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
             className="flex h-9 w-full items-center justify-center gap-2 rounded-[11px] bg-[var(--keyColor)]/15 px-3 text-[12.5px] font-semibold text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25 disabled:opacity-50"
           >
             <LogIn size={15} strokeWidth={2.1} />
-            <span className="truncate">Sign in with YouTube Music</span>
+            <span className="truncate">{t('navSignInYtm')}</span>
           </button>
         )}
 
@@ -363,14 +365,14 @@ export function Sidebar({ addonCount }: SidebarProps) {
           <span className="inline-grid size-6 flex-none place-items-center text-[var(--keyColor)]">
             <Puzzle size={17} strokeWidth={1.9} />
           </span>
-          <span className="min-w-0 flex-1 truncate">Add-ons</span>
+          <span className="min-w-0 flex-1 truncate">{t('navAddons')}</span>
           <span
             className={`tabular-nums ml-auto rounded-full px-1.5 py-0.5 text-[10px] leading-[12px] font-semibold ${
               activeAddonCount > 0
                 ? 'bg-[var(--keyColor)]/20 text-[var(--keyColor)]'
                 : 'bg-[var(--systemQuaternary)] text-[var(--systemSecondary)]'
             }`}
-            title={`${activeAddonCount} active add-on(s)`}
+            title={t('navActiveAddonsTitle', { count: activeAddonCount })}
           >
             {activeAddonCount}
           </span>
@@ -383,8 +385,8 @@ export function Sidebar({ addonCount }: SidebarProps) {
           <button
             type="button"
             onClick={toggleSettings}
-            aria-label={inSettings ? 'Close Settings' : 'Settings'}
-            title={inSettings ? 'Back to previous page' : 'Settings'}
+            aria-label={inSettings ? t('navCloseSettings') : t('navSettings')}
+            title={inSettings ? t('navCloseSettings') : t('navSettings')}
             aria-current={inSettings ? 'page' : undefined}
             className="grid size-7 flex-none place-items-center rounded-[8px] text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuinary)] hover:text-[var(--systemPrimary)] aria-[current=page]:bg-[var(--systemQuinary)] aria-[current=page]:text-[var(--keyColor)]"
           >
@@ -404,7 +406,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
             className="glass-pill animate-menu-in fixed z-50 w-[264px] rounded-[14px] p-1.5 text-[12.5px] text-[var(--systemPrimary)]"
           >
             <div className="px-2.5 pt-1.5 pb-1 text-[10.5px] font-semibold tracking-[0.08em] text-[var(--systemTertiary)] uppercase">
-              Switch Account
+              {t('navSwitchAccount')}
             </div>
 
             <div className="max-h-[240px] space-y-0.5 overflow-y-auto">
@@ -501,7 +503,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
               className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left font-semibold text-[var(--keyColor)] transition-colors hover:bg-white/10 disabled:opacity-50"
             >
               <UserPlus size={14} strokeWidth={2.2} />
-              <span>Add another account</span>
+              <span>{t('navAddAnotherAccount')}</span>
             </button>
           </div>,
           document.body,

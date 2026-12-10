@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAddonMutations, useAddonsQuery } from '@/hooks/useMusicQueries';
+import { useI18n } from '@/lib/i18n';
 import {
   extractErrorMessage,
   parseAddonQualityOptions,
@@ -21,6 +22,7 @@ import {
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
 export function AddonManagerModal() {
+  const { t } = useI18n();
   const open = usePlayerStore((s) => s.addonModalOpen);
   const setOpen = usePlayerStore((s) => s.setAddonModalOpen);
 
@@ -41,7 +43,7 @@ export function AddonManagerModal() {
 
     const normalizedCandidate = trimmed.replace(/\/+$/, '').replace(/\/[^/]+\.json$/i, '');
     if (addons.some((a) => a.baseUrl === normalizedCandidate)) {
-      setInstallError('This add-on URL is already installed.');
+      setInstallError(t('addonAlreadyInstalled'));
       return;
     }
 
@@ -86,9 +88,9 @@ export function AddonManagerModal() {
               <Puzzle className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-[16px] leading-[20px] font-bold">Add-on Manager</h2>
+              <h2 className="text-[16px] leading-[20px] font-bold">{t('addonManagerTitle')}</h2>
               <p className="text-[12px] text-[var(--systemSecondary)]">
-                Remote HTTP/JSON lossless audio sources (falls back to YouTube Music automatically)
+                {t('addonManagerSubtitle')}
               </p>
             </div>
           </div>
@@ -96,7 +98,7 @@ export function AddonManagerModal() {
           <button
             type="button"
             onClick={() => setOpen(false)}
-            aria-label="Close Add-on Manager"
+            aria-label={t('addonManagerClose')}
             className="rounded-full p-1.5 text-[var(--systemSecondary)] hover:bg-white/10 hover:text-[var(--systemPrimary)]"
           >
             <X className="h-4 w-4" />
@@ -109,7 +111,7 @@ export function AddonManagerModal() {
             htmlFor="addon-manifest-url"
             className="block text-[11px] font-semibold tracking-wider text-[var(--systemTertiary)] uppercase"
           >
-            Install via manifest.json URL
+            {t('addonInstallLabel')}
           </label>
           <div className="mt-2 flex gap-2">
             <input
@@ -133,7 +135,7 @@ export function AddonManagerModal() {
               ) : (
                 <Plus className="h-4 w-4" />
               )}
-              <span>Install</span>
+              <span>{t('addonInstallBtn')}</span>
             </button>
           </div>
           {installError && (
@@ -148,16 +150,16 @@ export function AddonManagerModal() {
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           {isLoading ? (
             <div className="py-10 text-center text-[13px] text-[var(--systemSecondary)]">
-              Loading installed add-ons...
+              {t('addonLoading')}
             </div>
           ) : addons.length === 0 ? (
             <div className="rounded-[12px] border border-dashed border-[var(--labelDivider)] py-10 text-center">
               <Puzzle className="mx-auto mb-2.5 h-7 w-7 text-[var(--systemTertiary)]" />
               <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
-                No add-ons installed
+                {t('addonEmptyTitle')}
               </div>
               <p className="mx-auto mt-1 max-w-sm text-[12px] text-[var(--systemSecondary)]">
-                Paste a Stremio-style BitChord <code className="rounded bg-white/10 px-1">manifest.json</code> URL above to unlock Hi-Res FLAC streaming.
+                {t('addonEmptyDesc')}
               </p>
             </div>
           ) : (
@@ -181,7 +183,7 @@ export function AddonManagerModal() {
                         <div className="flex items-center gap-2">
                           <span
                             className={`h-2 w-2 shrink-0 rounded-full ${statusColor}`}
-                            title={addon.enabled ? 'Active & Healthy' : 'Disabled'}
+                            title={addon.enabled ? t('addonActiveHealthy') : t('addonDisabled')}
                           />
                           <span className="truncate text-[14px] font-bold text-[var(--systemPrimary)]">
                             {addon.name}
@@ -208,19 +210,19 @@ export function AddonManagerModal() {
                           {addon.capabilities.checkValidLossless && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-[var(--keyColor)]/15 px-2 py-0.5 text-[10px] font-semibold text-[var(--keyColor)]">
                               <Sparkles className="h-3 w-3" />
-                              <span>Lossless Verified</span>
+                              <span>{t('addonLosslessVerified')}</span>
                             </span>
                           )}
                           {addon.capabilities.allowDownloads && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-[var(--systemBlue)]/15 px-2 py-0.5 text-[10px] font-semibold text-[var(--systemBlue)]">
                               <Download className="h-3 w-3" />
-                              <span>Downloads</span>
+                              <span>{t('addonDownloads')}</span>
                             </span>
                           )}
                           {addon.capabilities.bitchordAuth && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-[var(--systemRed)]/15 px-2 py-0.5 text-[10px] font-semibold text-[var(--systemRed)]">
                               <ShieldCheck className="h-3 w-3" />
-                              <span>Auth Required</span>
+                              <span>{t('addonAuthRequired')}</span>
                             </span>
                           )}
                         </div>
@@ -232,8 +234,8 @@ export function AddonManagerModal() {
                           type="button"
                           onClick={() => handleMove(idx, -1)}
                           disabled={idx === 0 || reorder.isPending}
-                          title="Move up priority"
-                          aria-label={`Move ${addon.name} up`}
+                          title={t('addonMoveUp')}
+                          aria-label={`${t('addonMoveUp')} ${addon.name}`}
                           className="rounded-md p-1.5 text-[var(--systemSecondary)] hover:bg-white/10 hover:text-[var(--systemPrimary)] disabled:opacity-30"
                         >
                           <ArrowUp className="h-3.5 w-3.5" />
@@ -242,8 +244,8 @@ export function AddonManagerModal() {
                           type="button"
                           onClick={() => handleMove(idx, 1)}
                           disabled={idx === addons.length - 1 || reorder.isPending}
-                          title="Move down priority"
-                          aria-label={`Move ${addon.name} down`}
+                          title={t('addonMoveDown')}
+                          aria-label={`${t('addonMoveDown')} ${addon.name}`}
                           className="rounded-md p-1.5 text-[var(--systemSecondary)] hover:bg-white/10 hover:text-[var(--systemPrimary)] disabled:opacity-30"
                         >
                           <ArrowDown className="h-3.5 w-3.5" />
@@ -286,7 +288,7 @@ export function AddonManagerModal() {
                     {qualityOptions.length >= 2 && (
                       <div className="mt-3 flex items-center justify-between border-t border-[var(--labelDivider)] pt-2.5">
                         <span className="text-[11px] font-semibold text-[var(--systemSecondary)]">
-                          Preferred Stream Quality
+                          {t('addonPreferredQuality')}
                         </span>
                         <select
                           value={addon.pickedQuality ?? qualityOptions[0].value}
@@ -311,21 +313,21 @@ export function AddonManagerModal() {
                     {/* Remove Confirmation */}
                     {isConfirming && (
                       <div className="mt-3 flex items-center justify-between rounded-[8px] border border-[var(--systemRed)]/35 bg-[var(--systemRed)]/10 px-3 py-2 text-[12px]">
-                        <span>Remove &ldquo;{addon.name}&rdquo; permanently?</span>
+                        <span>{t('addonConfirmRemove', { name: addon.name })}</span>
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
                             onClick={() => setConfirmRemoveId(null)}
                             className="rounded-full px-2.5 py-1 text-[11px] font-semibold text-[var(--systemSecondary)] hover:text-[var(--systemPrimary)]"
                           >
-                            Cancel
+                            {t('commonCancel')}
                           </button>
                           <button
                             type="button"
                             onClick={() => handleConfirmRemove(addon.id)}
                             className="rounded-full bg-[var(--systemRed)] px-3 py-1 text-[11px] font-semibold text-white"
                           >
-                            Remove
+                            {t('commonRemove')}
                           </button>
                         </div>
                       </div>

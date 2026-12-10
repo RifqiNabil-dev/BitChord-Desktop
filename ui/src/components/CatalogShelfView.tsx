@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, Disc3, ListEnd, ListPlus, ListStart, User } 
 import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport';
 import { PlayingIndicator } from '@/components/PlayingIndicator';
 import { sizedArtwork } from '@/lib/artwork';
+import { useI18n } from '@/lib/i18n';
 import type { ArtistRef, CatalogItem, CatalogShelf, Track } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -148,6 +149,7 @@ export function ShelfArrows({
 
 /** Square Album, Playlist, or Song Lockup Card matching upstream Lockups.tsx */
 export function SquareCatalogCard({ item }: { item: CatalogItem }) {
+  const { t } = useI18n();
   const playTrackNow = usePlayerStore((s) => s.playTrackNow);
   const queueEnd = usePlayerStore((s) => s.queueEnd);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
@@ -222,8 +224,8 @@ export function SquareCatalogCard({ item }: { item: CatalogItem }) {
 
             <button
               type="button"
-              aria-label={`Add ${item.title} to queue`}
-              title="Add to Queue"
+              aria-label={`${t('playerAddToQueue')} ${item.title}`}
+              title={t('playerAddToQueue')}
               onClick={(e) => {
                 e.stopPropagation();
                 queueEnd(catalogItemToTrack(item));
@@ -300,6 +302,7 @@ export function TrackLockupRow({
   track: Track;
   onPlay: () => void;
 }) {
+  const { t } = useI18n();
   const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
   const status = usePlayerStore((s) => s.playback.status);
   const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
@@ -390,8 +393,8 @@ export function TrackLockupRow({
       <div className="flex items-center gap-0.5 opacity-0 transition-opacity duration-100 group-hover/track:opacity-100">
         <button
           type="button"
-          title="Play Next"
-          aria-label={`Play ${track.title} next`}
+          title={t('playerPlayNext')}
+          aria-label={`${t('playerPlayNext')} ${track.title}`}
           onClick={(e) => {
             e.stopPropagation();
             queueNext(track);
@@ -402,8 +405,8 @@ export function TrackLockupRow({
         </button>
         <button
           type="button"
-          title="Add to Queue"
-          aria-label={`Add ${track.title} to queue`}
+          title={t('playerAddToQueue')}
+          aria-label={`${t('playerAddToQueue')} ${track.title}`}
           onClick={(e) => {
             e.stopPropagation();
             queueEnd(track);

@@ -6,12 +6,13 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    AddonCapabilityFlags, AddonConfig, AddonResolutionMode, BackupAddonRecord,
-    BackupAppSettingRecord, BackupImportSummary, BackupPayload, BackupPlaylistRecord,
-    BackupPlaylistTrackRecord, DiscordRpcSettings, DspSettings, LocalFolder, LocalLibrarySettings,
-    LocalSourceKind, LocalTrack, LyricDocument, LyricSyncType, PlaybackHistoryEntry,
-    ReplayAlbumStat, ReplayArtistStat, ReplaySongStat, ReplayStats, StoredAuthSession,
-    BACKUP_FORMAT_VERSION, NON_MUSIC_FILTER_MIN_DURATION_MS,
+    is_valid_ui_zoom_percent, AddonCapabilityFlags, AddonConfig, AddonResolutionMode,
+    BackupAddonRecord, BackupAppSettingRecord, BackupImportSummary, BackupPayload,
+    BackupPlaylistRecord, BackupPlaylistTrackRecord, DiscordRpcSettings, DspSettings, LocalFolder,
+    LocalLibrarySettings, LocalSourceKind, LocalTrack, LyricDocument, LyricSyncType,
+    LyricsSourcesConfig, PlaybackHistoryEntry, ReplayAlbumStat, ReplayArtistStat, ReplaySongStat,
+    ReplayStats, StoredAuthSession, UiContentPreferences, BACKUP_FORMAT_VERSION,
+    NON_MUSIC_FILTER_MIN_DURATION_MS, VALID_UI_ZOOM_LEVELS,
 };
 
 const CURRENT_SCHEMA_VERSION: i32 = 5;
@@ -23,6 +24,8 @@ pub const SETTING_DISCORD_CLIENT_ID: &str = "discord_client_id";
 pub const SETTING_AUDIO_DSP_SETTINGS: &str = "audio_dsp_settings";
 pub const SETTING_AUDIO_OUTPUT_DEVICE: &str = "audio_output_device";
 pub const SETTING_LOCAL_FILTER_NON_MUSIC: &str = "local_filter_non_music";
+pub const SETTING_UI_CONTENT_PREFERENCES: &str = "ui_content_preferences";
+pub const SETTING_LYRICS_SOURCES_CONFIG: &str = "lyrics_sources_config";
 
 /// Thread-safe SQLite persistence layer backed by `rusqlite` (`bundled`).
 pub struct Database {
@@ -672,6 +675,77 @@ impl Database {
             .map(ToOwned::to_owned);
         let saved = self.set_dsp_settings(&settings)?;
         Ok(saved.output_device_name)
+    }
+
+    /// Reads persisted `UiContentPreferences` from `app_settings` with safe defaults.
+    pub fn get_ui_content_preferences(&self) -> CoreResult<UiContentPreferences> {
+        let prefs = self
+            .get_setting(SETTING_UI_CONTENT_PREFERENCES)?
+            .and_then(|raw| serde_json::from_str::<UiContentPreferences>(&raw).ok())
+            .unwrap_or_default();
+        Ok(prefs.normalized())
+    }
+
+    /// Persists `UiContentPreferences` to `app_settings` and returns the normalized preferences.
+    pub fn set_ui_content_preferences(
+        &self,
+        prefs: &UiContentPreferences,
+    ) -> CoreResult<UiContentPreferences> {
+        let normalized = prefs.normalized();
+        let json = serde_json::to_string(&normalized).map_err(|e| {
+            crate::error::CoreError::InvalidInput(format!(
+                "Failed to serialize ui_content_preferences: {e}"
+            ))
+        })?;
+        self.set_setting(SETTING_UI_CONTENT_PREFERENCES, &json)?;
+        Ok(normalized)
+    }
+
+    /// Validates `zoom_percent` against `VALID_UI_ZOOM_LEVELS` and persists it in `app_settings`.
+    pub fn set_ui_zoom_percent(&self, zoom_percent: u32) -> CoreResult<u32> {
+        if !is_valid_ui_zoom_percent(zoom_percent) {
+            return Err(CoreError::InvalidInput(format!(
+                "Invalid zoom level {zoom_percent}; expected one of {:?}",
+                VALID_UI_ZOOM_LEVELS
+            )));
+        }
+        let mut prefs = self.get_ui_content_preferences()?;
+        prefs.ui_zoom_percent = zoom_percent;
+        let saved = self.set_ui_content_preferences(&prefs)?;
+        Ok(saved.ui_zoom_percent)
+    }
+
+    /// Reads the ordered priority and enablement list of all 11 lyrics providers from `app_settings`.
+    pub fn get_lyrics_sources_config(&self) -> CoreResult<LyricsSourcesConfig> {
+        let cfg = self
+            .get_setting(SETTING_LYRICS_SOURCES_CONFIG)?
+            .and_then(|raw| serde_json::from_str::<LyricsSourcesConfig>(&raw).ok())
+            .unwrap_or_default();
+        Ok(cfg.normalized())
+    }
+
+    /// Persists `LyricsSourcesConfig` into `app_settings` and invalidates cached lyrics so
+    /// priority/toggle updates take effect immediately on the next lookup.
+    pub fn set_lyrics_sources_config(
+        &self,
+        config: &LyricsSourcesConfig,
+    ) -> CoreResult<LyricsSourcesConfig> {
+        let normalized = config.normalized();
+        let json = serde_json::to_string(&normalized).map_err(|e| {
+            crate::error::CoreError::InvalidInput(format!(
+                "Failed to serialize lyrics_sources_config: {e}"
+            ))
+        })?;
+        self.set_setting(SETTING_LYRICS_SOURCES_CONFIG, &json)?;
+        let _ = self.clear_lyrics_cache();
+        Ok(normalized)
+    }
+
+    /// Clears all entries from `lyrics_cache`.
+    pub fn clear_lyrics_cache(&self) -> CoreResult<usize> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let deleted = conn.execute("DELETE FROM lyrics_cache", [])?;
+        Ok(deleted)
     }
 
     /// Reads a non-expired `LyricDocument` from `lyrics_cache`.
@@ -2135,5 +2209,86 @@ mod tests {
         // Original restored data must remain intact after rollback
         assert_eq!(dst.get_replay_stats(None).unwrap().total_plays, 1);
         assert_eq!(dst.list_addons().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_ui_content_preferences_and_zoom_validation() {
+        let db = Database::open_in_memory().unwrap();
+        let defaults = db.get_ui_content_preferences().unwrap();
+        assert!(!defaults.prefer_music_only);
+        assert!(!defaults.hide_recents);
+        assert!(!defaults.hide_videos_from_home);
+        assert!(!defaults.hide_top_picks);
+        assert!(!defaults.hide_moods);
+        assert_eq!(defaults.ui_zoom_percent, 100);
+        assert!(defaults.blur_unfocused_lyrics);
+        assert_eq!(defaults.app_language, "id");
+
+        let updated = db
+            .set_ui_content_preferences(&UiContentPreferences {
+                prefer_music_only: true,
+                hide_recents: true,
+                hide_videos_from_home: true,
+                hide_top_picks: false,
+                hide_moods: true,
+                ui_zoom_percent: 120,
+                blur_unfocused_lyrics: false,
+                app_language: "EN".to_string(),
+            })
+            .unwrap();
+        assert_eq!(updated.app_language, "en");
+        assert_eq!(updated.ui_zoom_percent, 120);
+        assert!(!updated.blur_unfocused_lyrics);
+
+        assert_eq!(db.set_ui_zoom_percent(80).unwrap(), 80);
+        assert_eq!(db.get_ui_content_preferences().unwrap().ui_zoom_percent, 80);
+        assert!(db.set_ui_zoom_percent(85).is_err());
+        assert!(db.set_ui_zoom_percent(200).is_err());
+    }
+
+    #[test]
+    fn test_lyrics_sources_config_normalization_and_cache_invalidation() {
+        use crate::models::{LyricsSourceConfig, CANONICAL_LYRICS_SOURCES};
+
+        let db = Database::open_in_memory().unwrap();
+        let defaults = db.get_lyrics_sources_config().unwrap();
+        assert_eq!(defaults.sources.len(), 11);
+        assert_eq!(defaults.sources[0].id, "LRC_RED");
+        assert_eq!(defaults.sources[10].id, "GENIUS");
+        assert!(defaults.sources.iter().all(|s| s.enabled));
+
+        // Seed lyrics cache, then update config and ensure cache is invalidated.
+        let doc = LyricDocument {
+            provider: "lrc_red".to_string(),
+            sync_type: LyricSyncType::WordSynced,
+            lines: Vec::new(),
+            raw_ttml: None,
+        };
+        db.put_cached_lyrics("test_key", &doc, 3600).unwrap();
+        assert!(db.get_cached_lyrics("test_key").unwrap().is_some());
+
+        let custom = LyricsSourcesConfig {
+            sources: vec![
+                LyricsSourceConfig {
+                    id: "lrclib".to_string(),
+                    enabled: true,
+                },
+                LyricsSourceConfig {
+                    id: "LRC_RED".to_string(),
+                    enabled: false,
+                },
+                LyricsSourceConfig {
+                    id: "UNKNOWN_PROVIDER".to_string(),
+                    enabled: true,
+                },
+            ],
+        };
+        let saved = db.set_lyrics_sources_config(&custom).unwrap();
+        assert_eq!(saved.sources.len(), CANONICAL_LYRICS_SOURCES.len());
+        assert_eq!(saved.sources[0].id, "LRCLIB");
+        assert!(saved.sources[0].enabled);
+        assert_eq!(saved.sources[1].id, "LRC_RED");
+        assert!(!saved.sources[1].enabled);
+        assert!(db.get_cached_lyrics("test_key").unwrap().is_none());
     }
 }

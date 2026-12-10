@@ -1,21 +1,27 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   AudioLines,
   Check,
   ChevronDown,
   Database,
   Download,
+  Eye,
   Filter,
   FolderOpen,
   FolderPlus,
   Gamepad2,
   Globe,
   HardDrive,
+  Languages,
   Loader2,
   LogIn,
   LogOut,
+  Mic2,
   Monitor,
   Moon,
+  Music,
   Puzzle,
   RefreshCw,
   RotateCcw,
@@ -29,6 +35,7 @@ import {
   User,
   UserPlus,
   Volume2,
+  ZoomIn,
 } from 'lucide-react';
 import {
   useAddonResolutionModeQuery,
@@ -42,67 +49,164 @@ import {
   useLocalFoldersQuery,
   useLocalLibraryMutations,
   useLocalLibrarySettingsQuery,
+  useLyricsSourcesConfigQuery,
   useReplayStatsQuery,
   useSetAddonResolutionModeMutation,
   useSetAudioOutputDeviceMutation,
+  useSetUiZoomLevelMutation,
+  useUiContentPreferencesQuery,
   useUpdateDiscordRpcSettingsMutation,
   useUpdateDspSettingsMutation,
+  useUpdateLyricsSourcesConfigMutation,
+  useUpdateUiContentPreferencesMutation,
   useYouTubeAccountsQuery,
   useYouTubeAuthMutations,
   useYouTubeAuthQuery,
 } from '@/hooks/useMusicQueries';
+import { useI18n } from '@/lib/i18n';
 import {
   DEFAULT_DISCORD_CLIENT_ID,
   DEFAULT_DSP_SETTINGS,
+  DEFAULT_LYRICS_SOURCES_CONFIG,
+  DEFAULT_UI_CONTENT_PREFERENCES,
   EQ_BAND_LABELS,
   EQ_PRESET_GAINS,
+  VALID_UI_ZOOM_LEVELS,
   extractErrorMessage,
   pickLocalFolder,
   type AddonResolutionMode,
+  type AppLanguage,
   type DiscordRpcSettings,
   type DspSettings,
   type EqPreset,
   type LocalScanSummary,
   type LocalSourceKind,
+  type LyricsSourceId,
+  type UiContentPreferences,
 } from '@/lib/tauri';
 import { usePlayerStore, type ThemeMode } from '@/stores/usePlayerStore';
 
-const EQ_PRESET_OPTIONS: Array<{ id: Exclude<EqPreset, 'custom'>; label: string }> = [
-  { id: 'flat', label: 'Flat' },
-  { id: 'bassBoost', label: 'Bass Boost' },
-  { id: 'vocal', label: 'Vocal' },
-  { id: 'treble', label: 'Treble' },
+const EQ_PRESET_OPTIONS: Array<{
+  id: Exclude<EqPreset, 'custom'>;
+  labelKey: 'dspEqFlat' | 'dspEqBassBoost' | 'dspEqVocal' | 'dspEqTreble';
+}> = [
+  { id: 'flat', labelKey: 'dspEqFlat' },
+  { id: 'bassBoost', labelKey: 'dspEqBassBoost' },
+  { id: 'vocal', labelKey: 'dspEqVocal' },
+  { id: 'treble', labelKey: 'dspEqTreble' },
 ];
 
-const THEME_OPTIONS: Array<{ id: ThemeMode; label: string; icon: typeof Moon }> = [
-  { id: 'dark', label: 'Dark', icon: Moon },
-  { id: 'light', label: 'Light', icon: Sun },
-  { id: 'system', label: 'System', icon: Monitor },
+const THEME_OPTIONS: Array<{ id: ThemeMode; labelKey: 'themeDark' | 'themeLight' | 'themeSystem'; icon: typeof Moon }> = [
+  { id: 'dark', labelKey: 'themeDark', icon: Moon },
+  { id: 'light', labelKey: 'themeLight', icon: Sun },
+  { id: 'system', labelKey: 'themeSystem', icon: Monitor },
 ];
+
+const LYRICS_SOURCE_META: Record<
+  LyricsSourceId,
+  { name: string; subtitle: string; syncBadge: 'word' | 'line' | 'plain' }
+> = {
+  LRC_RED: { name: 'LRC.red', subtitle: 'Apple TTML · ISRC direct', syncBadge: 'word' },
+  BINI_LYRICS: { name: 'BiniLyrics', subtitle: 'Apple TTML · ISRC pre-race', syncBadge: 'word' },
+  BETTER_LYRICS: { name: 'BetterLyrics', subtitle: 'Apple TTML syllable sync', syncBadge: 'word' },
+  BETTER_LYRICS_PORTATO: {
+    name: 'BetterLyrics (Portato)',
+    subtitle: 'QQ Music word-synced',
+    syncBadge: 'word',
+  },
+  LYRICS_PLUS: { name: 'LyricsPlus', subtitle: 'Dual-mirror syllable aggregator', syncBadge: 'word' },
+  UNISON: { name: 'Unison', subtitle: 'Community TTML / LRC', syncBadge: 'word' },
+  YOUTUBE_TRANSCRIPT: {
+    name: 'YouTube Transcript',
+    subtitle: 'Official timed captions',
+    syncBadge: 'line',
+  },
+  YOUTUBE_MUSIC: {
+    name: 'YouTube Music',
+    subtitle: 'InnerTube mobile timed lyrics',
+    syncBadge: 'line',
+  },
+  KUGOU: { name: 'KuGou', subtitle: 'Line-synced LRC catalog', syncBadge: 'line' },
+  LRCLIB: { name: 'LRCLIB', subtitle: 'Open synced LRC database', syncBadge: 'line' },
+  GENIUS: { name: 'Genius', subtitle: 'Plain-text lazy fallback', syncBadge: 'plain' },
+};
+
+function ZoomLayoutPreview({
+  variant,
+  active,
+}: {
+  variant: 'dense' | 'default' | 'spacious';
+  active: boolean;
+}) {
+  const cardCount = variant === 'dense' ? 4 : variant === 'default' ? 3 : 2;
+  const gridClass =
+    variant === 'dense'
+      ? 'grid-cols-4 gap-1'
+      : variant === 'default'
+        ? 'grid-cols-3 gap-1.5'
+        : 'grid-cols-2 gap-2';
+  const sidebarWidth = variant === 'dense' ? 'w-[22%]' : variant === 'default' ? 'w-[26%]' : 'w-[30%]';
+  const pillHeight = variant === 'dense' ? 'h-2' : variant === 'default' ? 'h-2.5' : 'h-3';
+
+  return (
+    <div
+      className={`relative flex h-[74px] w-full overflow-hidden rounded-[9px] border p-1.5 transition-colors ${
+        active
+          ? 'border-[var(--keyColor)]/60 bg-[var(--keyColor)]/10'
+          : 'border-[var(--labelDivider)] bg-black/25'
+      }`}
+    >
+      {/* Mini frosted sidebar */}
+      <div className={`${sidebarWidth} flex shrink-0 flex-col gap-1 border-r border-white/10 pr-1.5`}>
+        <div className="h-1.5 w-3/4 rounded-full bg-white/30" />
+        <div className="h-1 w-full rounded-full bg-[var(--keyColor)]/70" />
+        <div className="h-1 w-4/5 rounded-full bg-white/15" />
+        <div className="h-1 w-2/3 rounded-full bg-white/15" />
+      </div>
+      {/* Mini content area + floating player pill */}
+      <div className="flex min-w-0 flex-1 flex-col justify-between pl-1.5">
+        <div className={`grid ${gridClass}`}>
+          {Array.from({ length: cardCount }).map((_, idx) => (
+            <div key={idx} className="space-y-0.5">
+              <div
+                className={`aspect-square w-full rounded-[3px] ${
+                  idx === 0 && active ? 'bg-[var(--keyColor)]/55' : 'bg-white/18'
+                }`}
+              />
+              <div className="h-[2.5px] w-4/5 rounded-full bg-white/20" />
+            </div>
+          ))}
+        </div>
+        <div className={`${pillHeight} mx-auto w-3/4 rounded-full bg-white/25`} />
+      </div>
+    </div>
+  );
+}
 
 const ADDON_RESOLUTION_OPTIONS: Array<{
   id: AddonResolutionMode;
-  label: string;
-  description: string;
+  labelKey: 'runtimeModeBeforePlay' | 'runtimeModeManual' | 'runtimeModeDisabled';
+  descKey: 'runtimeModeBeforePlayDesc' | 'runtimeModeManualDesc' | 'runtimeModeDisabledDesc';
 }> = [
   {
     id: 'beforePlay',
-    label: 'Resolve Sebelum Putar',
-    description: 'Resolve stream lossless dari add-on terlebih dahulu sebelum playback dimulai.',
+    labelKey: 'runtimeModeBeforePlay',
+    descKey: 'runtimeModeBeforePlayDesc',
   },
   {
     id: 'manualOnDemand',
-    label: 'Manual / On-Demand',
-    description: 'Langsung putar YouTube Music tanpa jeda; upgrade manual lewat Stats for Nerds.',
+    labelKey: 'runtimeModeManual',
+    descKey: 'runtimeModeManualDesc',
   },
   {
     id: 'disabled',
-    label: 'YouTube Music Only',
-    description: 'Nonaktifkan lookup add-on dan selalu putar langsung dari YouTube Music.',
+    labelKey: 'runtimeModeDisabled',
+    descKey: 'runtimeModeDisabledDesc',
   },
 ];
 
 export function SettingsView() {
+  const { t } = useI18n();
   const crossfadeSeconds = usePlayerStore((s) => s.playback.crossfadeSeconds);
   const changeCrossfade = usePlayerStore((s) => s.changeCrossfade);
   const theme = usePlayerStore((s) => s.theme);
@@ -110,6 +214,11 @@ export function SettingsView() {
   const setAddonModalOpen = usePlayerStore((s) => s.setAddonModalOpen);
   const setReplayModalOpen = usePlayerStore((s) => s.setReplayModalOpen);
   const { data: appInfo } = useAppInfoQuery();
+  const { data: uiPrefsData } = useUiContentPreferencesQuery();
+  const updateUiPrefsMutation = useUpdateUiContentPreferencesMutation();
+  const setUiZoomMutation = useSetUiZoomLevelMutation();
+  const { data: lyricsSourcesData } = useLyricsSourcesConfigQuery();
+  const updateLyricsSourcesMutation = useUpdateLyricsSourcesConfigMutation();
   const { data: authStatus } = useYouTubeAuthQuery();
   const { data: accounts = [] } = useYouTubeAccountsQuery();
   const { signIn, switchAccount, removeAccount, signOut } = useYouTubeAuthMutations();
@@ -151,6 +260,48 @@ export function SettingsView() {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [clientIdDraft, setClientIdDraft] = useState('');
   const signedIn = Boolean(authStatus?.signedIn);
+
+  const effectiveUiPrefs: UiContentPreferences = uiPrefsData ?? DEFAULT_UI_CONTENT_PREFERENCES;
+  const effectiveLyricsSources = lyricsSourcesData ?? DEFAULT_LYRICS_SOURCES_CONFIG;
+
+  const patchUiPrefs = (patch: Partial<UiContentPreferences>) => {
+    updateUiPrefsMutation.mutate({
+      ...effectiveUiPrefs,
+      ...patch,
+    });
+  };
+
+  const handleSetZoom = (zoomPercent: number) => {
+    setUiZoomMutation.mutate(zoomPercent);
+  };
+
+  const handleMoveLyricsSource = (index: number, delta: -1 | 1) => {
+    const nextIdx = index + delta;
+    if (nextIdx < 0 || nextIdx >= effectiveLyricsSources.sources.length) return;
+    const nextList = [...effectiveLyricsSources.sources];
+    const [moved] = nextList.splice(index, 1);
+    nextList.splice(nextIdx, 0, moved);
+    updateLyricsSourcesMutation.mutate({ sources: nextList });
+  };
+
+  const handleToggleLyricsSource = (id: LyricsSourceId) => {
+    const nextList = effectiveLyricsSources.sources.map((src) =>
+      src.id === id ? { ...src, enabled: !src.enabled } : src,
+    );
+    updateLyricsSourcesMutation.mutate({ sources: nextList });
+  };
+
+  const handleResetLyricsSources = () => {
+    updateLyricsSourcesMutation.mutate({
+      sources: DEFAULT_LYRICS_SOURCES_CONFIG.sources.map((s) => ({ ...s })),
+    });
+  };
+
+  const currentZoomIndex = Math.max(
+    0,
+    VALID_UI_ZOOM_LEVELS.findIndex((lvl) => lvl === effectiveUiPrefs.uiZoomPercent),
+  );
+  const enabledLyricsCount = effectiveLyricsSources.sources.filter((s) => s.enabled).length;
 
   const effectiveDiscordSettings: DiscordRpcSettings = discordSettings ?? {
     enabled: true,
@@ -216,7 +367,7 @@ export function SettingsView() {
     !hasActiveEq;
 
   const formatBalanceLabel = (bal: number) => {
-    if (Math.abs(bal) < 0.01) return 'Center';
+    if (Math.abs(bal) < 0.01) return t('commonCenter');
     const pct = Math.round(Math.abs(bal) * 100);
     return bal < 0 ? `${pct}% L` : `${pct}% R`;
   };
@@ -248,7 +399,7 @@ export function SettingsView() {
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setBackupNotice({
         kind: 'success',
-        text: `Backup exported as bitchord-backup-${dateStamp}.json.`,
+        text: t('backupExportedNotice', { file: `bitchord-backup-${dateStamp}.json` }),
       });
     } catch (err) {
       setBackupNotice({
@@ -269,7 +420,12 @@ export function SettingsView() {
       const summary = await importBackupMutation.mutateAsync(text);
       setBackupNotice({
         kind: 'success',
-        text: `Restored ${summary.playbackHistoryCount} history entries, ${summary.playlistsCount} playlists, ${summary.addonsCount} add-ons, and ${summary.appSettingsCount} settings.`,
+        text: t('backupImportedNotice', {
+          history: summary.playbackHistoryCount,
+          playlists: summary.playlistsCount,
+          addons: summary.addonsCount,
+          settings: summary.appSettingsCount,
+        }),
       });
     } catch (err) {
       setBackupNotice({
@@ -324,11 +480,14 @@ export function SettingsView() {
       setLastScanSummary(summary);
       setLocalNotice({
         kind: summary.errors.length > 0 && summary.tracksIndexed === 0 ? 'error' : 'success',
-        text: `Added "${added.name}" and indexed ${summary.tracksIndexed} track${summary.tracksIndexed === 1 ? '' : 's'}${
-          summary.tracksFilteredOut > 0
-            ? ` (${summary.tracksFilteredOut} clip${summary.tracksFilteredOut === 1 ? '' : 's'} <30s hidden)`
-            : ''
-        }.`,
+        text: t('localNoticeAdded', {
+          name: added.name,
+          count: summary.tracksIndexed,
+          filtered:
+            summary.tracksFilteredOut > 0
+              ? t('localNoticeFilteredSuffix', { count: summary.tracksFilteredOut })
+              : '',
+        }),
       });
     } catch (err) {
       setLocalNotice({ kind: 'error', text: extractErrorMessage(err) });
@@ -353,7 +512,10 @@ export function SettingsView() {
       setNetworkPassDraft('');
       setLocalNotice({
         kind: 'success',
-        text: `Configured ${networkKind === 'webDav' ? 'WebDAV' : 'SMB'} share "${saved.name}".`,
+        text: t('localNoticeConfigured', {
+          kind: networkKind === 'webDav' ? 'WebDAV' : 'SMB',
+          name: saved.name,
+        }),
       });
     } catch (err) {
       setLocalNotice({ kind: 'error', text: extractErrorMessage(err) });
@@ -367,11 +529,14 @@ export function SettingsView() {
       setLastScanSummary(summary);
       setLocalNotice({
         kind: summary.errors.length > 0 && summary.tracksIndexed === 0 ? 'error' : 'success',
-        text: `Scanned ${summary.foldersScanned} source${summary.foldersScanned === 1 ? '' : 's'}: ${summary.tracksIndexed} tracks indexed${
-          summary.tracksFilteredOut > 0
-            ? ` (${summary.tracksFilteredOut} clip${summary.tracksFilteredOut === 1 ? '' : 's'} <30s hidden by filter)`
-            : ''
-        }.`,
+        text: t('localNoticeScanned', {
+          folders: summary.foldersScanned,
+          count: summary.tracksIndexed,
+          filtered:
+            summary.tracksFilteredOut > 0
+              ? t('localNoticeFilteredSuffix', { count: summary.tracksFilteredOut })
+              : '',
+        }),
       });
     } catch (err) {
       setLocalNotice({ kind: 'error', text: extractErrorMessage(err) });
@@ -386,18 +551,18 @@ export function SettingsView() {
   const discordStatusMeta =
     effectiveStatus === 'connected'
       ? {
-          label: 'Connected to Discord Desktop',
+          label: t('discordConnected'),
           dotClass: 'bg-[#30d158]',
           badgeClass: 'bg-[#30d158]/15 text-[#30d158]',
         }
       : effectiveStatus === 'disabled'
         ? {
-            label: 'Disabled',
+            label: t('discordDisabled'),
             dotClass: 'bg-[var(--systemTertiary)]',
             badgeClass: 'bg-[var(--systemQuaternary)] text-[var(--systemSecondary)]',
           }
         : {
-            label: 'Discord not detected',
+            label: t('discordNotDetected'),
             dotClass: 'bg-[#ff9f0a]',
             badgeClass: 'bg-[#ff9f0a]/15 text-[#ff9f0a]',
           };
@@ -406,17 +571,15 @@ export function SettingsView() {
     <div className="mx-[var(--body-gutter)] max-w-2xl space-y-8 pt-4">
       <div className="border-b border-[var(--labelDivider)] pb-4">
         <h1 className="text-[34px] leading-[40px] font-bold tracking-[-0.02em] text-[var(--systemPrimary)]">
-          Settings
+          {t('settingsTitle')}
         </h1>
-        <p className="mt-1 text-[13px] text-[var(--systemSecondary)]">
-          YouTube Music account, audio DSP pipeline, appearance, and external lossless add-ons.
-        </p>
+        <p className="mt-1 text-[13px] text-[var(--systemSecondary)]">{t('settingsSubtitle')}</p>
       </div>
 
       {/* YouTube Music Account */}
       <section className="space-y-3">
         <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
-          Account
+          {t('sectionAccount')}
         </div>
         <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-5">
           {signedIn ? (
@@ -443,7 +606,7 @@ export function SettingsView() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-[15px] font-semibold text-[var(--systemPrimary)]">
-                        {authStatus?.displayName || 'YouTube Music Account'}
+                        {authStatus?.displayName || t('accountYtmTitle')}
                       </span>
                       <ChevronDown
                         className={`h-4 w-4 shrink-0 text-[var(--systemSecondary)] transition-transform ${
@@ -453,8 +616,8 @@ export function SettingsView() {
                     </div>
                     <div className="truncate text-[12px] text-[var(--systemSecondary)]">
                       {authStatus?.email
-                        ? `${authStatus.email} · ${accounts.length} saved account${accounts.length === 1 ? '' : 's'}`
-                        : `Signed in to YouTube Music · ${accounts.length} saved account${accounts.length === 1 ? '' : 's'}`}
+                        ? `${authStatus.email} · ${t('accountSavedCount', { count: accounts.length })}`
+                        : t('accountSignedInSummary', { count: accounts.length })}
                     </div>
                   </div>
                 </button>
@@ -466,14 +629,14 @@ export function SettingsView() {
                   className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--keyColor)]/15 px-3.5 py-1.5 text-[12px] font-semibold text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25 disabled:opacity-50"
                 >
                   <UserPlus className="h-3.5 w-3.5" />
-                  <span>Add account</span>
+                  <span>{t('accountAddBtn')}</span>
                 </button>
               </div>
 
               {switcherOpen && (
                 <div className="space-y-1.5 border-t border-[var(--labelDivider)] pt-3.5">
                   <div className="text-[11px] font-semibold tracking-[0.08em] text-[var(--systemTertiary)] uppercase">
-                    Switch Account
+                    {t('accountSwitchTitle')}
                   </div>
                   <div className="space-y-1">
                     {accounts.map((acc) => {
@@ -540,7 +703,7 @@ export function SettingsView() {
                             ) : (
                               <LogOut className="h-3 w-3" />
                             )}
-                            <span>Remove</span>
+                            <span>{t('commonRemove')}</span>
                           </button>
                         </div>
                       );
@@ -553,11 +716,10 @@ export function SettingsView() {
             <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
               <div>
                 <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
-                  YouTube Music Account
+                  {t('accountYtmTitle')}
                 </div>
                 <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
-                  Sign in natively to sync your Liked Music, Playlists, Library Albums, Artists, and
-                  personalized Home feed.
+                  {t('accountSignInDesc')}
                 </p>
               </div>
               <button
@@ -567,7 +729,7 @@ export function SettingsView() {
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--button-pill-bg)] px-4 py-2 text-[12px] font-semibold text-[var(--button-pill-color)] transition-transform active:scale-95 disabled:opacity-50"
               >
                 <LogIn className="h-3.5 w-3.5" />
-                <span>Sign in with YouTube Music</span>
+                <span>{t('navSignInYtm')}</span>
               </button>
             </div>
           )}
@@ -585,7 +747,7 @@ export function SettingsView() {
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
-            Audio Playback &amp; DSP
+            {t('sectionAudioDsp')}
           </div>
           <span
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
@@ -599,7 +761,7 @@ export function SettingsView() {
                 isZeroTouchBypass ? 'bg-[#30d158]' : 'bg-[var(--keyColor)]'
               }`}
             />
-            <span>{isZeroTouchBypass ? 'Bit-Exact Zero-Touch Bypass' : 'DSP Active'}</span>
+            <span>{isZeroTouchBypass ? t('dspZeroTouchBadge') : t('dspActiveBadge')}</span>
           </span>
         </div>
 
@@ -614,10 +776,10 @@ export function SettingsView() {
                     htmlFor="audio-output-device-select"
                     className="text-[14px] font-semibold text-[var(--systemPrimary)]"
                   >
-                    Output Device
+                    {t('dspOutputDeviceTitle')}
                   </label>
                   <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
-                    Select an active Windows WASAPI output endpoint dynamically without restarting.
+                    {t('dspOutputDeviceDesc')}
                   </p>
                 </div>
               </div>
@@ -625,14 +787,14 @@ export function SettingsView() {
                 type="button"
                 onClick={() => refetchOutputDevices()}
                 disabled={isRefreshingDevices}
-                title="Refresh audio devices"
-                aria-label="Refresh audio output devices"
+                title={t('commonRefresh')}
+                aria-label={t('commonRefresh')}
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--labelDivider)] px-2.5 py-1 text-[11px] font-semibold text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)] disabled:opacity-50"
               >
                 <RefreshCw
                   className={`h-3 w-3 ${isRefreshingDevices ? 'animate-spin' : ''}`}
                 />
-                <span>Refresh</span>
+                <span>{t('commonRefresh')}</span>
               </button>
             </div>
 
@@ -649,14 +811,14 @@ export function SettingsView() {
                 className="w-full appearance-none rounded-[10px] border border-[var(--labelDivider)] bg-black/20 px-3.5 py-2.5 pr-9 text-[13px] font-medium text-[var(--systemPrimary)] focus:border-[var(--keyColor)] focus:outline-none disabled:opacity-50"
               >
                 <option value="" className="bg-[#1c1c1e] text-white">
-                  System Default (Windows)
+                  {t('dspSystemDefault')}
                 </option>
                 {outputDevices.map((dev) => {
                   const rateLabel = dev.sampleRateHz
                     ? `${(dev.sampleRateHz / 1000).toFixed(dev.sampleRateHz % 1000 === 0 ? 0 : 1)}kHz`
                     : null;
                   const chLabel = dev.channels ? `${dev.channels}ch` : null;
-                  const meta = [dev.isDefault ? 'Default' : null, rateLabel, chLabel]
+                  const meta = [dev.isDefault ? t('commonDefault') : null, rateLabel, chLabel]
                     .filter(Boolean)
                     .join(' · ');
                   return (
@@ -671,7 +833,7 @@ export function SettingsView() {
                       value={dspDraft.outputDeviceName}
                       className="bg-[#1c1c1e] text-white"
                     >
-                      {dspDraft.outputDeviceName} (Disconnected)
+                      {dspDraft.outputDeviceName} ({t('dspDisconnected')})
                     </option>
                   )}
               </select>
@@ -692,15 +854,15 @@ export function SettingsView() {
                 <Sliders className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
                 <div>
                   <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
-                    Equal-Power Crossfade
+                    {t('dspCrossfadeTitle')}
                   </div>
                   <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
-                    Smooth constant-power transition between tracks (0s = bit-exact gapless bypass).
+                    {t('dspCrossfadeDesc')}
                   </p>
                 </div>
               </div>
               <span className="tabular-nums shrink-0 rounded-full bg-[var(--systemQuaternary)] px-2.5 py-1 text-[12px] font-semibold text-[var(--systemPrimary)]">
-                {activeCrossfade === 0 ? 'Off' : `${activeCrossfade.toFixed(1)}s`}
+                {activeCrossfade === 0 ? t('commonOff') : `${activeCrossfade.toFixed(1)}s`}
               </span>
             </div>
 
@@ -730,11 +892,10 @@ export function SettingsView() {
               <Volume2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
               <div>
                 <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
-                  Loudness normalization
+                  {t('dspLoudnessTitle')}
                 </div>
                 <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
-                  Automatically level track volume using YouTube Music&apos;s{' '}
-                  <code className="font-mono text-[11px]">loudnessDb</code> stream metadata.
+                  {t('dspLoudnessDesc')}
                 </p>
               </div>
             </div>
@@ -742,7 +903,7 @@ export function SettingsView() {
               type="button"
               role="switch"
               aria-checked={dspDraft.loudnessNormalizationEnabled}
-              aria-label="Loudness normalization"
+              aria-label={t('dspLoudnessTitle')}
               onClick={() =>
                 patchDspSettings({
                   loudnessNormalizationEnabled: !dspDraft.loudnessNormalizationEnabled,
@@ -768,10 +929,10 @@ export function SettingsView() {
               <AudioLines className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
               <div>
                 <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
-                  Skip silence
+                  {t('dspSkipSilenceTitle')}
                 </div>
                 <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
-                  Automatically skip extended silent passages (&lt; -60 dB for more than 1 second).
+                  {t('dspSkipSilenceDesc')}
                 </p>
               </div>
             </div>
@@ -779,7 +940,7 @@ export function SettingsView() {
               type="button"
               role="switch"
               aria-checked={dspDraft.skipSilenceEnabled}
-              aria-label="Skip silence"
+              aria-label={t('dspSkipSilenceTitle')}
               onClick={() =>
                 patchDspSettings({ skipSilenceEnabled: !dspDraft.skipSilenceEnabled })
               }
@@ -802,10 +963,10 @@ export function SettingsView() {
             <div className="flex items-center justify-between gap-4">
               <div>
                 <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
-                  Balance
+                  {t('dspBalanceTitle')}
                 </div>
                 <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
-                  Adjust stereo Left / Right channel balance.
+                  {t('dspBalanceDesc')}
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-2">
@@ -816,12 +977,12 @@ export function SettingsView() {
                   <button
                     type="button"
                     onClick={() => patchDspSettings({ balance: 0 })}
-                    title="Reset balance to Center"
-                    aria-label="Reset stereo balance to center"
+                    title={t('dspBalanceResetTitle')}
+                    aria-label={t('dspBalanceResetTitle')}
                     className="inline-flex items-center gap-1 rounded-full border border-[var(--labelDivider)] px-2 py-1 text-[11px] font-semibold text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)]"
                   >
                     <RotateCcw className="h-3 w-3" />
-                    <span>Center</span>
+                    <span>{t('commonCenter')}</span>
                   </button>
                 )}
               </div>
@@ -849,23 +1010,23 @@ export function SettingsView() {
               <div>
                 <div className="flex items-center gap-2">
                   <span className="text-[14px] font-semibold text-[var(--systemPrimary)]">
-                    7-Band Equalizer
+                    {t('dspEqTitle')}
                   </span>
                   {dspDraft.eqEnabled && dspDraft.eqPreset === 'custom' && (
                     <span className="rounded-full bg-[var(--keyColor)]/15 px-2 py-0.5 text-[10.5px] font-semibold text-[var(--keyColor)]">
-                      Custom
+                      {t('commonCustom')}
                     </span>
                   )}
                 </div>
                 <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
-                  Real-time 7-band IIR biquad EQ (-12 dB to +12 dB) with zero-allocation processing.
+                  {t('dspEqDesc')}
                 </p>
               </div>
               <button
                 type="button"
                 role="switch"
                 aria-checked={dspDraft.eqEnabled}
-                aria-label="Enable 7-Band Equalizer"
+                aria-label={t('dspEqTitle')}
                 onClick={() => patchDspSettings({ eqEnabled: !dspDraft.eqEnabled })}
                 className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
                   dspDraft.eqEnabled ? 'bg-[var(--keyColor)]' : 'bg-[var(--systemQuaternary)]'
@@ -895,7 +1056,7 @@ export function SettingsView() {
                           : 'border-[var(--labelDivider)] bg-transparent text-[var(--systemSecondary)] hover:bg-[var(--systemQuaternary)]/50 hover:text-[var(--systemPrimary)]'
                       }`}
                     >
-                      {preset.label}
+                      {t(preset.labelKey)}
                     </button>
                   );
                 })}
@@ -907,7 +1068,7 @@ export function SettingsView() {
                 className="inline-flex items-center gap-1 rounded-full border border-[var(--labelDivider)] px-2.5 py-1 text-[11px] font-semibold text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)]"
               >
                 <RotateCcw className="h-3 w-3" />
-                <span>Reset</span>
+                <span>{t('commonReset')}</span>
               </button>
             </div>
 
@@ -961,10 +1122,10 @@ export function SettingsView() {
         </div>
       </section>
 
-      {/* Appearance */}
+      {/* Integrations */}
       <section className="space-y-3">
         <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
-          Integrations
+          {t('sectionIntegrations')}
         </div>
         <div className="divide-y divide-[var(--labelDivider)] rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]">
           {/* Header + Main Toggle + Live Status */}
@@ -974,7 +1135,7 @@ export function SettingsView() {
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[14px] font-semibold text-[var(--systemPrimary)]">
-                    Discord Rich Presence
+                    {t('discordTitle')}
                   </span>
                   <span
                     className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${discordStatusMeta.badgeClass}`}
@@ -984,8 +1145,7 @@ export function SettingsView() {
                   </span>
                 </div>
                 <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
-                  Enable Discord Rich Presence natively over Discord Desktop IPC without any browser
-                  extension.
+                  {t('discordDesc')}
                 </p>
               </div>
             </div>
@@ -1014,11 +1174,10 @@ export function SettingsView() {
           <div className="flex items-center justify-between gap-4 px-5 py-3.5">
             <div>
               <div className="text-[13px] font-semibold text-[var(--systemPrimary)]">
-                Show Hi-Res / Lossless quality in status
+                {t('discordLosslessTitle')}
               </div>
               <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
-                Display audio format (e.g. FLAC 24-bit/96kHz • BitChord) on cover art hover when
-                playing lossless audio.
+                {t('discordLosslessDesc')}
               </p>
             </div>
             <button
@@ -1050,11 +1209,10 @@ export function SettingsView() {
           <div className="flex items-center justify-between gap-4 px-5 py-3.5">
             <div>
               <div className="text-[13px] font-semibold text-[var(--systemPrimary)]">
-                Clear presence when paused
+                {t('discordClearOnPauseTitle')}
               </div>
               <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
-                Remove your listening activity immediately on pause instead of showing a paused
-                status.
+                {t('discordClearOnPauseDesc')}
               </p>
             </div>
             <button
@@ -1087,11 +1245,10 @@ export function SettingsView() {
                 htmlFor="discord-client-id-input"
                 className="text-[13px] font-semibold text-[var(--systemPrimary)]"
               >
-                Custom Application Client ID
+                {t('discordClientIdTitle')}
               </label>
               <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
-                Optional Discord Developer Application ID. Leave empty to use BitChord&apos;s
-                default ({DEFAULT_DISCORD_CLIENT_ID}).
+                {t('discordClientIdDesc', { defaultId: DEFAULT_DISCORD_CLIENT_ID })}
               </p>
             </div>
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -1117,7 +1274,7 @@ export function SettingsView() {
                   onClick={() => saveDiscordSettings({ clientId: trimmedDraft || null })}
                   className="rounded-full bg-[var(--button-pill-bg)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--button-pill-color)] transition-transform active:scale-95 disabled:opacity-45"
                 >
-                  Save
+                  {t('commonSave')}
                 </button>
                 <button
                   type="button"
@@ -1129,11 +1286,11 @@ export function SettingsView() {
                     setClientIdDraft('');
                     saveDiscordSettings({ clientId: null });
                   }}
-                  title="Reset to default BitChord Client ID"
+                  title={t('commonReset')}
                   className="inline-flex items-center gap-1.5 rounded-full border border-[var(--labelDivider)] px-3 py-1.5 text-[12px] font-semibold text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)] disabled:opacity-45"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
-                  <span>Reset</span>
+                  <span>{t('commonReset')}</span>
                 </button>
               </div>
             </div>
@@ -1146,19 +1303,21 @@ export function SettingsView() {
         </div>
       </section>
 
-      {/* Appearance */}
+      {/* Appearance, Zoom Level & Language */}
       <section className="space-y-3">
         <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
-          Appearance
+          {t('sectionAppearance')}
         </div>
+
+        {/* Theme Card */}
         <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-5">
-          <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">Theme</div>
-          <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
-            Layered frosted glass adapts over Windows 11 Mica / Acrylic vibrancy.
-          </p>
+          <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+            {t('themeTitle')}
+          </div>
+          <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">{t('themeDesc')}</p>
 
           <div className="mt-4 grid grid-cols-3 gap-2.5">
-            {THEME_OPTIONS.map(({ id, label, icon: Icon }) => {
+            {THEME_OPTIONS.map(({ id, labelKey, icon: Icon }) => {
               const active = theme === id;
               return (
                 <button
@@ -1172,7 +1331,213 @@ export function SettingsView() {
                   }`}
                 >
                   <Icon className={`h-4 w-4 ${active ? 'text-[var(--keyColor)]' : ''}`} />
-                  <span>{label}</span>
+                  <span>{t(labelKey)}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Zoom Level Card (Spotify / Apple Music frosted-glass style) */}
+        <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]/90 p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] backdrop-blur-md">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <ZoomIn className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                    {t('zoomTitle')}
+                  </span>
+                  <span className="tabular-nums rounded-full bg-[var(--keyColor)]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[var(--keyColor)]">
+                    {effectiveUiPrefs.uiZoomPercent}%
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                  {t('zoomSubtitle')}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <div className="hidden items-center gap-1.5 text-[11px] text-[var(--systemSecondary)] sm:flex">
+                <kbd className="rounded-[5px] border border-[var(--labelDivider)] bg-black/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--systemPrimary)]">
+                  Ctrl -
+                </kbd>
+                <kbd className="rounded-[5px] border border-[var(--labelDivider)] bg-black/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--systemPrimary)]">
+                  Ctrl +
+                </kbd>
+              </div>
+              <button
+                type="button"
+                disabled={effectiveUiPrefs.uiZoomPercent === 100 || setUiZoomMutation.isPending}
+                onClick={() => handleSetZoom(100)}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--labelDivider)] px-2.5 py-1 text-[11px] font-semibold text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)] disabled:opacity-45"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>{t('zoomReset')}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* 3 Layout Preview Illustrations: Dense (70%), Default (100%), Spacious (130%) */}
+          <div className="mt-4 grid grid-cols-3 gap-3">
+            {(
+              [
+                { variant: 'dense', zoom: 70, label: t('zoomDense') },
+                { variant: 'default', zoom: 100, label: t('zoomDefault') },
+                { variant: 'spacious', zoom: 130, label: t('zoomSpacious') },
+              ] as const
+            ).map(({ variant, zoom, label }) => {
+              const active = effectiveUiPrefs.uiZoomPercent === zoom;
+              return (
+                <button
+                  key={variant}
+                  type="button"
+                  onClick={() => handleSetZoom(zoom)}
+                  className={`group flex flex-col items-center gap-2 rounded-[12px] border p-2.5 text-center transition-all ${
+                    active
+                      ? 'border-[var(--keyColor)] bg-[var(--keyColor)]/10'
+                      : 'border-[var(--labelDivider)] bg-black/15 hover:border-white/20 hover:bg-black/25'
+                  }`}
+                >
+                  <ZoomLayoutPreview variant={variant} active={active} />
+                  <div className="flex items-center gap-1.5 text-[12px] font-semibold">
+                    <span
+                      className={
+                        active ? 'text-[var(--systemPrimary)]' : 'text-[var(--systemSecondary)]'
+                      }
+                    >
+                      {label}
+                    </span>
+                    <span className="tabular-nums text-[10.5px] text-[var(--systemTertiary)]">
+                      {zoom}%
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Stepped Dot Slider (70% - 130%) */}
+          <div className="mt-5 px-1">
+            <div className="relative flex h-6 items-center">
+              <div className="absolute inset-x-1.5 h-1 rounded-full bg-[var(--systemQuaternary)]" />
+              <div
+                className="absolute left-1.5 h-1 rounded-full bg-[var(--keyColor)] transition-all duration-150"
+                style={{
+                  width: `calc(${(currentZoomIndex / (VALID_UI_ZOOM_LEVELS.length - 1)) * 100}% - 6px)`,
+                }}
+              />
+              <div className="relative z-10 flex w-full items-center justify-between">
+                {VALID_UI_ZOOM_LEVELS.map((step, idx) => {
+                  const isSelected = step === effectiveUiPrefs.uiZoomPercent;
+                  const isPassed = idx <= currentZoomIndex;
+                  return (
+                    <button
+                      key={step}
+                      type="button"
+                      onClick={() => handleSetZoom(step)}
+                      aria-label={`Set zoom to ${step}%`}
+                      aria-pressed={isSelected}
+                      className="group flex size-5 items-center justify-center focus:outline-none"
+                    >
+                      <span
+                        className={`block rounded-full transition-all ${
+                          isSelected
+                            ? 'size-3.5 bg-white ring-3 ring-[var(--keyColor)] shadow'
+                            : isPassed
+                              ? 'size-2 bg-[var(--keyColor)] group-hover:scale-125'
+                              : 'size-2 bg-[var(--systemTertiary)]/60 group-hover:scale-125 group-hover:bg-white/70'
+                        }`}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={VALID_UI_ZOOM_LEVELS.length - 1}
+                step={1}
+                value={currentZoomIndex}
+                onChange={(e) => {
+                  const next = VALID_UI_ZOOM_LEVELS[Number(e.target.value)] ?? 100;
+                  handleSetZoom(next);
+                }}
+                aria-label={t('zoomTitle')}
+                className="sr-only"
+              />
+            </div>
+
+            <div className="mt-1.5 flex items-center justify-between">
+              {VALID_UI_ZOOM_LEVELS.map((step) => {
+                const isSelected = step === effectiveUiPrefs.uiZoomPercent;
+                return (
+                  <button
+                    key={step}
+                    type="button"
+                    onClick={() => handleSetZoom(step)}
+                    className={`tabular-nums text-[10.5px] font-semibold transition-colors ${
+                      isSelected
+                        ? 'text-[var(--keyColor)]'
+                        : 'text-[var(--systemTertiary)] hover:text-[var(--systemPrimary)]'
+                    }`}
+                  >
+                    {step}%
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {setUiZoomMutation.isError && (
+            <p className="mt-2 text-[11px] text-[#ff6961]">
+              {extractErrorMessage(setUiZoomMutation.error)}
+            </p>
+          )}
+        </div>
+
+        {/* Language Card */}
+        <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-5">
+          <div className="flex items-start gap-3">
+            <Languages className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+            <div>
+              <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                {t('languageTitle')}
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                {t('languageDesc')}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-2.5">
+            {(
+              [
+                { id: 'id', label: t('languageIndonesian'), code: 'ID' },
+                { id: 'en', label: t('languageEnglish'), code: 'EN' },
+              ] as Array<{ id: AppLanguage; label: string; code: string }>
+            ).map(({ id, label, code }) => {
+              const active = effectiveUiPrefs.appLanguage === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={updateUiPrefsMutation.isPending}
+                  onClick={() => patchUiPrefs({ appLanguage: id })}
+                  className={`flex items-center justify-between gap-2 rounded-[10px] border px-3.5 py-2.5 text-[13px] font-semibold transition-colors ${
+                    active
+                      ? 'border-[var(--keyColor)] bg-[var(--keyColor)]/15 text-[var(--systemPrimary)]'
+                      : 'border-[var(--labelDivider)] bg-transparent text-[var(--systemSecondary)] hover:bg-[var(--systemQuaternary)]/40 hover:text-[var(--systemPrimary)]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 truncate">
+                    <span className="rounded bg-black/25 px-1.5 py-0.5 font-mono text-[10px] text-[var(--systemSecondary)]">
+                      {code}
+                    </span>
+                    <span className="truncate">{label}</span>
+                  </span>
+                  {active && <Check className="h-4 w-4 shrink-0 text-[var(--keyColor)]" />}
                 </button>
               );
             })}
@@ -1180,11 +1545,235 @@ export function SettingsView() {
         </div>
       </section>
 
+      {/* Content Preferences */}
+      <section className="space-y-3">
+        <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+          {t('sectionContentPrefs')}
+        </div>
+        <div className="divide-y divide-[var(--labelDivider)] rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]">
+          {(
+            [
+              {
+                key: 'preferMusicOnly',
+                title: t('prefMusicOnlyTitle'),
+                description: t('prefMusicOnlyDesc'),
+                Icon: Music,
+              },
+              {
+                key: 'hideRecents',
+                title: t('prefHideRecentsTitle'),
+                description: t('prefHideRecentsDesc'),
+                Icon: Eye,
+              },
+              {
+                key: 'hideVideosFromHome',
+                title: t('prefHideVideosTitle'),
+                description: t('prefHideVideosDesc'),
+                Icon: Eye,
+              },
+              {
+                key: 'hideTopPicks',
+                title: t('prefHideTopPicksTitle'),
+                description: t('prefHideTopPicksDesc'),
+                Icon: Eye,
+              },
+              {
+                key: 'hideMoods',
+                title: t('prefHideMoodsTitle'),
+                description: t('prefHideMoodsDesc'),
+                Icon: Eye,
+              },
+              {
+                key: 'blurUnfocusedLyrics',
+                title: t('prefBlurLyricsTitle'),
+                description: t('prefBlurLyricsDesc'),
+                Icon: Mic2,
+              },
+            ] as const
+          ).map(({ key, title, description, Icon }) => {
+            const checked = effectiveUiPrefs[key];
+            return (
+              <div key={key} className="flex items-center justify-between gap-4 px-5 py-4">
+                <div className="flex items-start gap-3">
+                  <Icon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+                  <div>
+                    <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
+                      {title}
+                    </div>
+                    <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
+                      {description}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={checked}
+                  aria-label={title}
+                  disabled={updateUiPrefsMutation.isPending}
+                  onClick={() => patchUiPrefs({ [key]: !checked })}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:opacity-50 ${
+                    checked ? 'bg-[var(--keyColor)]' : 'bg-[var(--systemQuaternary)]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block size-5 transform rounded-full bg-white shadow transition-transform ${
+                      checked ? 'translate-x-5.5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Lyrics Sources Priority & Toggles */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+            {t('sectionLyricsSources')}
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="tabular-nums rounded-full bg-[var(--systemQuaternary)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--systemSecondary)]">
+              {enabledLyricsCount}/{effectiveLyricsSources.sources.length}{' '}
+              {t('lyricsSourcesEnabledCount')}
+            </span>
+            <button
+              type="button"
+              disabled={updateLyricsSourcesMutation.isPending}
+              onClick={handleResetLyricsSources}
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--labelDivider)] px-2.5 py-1 text-[11px] font-semibold text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)] disabled:opacity-45"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>{t('lyricsSourcesReset')}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-5">
+          <div className="flex items-start gap-3">
+            <Mic2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+            <div>
+              <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                {t('lyricsSourcesTitle')}
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                {t('lyricsSourcesDesc')}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 space-y-1.5">
+            {effectiveLyricsSources.sources.map((src, idx) => {
+              const meta = LYRICS_SOURCE_META[src.id] ?? {
+                name: src.id,
+                subtitle: '',
+                syncBadge: 'line' as const,
+              };
+              const badgeLabel =
+                meta.syncBadge === 'word'
+                  ? t('lyricsWordSync')
+                  : meta.syncBadge === 'plain'
+                    ? t('lyricsPlainText')
+                    : t('lyricsLineSync');
+              const badgeClass =
+                meta.syncBadge === 'word'
+                  ? 'bg-[var(--keyColor)]/15 text-[var(--keyColor)]'
+                  : meta.syncBadge === 'plain'
+                    ? 'bg-[var(--systemQuaternary)] text-[var(--systemSecondary)]'
+                    : 'bg-[#30d158]/15 text-[#30d158]';
+
+              return (
+                <div
+                  key={src.id}
+                  className={`flex items-center justify-between gap-3 rounded-[10px] border px-3 py-2.5 transition-colors ${
+                    src.enabled
+                      ? 'border-[var(--labelDivider)] bg-black/15'
+                      : 'border-[var(--labelDivider)]/60 bg-black/5 opacity-60'
+                  }`}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <span className="tabular-nums grid size-6 shrink-0 place-items-center rounded-[6px] bg-[var(--systemQuaternary)] text-[11px] font-bold text-[var(--systemSecondary)]">
+                      {idx + 1}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate text-[13px] font-semibold text-[var(--systemPrimary)]">
+                          {meta.name}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${badgeClass}`}
+                        >
+                          {badgeLabel}
+                        </span>
+                      </div>
+                      <div className="truncate text-[11px] text-[var(--systemSecondary)]">
+                        {meta.subtitle}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={idx === 0 || updateLyricsSourcesMutation.isPending}
+                      onClick={() => handleMoveLyricsSource(idx, -1)}
+                      title={t('lyricsSourcesMoveUp')}
+                      aria-label={`${t('lyricsSourcesMoveUp')} ${meta.name}`}
+                      className="grid size-7 place-items-center rounded-[7px] border border-[var(--labelDivider)] text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)] disabled:opacity-30"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        idx === effectiveLyricsSources.sources.length - 1 ||
+                        updateLyricsSourcesMutation.isPending
+                      }
+                      onClick={() => handleMoveLyricsSource(idx, 1)}
+                      title={t('lyricsSourcesMoveDown')}
+                      aria-label={`${t('lyricsSourcesMoveDown')} ${meta.name}`}
+                      className="grid size-7 place-items-center rounded-[7px] border border-[var(--labelDivider)] text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)] disabled:opacity-30"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={src.enabled}
+                      aria-label={meta.name}
+                      disabled={updateLyricsSourcesMutation.isPending}
+                      onClick={() => handleToggleLyricsSource(src.id)}
+                      className={`relative ml-1 inline-flex h-5.5 w-10 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:opacity-50 ${
+                        src.enabled ? 'bg-[var(--keyColor)]' : 'bg-[var(--systemQuaternary)]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block size-4.5 transform rounded-full bg-white shadow transition-transform ${
+                          src.enabled ? 'translate-x-5' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {updateLyricsSourcesMutation.isError && (
+            <p className="mt-2.5 text-[11px] text-[#ff6961]">
+              {extractErrorMessage(updateLyricsSourcesMutation.error)}
+            </p>
+          )}
+        </div>
+      </section>
+
       {/* Local Music & Network Sources (SMB / WebDAV) */}
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
-            Local Music &amp; Network Sources
+            {t('sectionLocalSources')}
           </div>
           <button
             type="button"
@@ -1195,7 +1784,9 @@ export function SettingsView() {
             <RefreshCw
               className={`h-3 w-3 ${localLibMutations.scan.isPending ? 'animate-spin' : ''}`}
             />
-            <span>{localLibMutations.scan.isPending ? 'Scanning...' : 'Scan Library'}</span>
+            <span>
+              {localLibMutations.scan.isPending ? t('libraryScanning') : t('libraryScanLibrary')}
+            </span>
           </button>
         </div>
 
@@ -1206,20 +1797,17 @@ export function SettingsView() {
               <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
               <div>
                 <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
-                  Indexed Folders &amp; Network Shares
+                  {t('localIndexedTitle')}
                 </div>
                 <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
-                  Scans local Windows folders, SMB shares (
-                  <code className="font-mono text-[11px]">\\server\share</code>), and WebDAV
-                  servers for FLAC, WAV, ALAC, MP3, M4A, Opus, and OGG files.
+                  {t('localIndexedDesc')}
                 </p>
               </div>
             </div>
 
             {localFolders.length === 0 ? (
               <div className="rounded-[10px] border border-dashed border-[var(--labelDivider)] px-4 py-4 text-center text-[12px] text-[var(--systemSecondary)]">
-                No local folders or network shares configured yet. Add a folder or SMB/WebDAV
-                share below.
+                {t('localEmptyList')}
               </div>
             ) : (
               <div className="space-y-2">
@@ -1232,7 +1820,7 @@ export function SettingsView() {
                       ? { label: 'WebDAV', Icon: Globe }
                       : folder.kind === 'smb'
                         ? { label: 'SMB', Icon: Server }
-                        : { label: 'Local', Icon: FolderOpen };
+                        : { label: t('commonLocal'), Icon: FolderOpen };
                   const KindIcon = kindBadge.Icon;
                   return (
                     <div
@@ -1252,7 +1840,7 @@ export function SettingsView() {
                               {kindBadge.label}
                             </span>
                             <span className="tabular-nums shrink-0 text-[11px] text-[var(--systemTertiary)]">
-                              {folder.trackCount} {folder.trackCount === 1 ? 'track' : 'tracks'}
+                              {t('localTrackCount', { count: folder.trackCount })}
                             </span>
                           </div>
                           <div
@@ -1276,7 +1864,7 @@ export function SettingsView() {
                         ) : (
                           <Trash2 className="h-3 w-3" />
                         )}
-                        <span>Remove</span>
+                        <span>{t('commonRemove')}</span>
                       </button>
                     </div>
                   );
@@ -1310,12 +1898,10 @@ export function SettingsView() {
               <FolderPlus className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
               <div>
                 <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
-                  Add Local Music Folder
+                  {t('localAddFolderTitle')}
                 </div>
                 <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
-                  Browse for a Windows folder or enter a path (e.g.{' '}
-                  <code className="font-mono text-[11px]">C:\Users\You\Music</code>) to scan for
-                  offline tracks.
+                  {t('localAddFolderDesc')}
                 </p>
               </div>
             </div>
@@ -1343,7 +1929,7 @@ export function SettingsView() {
                 ) : (
                   <FolderOpen className="h-3.5 w-3.5" />
                 )}
-                <span>Browse</span>
+                <span>{t('localBrowseBtn')}</span>
               </button>
               <button
                 type="button"
@@ -1356,7 +1942,7 @@ export function SettingsView() {
                 ) : (
                   <FolderPlus className="h-3.5 w-3.5" />
                 )}
-                <span>Add Folder</span>
+                <span>{t('localAddFolderBtn')}</span>
               </button>
             </div>
           </div>
@@ -1367,11 +1953,10 @@ export function SettingsView() {
               <Filter className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
               <div>
                 <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
-                  Filter non-music audio
+                  {t('localFilterNonMusicTitle')}
                 </div>
                 <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
-                  Hide audio clips shorter than 30 seconds so voice recordings and system sound
-                  effects do not clutter your music library.
+                  {t('localFilterNonMusicDesc')}
                 </p>
               </div>
             </div>
@@ -1402,11 +1987,10 @@ export function SettingsView() {
               <Server className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
               <div>
                 <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
-                  Configure SMB / WebDAV Network Share
+                  {t('localNetworkTitle')}
                 </div>
                 <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
-                  Stream lossless libraries directly from your NAS or cloud WebDAV server via
-                  Symphonia &amp; WASAPI.
+                  {t('localNetworkDesc')}
                 </p>
               </div>
             </div>
@@ -1452,26 +2036,26 @@ export function SettingsView() {
               />
               <input
                 type="text"
-                placeholder="Display Name (optional)"
+                placeholder={t('localDisplayNamePlaceholder')}
                 value={networkNameDraft}
                 onChange={(e) => setNetworkNameDraft(e.target.value)}
-                aria-label="Network share display name"
+                aria-label={t('localDisplayNamePlaceholder')}
                 className="rounded-[10px] border border-[var(--labelDivider)] bg-black/15 px-3 py-2 text-[12px] text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] focus:border-[var(--keyColor)] focus:outline-none sm:col-span-2"
               />
               <input
                 type="text"
-                placeholder="Username (optional)"
+                placeholder={t('localUsernamePlaceholder')}
                 value={networkUserDraft}
                 onChange={(e) => setNetworkUserDraft(e.target.value)}
-                aria-label="Network share username"
+                aria-label={t('localUsernamePlaceholder')}
                 className="rounded-[10px] border border-[var(--labelDivider)] bg-black/15 px-3 py-2 text-[12px] text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] focus:border-[var(--keyColor)] focus:outline-none"
               />
               <input
                 type="password"
-                placeholder="Password (optional)"
+                placeholder={t('localPasswordPlaceholder')}
                 value={networkPassDraft}
                 onChange={(e) => setNetworkPassDraft(e.target.value)}
-                aria-label="Network share password"
+                aria-label={t('localPasswordPlaceholder')}
                 className="rounded-[10px] border border-[var(--labelDivider)] bg-black/15 px-3 py-2 text-[12px] text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] focus:border-[var(--keyColor)] focus:outline-none"
               />
             </div>
@@ -1488,7 +2072,7 @@ export function SettingsView() {
                 ) : (
                   <Server className="h-3.5 w-3.5" />
                 )}
-                <span>Save Network Share</span>
+                <span>{t('localSaveShareBtn')}</span>
               </button>
             </div>
           </div>
@@ -1498,7 +2082,7 @@ export function SettingsView() {
       {/* Add-ons & Engine Info */}
       <section className="space-y-3">
         <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
-          Sources &amp; Runtime
+          {t('sectionSourcesRuntime')}
         </div>
         <div className="divide-y divide-[var(--labelDivider)] rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]">
           <div className="flex items-center justify-between p-4">
@@ -1506,10 +2090,10 @@ export function SettingsView() {
               <Puzzle className="h-4 w-4 text-[var(--keyColor)]" />
               <div>
                 <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
-                  External Lossless Add-ons
+                  {t('runtimeAddonsTitle')}
                 </div>
                 <div className="text-[12px] text-[var(--systemSecondary)]">
-                  {appInfo?.installedAddons ?? 0} installed HTTP/JSON manifest add-on(s)
+                  {t('runtimeAddonsCount', { count: appInfo?.installedAddons ?? 0 })}
                 </div>
               </div>
             </div>
@@ -1518,7 +2102,7 @@ export function SettingsView() {
               onClick={() => setAddonModalOpen(true)}
               className="rounded-full bg-[var(--button-pill-bg)] px-4 py-1.5 text-[12px] font-semibold text-[var(--button-pill-color)] transition-transform active:scale-95"
             >
-              Manage Add-ons
+              {t('runtimeManageAddonsBtn')}
             </button>
           </div>
 
@@ -1527,10 +2111,10 @@ export function SettingsView() {
               <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
               <div>
                 <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
-                  Mode Resolusi Lossless Add-on
+                  {t('runtimeModeTitle')}
                 </div>
                 <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
-                  Pilih kapan add-on lossless dipanggil. Tidak ada auto-upgrade di tengah lagu.
+                  {t('runtimeModeDesc')}
                 </p>
               </div>
             </div>
@@ -1551,10 +2135,10 @@ export function SettingsView() {
                     }`}
                   >
                     <span className="text-[12.5px] font-semibold leading-tight text-[var(--systemPrimary)]">
-                      {opt.label}
+                      {t(opt.labelKey)}
                     </span>
                     <span className="mt-1 text-[11px] leading-snug text-[var(--systemSecondary)]">
-                      {opt.description}
+                      {t(opt.descKey)}
                     </span>
                   </button>
                 );
@@ -1570,13 +2154,13 @@ export function SettingsView() {
 
           <div className="grid grid-cols-2 gap-4 p-4 text-[12px]">
             <div>
-              <div className="text-[var(--systemTertiary)]">Core Engine</div>
+              <div className="text-[var(--systemTertiary)]">{t('runtimeCoreEngine')}</div>
               <div className="tabular-nums mt-0.5 font-semibold text-[var(--systemPrimary)]">
                 bitchord-core v{appInfo?.coreVersion ?? '0.1.0'}
               </div>
             </div>
             <div>
-              <div className="text-[var(--systemTertiary)]">InnerTube Client</div>
+              <div className="text-[var(--systemTertiary)]">{t('runtimeInnertubeClient')}</div>
               <div className="tabular-nums mt-0.5 font-semibold text-[var(--systemPrimary)]">
                 WEB_REMIX {appInfo?.innertubeClientVersion ?? '1.20250101.01.00'}
               </div>
@@ -1588,7 +2172,7 @@ export function SettingsView() {
       {/* Backup and Restore + Replay */}
       <section className="space-y-3">
         <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
-          Backup and Restore
+          {t('sectionBackupRestore')}
         </div>
         <div className="divide-y divide-[var(--labelDivider)] rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]">
           {/* Replay Progress Entry */}
@@ -1601,8 +2185,11 @@ export function SettingsView() {
                 </div>
                 <p className="tabular-nums mt-0.5 text-[12px] text-[var(--systemSecondary)]">
                   {replayStats?.hasHistory
-                    ? `${replayStats.totalMinutesListened.toLocaleString()} minutes listened · ${replayStats.totalPlays.toLocaleString()} plays recorded this year.`
-                    : 'View your local listening progress for the current year anytime.'}
+                    ? t('backupReplaySummary', {
+                        minutes: replayStats.totalMinutesListened.toLocaleString(),
+                        plays: replayStats.totalPlays.toLocaleString(),
+                      })
+                    : t('backupReplayEmpty')}
                 </p>
               </div>
             </div>
@@ -1612,7 +2199,7 @@ export function SettingsView() {
               className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--keyColor)]/15 px-4 py-1.5 text-[12px] font-semibold text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              <span>Open Replay</span>
+              <span>{t('backupOpenReplay')}</span>
             </button>
           </div>
 
@@ -1622,11 +2209,10 @@ export function SettingsView() {
               <Database className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
               <div>
                 <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
-                  Local Data Backup (JSON)
+                  {t('backupJsonTitle')}
                 </div>
                 <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
-                  Export or restore your playback history, local playlists, installed add-ons, and
-                  app settings in a single JSON file.
+                  {t('backupJsonDesc')}
                 </p>
               </div>
             </div>
@@ -1643,7 +2229,7 @@ export function SettingsView() {
                 ) : (
                   <Download className="h-3.5 w-3.5" />
                 )}
-                <span>Export data (JSON)</span>
+                <span>{t('backupExportBtn')}</span>
               </button>
 
               <button
@@ -1657,7 +2243,7 @@ export function SettingsView() {
                 ) : (
                   <Upload className="h-3.5 w-3.5" />
                 )}
-                <span>Import data (JSON)</span>
+                <span>{t('backupImportBtn')}</span>
               </button>
 
               <input

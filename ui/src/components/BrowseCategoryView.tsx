@@ -4,6 +4,7 @@ import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport
 import { PlayingIndicator } from '@/components/PlayingIndicator';
 import { useBrowseCategoryQuery } from '@/hooks/useMusicQueries';
 import { sizedArtwork } from '@/lib/artwork';
+import { useI18n } from '@/lib/i18n';
 import { formatTimeMs } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -22,6 +23,7 @@ export function BrowseCategoryView({
   params,
   initialTitle,
 }: BrowseCategoryViewProps) {
+  const { t } = useI18n();
   const goBackDetail = usePlayerStore((s) => s.goBackDetail);
   const playContextNow = usePlayerStore((s) => s.playContextNow);
   const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
@@ -37,7 +39,7 @@ export function BrowseCategoryView({
     initialTitle,
   );
 
-  const title = data?.title || initialTitle || 'Browse';
+  const title = data?.title || initialTitle || t('commonBrowse');
 
   return (
     <div>
@@ -45,8 +47,8 @@ export function BrowseCategoryView({
         <button
           type="button"
           onClick={goBackDetail}
-          aria-label="Back"
-          title="Back"
+          aria-label={t('commonBack')}
+          title={t('commonBack')}
           className="inline-grid size-9 flex-none place-items-center rounded-full bg-[var(--systemQuinary)] text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)]"
         >
           <ChevronLeft size={20} strokeWidth={2.2} />
@@ -75,10 +77,10 @@ export function BrowseCategoryView({
       ) : isError || !data ? (
         <div className="mx-[var(--body-gutter)] mt-8 rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-6">
           <div className="type-title-3-emphasized text-[var(--systemPrimary)]">
-            Unable to load {title}
+            {t('browseUnableToLoad', { title })}
           </div>
           <p className="mt-1 type-body text-[var(--systemSecondary)]">
-            {error instanceof Error ? error.message : 'Check your connection and try again.'}
+            {error instanceof Error ? error.message : t('commonCheckConnection')}
           </p>
           <button
             type="button"
@@ -86,7 +88,7 @@ export function BrowseCategoryView({
             className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--button-pill-background-color)] px-4 py-1.5 type-body-emphasized text-[var(--button-pill-color)]"
           >
             <RefreshCw size={14} />
-            <span>Retry</span>
+            <span>{t('commonRetry')}</span>
           </button>
         </div>
       ) : (
@@ -159,7 +161,7 @@ export function BrowseCategoryView({
                       <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/row:opacity-100">
                         <button
                           type="button"
-                          title="Play Next"
+                          title={t('playerPlayNext')}
                           onClick={(e) => {
                             e.stopPropagation();
                             queueNext(track);
@@ -170,7 +172,7 @@ export function BrowseCategoryView({
                         </button>
                         <button
                           type="button"
-                          title="Add to Queue"
+                          title={t('playerAddToQueue')}
                           onClick={(e) => {
                             e.stopPropagation();
                             queueEnd(track);
@@ -193,7 +195,7 @@ export function BrowseCategoryView({
 
           {data.shelves.length === 0 && data.tracks.length === 0 && (
             <div className="mx-[var(--body-gutter)] py-20 text-center type-body text-[var(--systemSecondary)]">
-              Nothing here yet.
+              {t('commonNothingHere')}
             </div>
           )}
         </div>

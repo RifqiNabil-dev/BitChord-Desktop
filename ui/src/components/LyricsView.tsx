@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { Mic2, Sparkles } from 'lucide-react';
-import { useTrackLyricsQuery } from '@/hooks/useMusicQueries';
+import { useTrackLyricsQuery, useUiContentPreferencesQuery } from '@/hooks/useMusicQueries';
+import { useI18n } from '@/lib/i18n';
 import type { LyricLine } from '@/lib/tauri';
 import {
   getLivePositionMs,
@@ -14,6 +15,7 @@ interface LyricsViewProps {
 }
 
 const DISTANCE_OPACITY = [1.0, 0.72, 0.56, 0.44, 0.34];
+const DISTANCE_BLUR_PX = [0, 1.1, 2.0, 2.8, 3.4];
 
 function findActiveLineIndex(lines: LyricLine[], positionMs: number): number {
   let active = -1;
@@ -68,6 +70,9 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
   const seek = usePlayerStore((s) => s.seek);
 
   const { data: doc, isLoading } = useTrackLyricsQuery(track);
+  const { data: prefs } = useUiContentPreferencesQuery();
+  const { t } = useI18n();
+  const blurUnfocusedLyrics = prefs?.blurUnfocusedLyrics ?? true;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const lineRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -205,8 +210,10 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
     return (
       <div className="flex h-full flex-col items-center justify-center px-6 text-center text-[var(--systemTertiary)]">
         <Mic2 className="mb-3 h-8 w-8 opacity-50" />
-        <div className="text-[14px] font-semibold text-[var(--systemSecondary)]">No Track Playing</div>
-        <div className="mt-1 text-[12px]">Play a song to view karaoke word-synced lyrics.</div>
+        <div className="text-[14px] font-semibold text-[var(--systemSecondary)]">
+          {t('lyricsNoTrackTitle')}
+        </div>
+        <div className="mt-1 text-[12px]">{t('lyricsNoTrackDesc')}</div>
       </div>
     );
   }
@@ -230,11 +237,9 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
       <div className="flex h-full flex-col items-center justify-center px-6 text-center text-[var(--systemTertiary)]">
         <Mic2 className="mb-3 h-8 w-8 opacity-50" />
         <div className="text-[15px] font-semibold text-[var(--systemSecondary)]">
-          Lyrics not available
+          {t('lyricsUnavailableTitle')}
         </div>
-        <div className="mt-1 text-[12px]">
-          No matching lyrics found across free lyric platforms for this track.
-        </div>
+        <div className="mt-1 text-[12px]">{t('lyricsUnavailableDesc')}</div>
       </div>
     );
   }
@@ -272,6 +277,11 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
                 ? 'text-[12px]'
                 : 'text-[19px]';
 
+            const blurPx =
+              blurUnfocusedLyrics && isSynced && !manualScrollActive && activeLineIndex >= 0 && !isActive
+                ? DISTANCE_BLUR_PX[distance]
+                : 0;
+
             return (
               <div key={`${idx}-${line.startMs ?? 'p'}`}>
                 <button
@@ -285,11 +295,12 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
                       seek(line.startMs);
                     }
                   }}
-                  className={`block w-full leading-[1.22] font-bold tracking-[-0.015em] transition-[opacity,transform] duration-250 ${
+                  className={`block w-full leading-[1.22] font-bold tracking-[-0.015em] transition-[opacity,transform,filter] duration-250 ${
                     isRightDuet ? 'text-right' : 'text-left'
-                  } ${fontSizeClass} ${line.startMs != null ? 'cursor-pointer hover:opacity-100' : 'cursor-default'}`}
+                  } ${fontSizeClass} ${line.startMs != null ? 'cursor-pointer hover:opacity-100 hover:[filter:none]' : 'cursor-default'}`}
                   style={{
                     opacity,
+                    filter: blurPx > 0 ? `blur(${blurPx}px)` : undefined,
                     transform: isActive && isSynced ? 'scale(1.03)' : 'scale(1)',
                     transformOrigin: isRightDuet ? 'right center' : 'left center',
                     color: isFullscreen ? '#ffffff' : 'var(--systemPrimary)',

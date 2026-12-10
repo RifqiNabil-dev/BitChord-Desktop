@@ -1,10 +1,17 @@
+use std::time::Duration;
+
 use serde_json::Value;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use crate::innertube::InnerTubeClient;
 use crate::lyrics::parsers::{
     base64_decode, is_valid_isrc, parse_lrc, parse_plain_lyrics, parse_ttml, unescape_xml,
 };
-use crate::models::{LyricDocument, LyricLine, LyricSyllable, LyricSyncType};
+use crate::lyrics::{
+    select_winning_lyrics_with_priority, timeline_fits_duration, LyricsProviderKind,
+};
+use crate::models::{LyricDocument, LyricLine, LyricSyllable, LyricSyncType, LyricsSourcesConfig};
 
 /// Normalized query passed to each lyrics provider.
 #[derive(Debug, Clone)]
@@ -1017,4 +1024,248 @@ fn html_block_to_plain_text(html: &str) -> String {
         }
     }
     unescape_xml(&out)
+}
+
+/// Orchestrates the parallel lyrics provider race according to the user's persisted
+/// `LyricsSourcesConfig` priority order and per-source enablement flags.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_configured_lyrics_race(
+    http: &reqwest::Client,
+    genius_http: &reqwest::Client,
+    innertube: Option<&InnerTubeClient>,
+    normalized: &mut NormalizedLyricsQuery,
+    sources_config: &LyricsSourcesConfig,
+    prefer_syllable_sync: bool,
+    provider_timeout: Duration,
+    bini_identify_timeout: Duration,
+    genius_timeout: Duration,
+) -> Option<LyricDocument> {
+    let normalized_cfg = sources_config.normalized();
+    let enabled_order: Vec<LyricsProviderKind> = normalized_cfg
+        .sources
+        .iter()
+        .filter(|s| s.enabled)
+        .filter_map(|s| LyricsProviderKind::from_source_id(&s.id))
+        .collect();
+
+    if enabled_order.is_empty() {
+        return None;
+    }
+
+    let bini_enabled = enabled_order.contains(&LyricsProviderKind::BiniLyrics);
+    let genius_enabled = enabled_order.contains(&LyricsProviderKind::Genius);
+
+    let mut candidates: Vec<(LyricsProviderKind, LyricDocument)> = Vec::new();
+    let mut bini_already_queried = false;
+
+    // Pre-race BiniLyrics ISRC identification (<= 2.5s) only when BiniLyrics is enabled
+    // and ISRC is unknown, so LRC_RED can hit `/s/{ISRC}.ttml` directly.
+    if bini_enabled && normalized.isrc.is_none() {
+        bini_already_queried = true;
+        if let Ok(ident) = timeout(bini_identify_timeout, fetch_bini_lyrics(http, normalized)).await
+        {
+            if let Some(isrc) = ident.isrc {
+                normalized.isrc = Some(isrc);
+            }
+            if let Some(doc) = ident.doc {
+                if timeline_fits_duration(
+                    LyricsProviderKind::BiniLyrics,
+                    &doc,
+                    normalized.duration_secs,
+                ) {
+                    candidates.push((LyricsProviderKind::BiniLyrics, doc));
+                }
+            }
+        }
+    }
+
+    let top_word_provider = enabled_order
+        .iter()
+        .copied()
+        .find(|kind| kind.is_word_capable());
+
+    // If BiniLyrics is the top-priority word-capable provider and already returned WordSynced
+    // during pre-race identification, we can return immediately without launching other providers.
+    if let Some(top_word) = top_word_provider {
+        if candidates
+            .iter()
+            .any(|(k, d)| *k == top_word && d.sync_type == LyricSyncType::WordSynced)
+        {
+            return select_winning_lyrics_with_priority(candidates, &enabled_order);
+        }
+    }
+
+    // Launch all enabled synced providers concurrently in a JoinSet.
+    let mut join_set: JoinSet<(LyricsProviderKind, Option<LyricDocument>)> = JoinSet::new();
+    let mut remaining_word_capable = 0usize;
+
+    for &kind in &enabled_order {
+        if kind == LyricsProviderKind::Genius {
+            continue;
+        }
+        if kind == LyricsProviderKind::BiniLyrics && bini_already_queried {
+            continue;
+        }
+
+        match kind {
+            LyricsProviderKind::LrcRed => {
+                remaining_word_capable += 1;
+                let http = http.clone();
+                let q = normalized.clone();
+                join_set.spawn(async move {
+                    let res = timeout(provider_timeout, fetch_lrc_red(&http, &q))
+                        .await
+                        .ok()
+                        .flatten();
+                    (LyricsProviderKind::LrcRed, res)
+                });
+            }
+            LyricsProviderKind::BiniLyrics => {
+                remaining_word_capable += 1;
+                let http = http.clone();
+                let q = normalized.clone();
+                join_set.spawn(async move {
+                    let res = timeout(provider_timeout, fetch_bini_lyrics(&http, &q))
+                        .await
+                        .ok()
+                        .and_then(|r| r.doc);
+                    (LyricsProviderKind::BiniLyrics, res)
+                });
+            }
+            LyricsProviderKind::BetterLyrics => {
+                remaining_word_capable += 1;
+                let http = http.clone();
+                let q = normalized.clone();
+                join_set.spawn(async move {
+                    let res = timeout(provider_timeout, fetch_better_lyrics(&http, &q))
+                        .await
+                        .ok()
+                        .flatten();
+                    (LyricsProviderKind::BetterLyrics, res)
+                });
+            }
+            LyricsProviderKind::BetterLyricsPortato => {
+                remaining_word_capable += 1;
+                let http = http.clone();
+                let q = normalized.clone();
+                join_set.spawn(async move {
+                    let res = timeout(provider_timeout, fetch_better_lyrics_portato(&http, &q))
+                        .await
+                        .ok()
+                        .flatten();
+                    (LyricsProviderKind::BetterLyricsPortato, res)
+                });
+            }
+            LyricsProviderKind::LyricsPlus => {
+                remaining_word_capable += 1;
+                let http = http.clone();
+                let q = normalized.clone();
+                join_set.spawn(async move {
+                    let res = timeout(provider_timeout, fetch_lyrics_plus(&http, &q))
+                        .await
+                        .ok()
+                        .flatten();
+                    (LyricsProviderKind::LyricsPlus, res)
+                });
+            }
+            LyricsProviderKind::Unison => {
+                remaining_word_capable += 1;
+                let http = http.clone();
+                let q = normalized.clone();
+                join_set.spawn(async move {
+                    let res = timeout(provider_timeout, fetch_unison(&http, &q))
+                        .await
+                        .ok()
+                        .flatten();
+                    (LyricsProviderKind::Unison, res)
+                });
+            }
+            LyricsProviderKind::YouTubeTranscript => {
+                if let (Some(it), true) = (innertube.cloned(), normalized.video_id.is_some()) {
+                    let q = normalized.clone();
+                    join_set.spawn(async move {
+                        let res = timeout(provider_timeout, fetch_youtube_transcript(&it, &q))
+                            .await
+                            .ok()
+                            .flatten();
+                        (LyricsProviderKind::YouTubeTranscript, res)
+                    });
+                }
+            }
+            LyricsProviderKind::YouTubeMusic => {
+                if let (Some(it), true) = (innertube.cloned(), normalized.video_id.is_some()) {
+                    let q = normalized.clone();
+                    join_set.spawn(async move {
+                        let res = timeout(provider_timeout, fetch_youtube_music(&it, &q))
+                            .await
+                            .ok()
+                            .flatten();
+                        (LyricsProviderKind::YouTubeMusic, res)
+                    });
+                }
+            }
+            LyricsProviderKind::KuGou => {
+                let http = http.clone();
+                let q = normalized.clone();
+                join_set.spawn(async move {
+                    let res = timeout(provider_timeout, fetch_kugou(&http, &q))
+                        .await
+                        .ok()
+                        .flatten();
+                    (LyricsProviderKind::KuGou, res)
+                });
+            }
+            LyricsProviderKind::LrcLib => {
+                let http = http.clone();
+                let q = normalized.clone();
+                join_set.spawn(async move {
+                    let res = timeout(provider_timeout, fetch_lrclib(&http, &q))
+                        .await
+                        .ok()
+                        .flatten();
+                    (LyricsProviderKind::LrcLib, res)
+                });
+            }
+            LyricsProviderKind::Genius => {}
+        }
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((kind, maybe_doc)) = joined {
+            if kind.is_word_capable() && remaining_word_capable > 0 {
+                remaining_word_capable -= 1;
+            }
+            if let Some(doc) = maybe_doc {
+                if timeline_fits_duration(kind, &doc, normalized.duration_secs) {
+                    let is_top_word =
+                        Some(kind) == top_word_provider && doc.sync_type == LyricSyncType::WordSynced;
+                    candidates.push((kind, doc));
+                    if is_top_word {
+                        join_set.abort_all();
+                        break;
+                    }
+                }
+            }
+            let has_synced = candidates
+                .iter()
+                .any(|(_, d)| d.sync_type != LyricSyncType::Plain);
+            if has_synced && (!prefer_syllable_sync || remaining_word_capable == 0) {
+                join_set.abort_all();
+                break;
+            }
+        }
+    }
+
+    let mut winner = select_winning_lyrics_with_priority(candidates, &enabled_order);
+
+    // Lazy Genius plain-text fallback: only invoked if Genius is enabled and all other providers returned nothing.
+    if winner.is_none() && genius_enabled {
+        if let Ok(Some(genius_doc)) =
+            timeout(genius_timeout, fetch_genius(genius_http, normalized)).await
+        {
+            winner = Some(genius_doc);
+        }
+    }
+
+    winner
 }

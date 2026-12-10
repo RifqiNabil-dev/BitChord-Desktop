@@ -9,6 +9,7 @@ import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport
 import { PlayingIndicator } from '@/components/PlayingIndicator';
 import { useMoodsAndGenresQuery, useSearchCatalogQuery } from '@/hooks/useMusicQueries';
 import { sizedArtwork } from '@/lib/artwork';
+import { useI18n, type I18nKey } from '@/lib/i18n';
 import {
   formatTimeMs,
   type MoodCategory,
@@ -18,11 +19,11 @@ import {
 } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
-const MUSIC_FILTERS: Array<{ id: SearchFilter; label: string }> = [
-  { id: 'songs', label: 'Songs' },
-  { id: 'albums', label: 'Albums' },
-  { id: 'artists', label: 'Artists' },
-  { id: 'playlists', label: 'Playlists' },
+const MUSIC_FILTERS: Array<{ id: SearchFilter; labelKey: I18nKey }> = [
+  { id: 'songs', labelKey: 'commonSongs' },
+  { id: 'albums', labelKey: 'commonAlbums' },
+  { id: 'artists', labelKey: 'commonArtists' },
+  { id: 'playlists', labelKey: 'commonPlaylists' },
 ];
 
 const FALLBACK_MOOD_GROUPS: MoodCategoryGroup[] = [
@@ -64,6 +65,7 @@ const FALLBACK_MOOD_GROUPS: MoodCategoryGroup[] = [
  *   with scope tabs: Songs, Albums, Artists, Playlists.
  */
 export function SearchView() {
+  const { t } = useI18n();
   const searchQuery = usePlayerStore((s) => s.searchQuery);
   const submitSearch = usePlayerStore((s) => s.submitSearch);
   const openBrowseCategory = usePlayerStore((s) => s.openBrowseCategory);
@@ -134,7 +136,7 @@ export function SearchView() {
             {moodGroups.map((group) => (
               <section key={group.title} className="pt-3" aria-label={group.title}>
                 <h2 className="mx-[var(--body-gutter)] type-title-2-emphasized text-[var(--systemPrimary)]">
-                  {group.title || 'Browse Categories'}
+                  {group.title || t('searchBrowseCategories')}
                 </h2>
                 <ul className="mx-[var(--body-gutter)] mt-3 mb-8 grid grid-cols-4 gap-5 max-lg:grid-cols-3 max-[607px]:grid-cols-2 max-[607px]:gap-2.5">
                   {group.items.map((cat) => (
@@ -181,7 +183,7 @@ export function SearchView() {
         <div
           className="inline-flex gap-0.5 rounded-[9px] bg-[var(--segmentedControlBG)] p-0.5"
           role="group"
-          aria-label="Filter search results"
+          aria-label={t('searchFilterAria')}
         >
           {MUSIC_FILTERS.map((f) => (
             <button
@@ -191,7 +193,7 @@ export function SearchView() {
               onClick={() => setFilter(f.id)}
               className="rounded-[7px] px-3 py-[3px] type-callout-emphasized text-[var(--systemSecondary)] transition-colors aria-pressed:bg-[var(--segmentedControlSelectedBG)] aria-pressed:text-[var(--systemPrimary)] aria-pressed:shadow-[0_1px_3px_rgb(0_0_0/0.12)]"
             >
-              {f.label}
+              {t(f.labelKey)}
             </button>
           ))}
         </div>
@@ -230,23 +232,27 @@ export function SearchView() {
         )
       ) : isError ? (
         <div className="mx-[var(--body-gutter)] mt-6 rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-6">
-          <div className="type-title-3-emphasized text-[var(--systemPrimary)]">Search failed</div>
+          <div className="type-title-3-emphasized text-[var(--systemPrimary)]">
+            {t('searchFailed')}
+          </div>
           <p className="mt-1 type-body text-[var(--systemSecondary)]">
-            {error instanceof Error ? error.message : 'Unable to reach YouTube Music.'}
+            {error instanceof Error ? error.message : t('searchUnableToReach')}
           </p>
           <button
             type="button"
             onClick={() => refetch()}
             className="mt-4 rounded-full bg-[var(--button-pill-background-color)] px-4 py-1.5 type-body-emphasized text-[var(--button-pill-color)]"
           >
-            Try Again
+            {t('commonTryAgain')}
           </button>
         </div>
       ) : !hasCurrentResults ? (
         <div className="mx-[var(--body-gutter)] py-20 text-center">
-          <div className="type-title-2-emphasized text-[var(--systemPrimary)]">No Results</div>
+          <div className="type-title-2-emphasized text-[var(--systemPrimary)]">
+            {t('searchNoResults')}
+          </div>
           <p className="mt-1 type-body text-[var(--systemSecondary)]">
-            Try a new search for something other than &ldquo;{searchQuery}&rdquo;.
+            {t('searchNoResultsDesc', { query: searchQuery })}
           </p>
         </div>
       ) : (
@@ -333,8 +339,8 @@ export function SearchView() {
                       <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/row:opacity-100">
                         <button
                           type="button"
-                          title="Play Next"
-                          aria-label={`Play ${track.title} next`}
+                          title={t('playerPlayNext')}
+                          aria-label={`${t('playerPlayNext')} ${track.title}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             queueNext(track);
@@ -345,8 +351,8 @@ export function SearchView() {
                         </button>
                         <button
                           type="button"
-                          title="Add to Queue"
-                          aria-label={`Add ${track.title} to queue`}
+                          title={t('playerAddToQueue')}
+                          aria-label={`${t('playerAddToQueue')} ${track.title}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             queueEnd(track);

@@ -3,6 +3,7 @@ import { Disc3, ListEnd, ListStart, Play, Search, User, X } from 'lucide-react';
 import { catalogItemToTrack } from '@/components/CatalogShelfView';
 import { useSearchSuggestionsQuery } from '@/hooks/useMusicQueries';
 import { sizedArtwork } from '@/lib/artwork';
+import { useI18n, type I18nKey } from '@/lib/i18n';
 import type { CatalogItem, SearchSuggestionQuery } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -10,16 +11,16 @@ type SuggestionOption =
   | { kind: 'query'; query: SearchSuggestionQuery }
   | { kind: 'item'; item: CatalogItem };
 
-function kindLabel(kind: CatalogItem['kind']): string {
+function kindLabelKey(kind: CatalogItem['kind']): I18nKey {
   switch (kind) {
     case 'song':
-      return 'Song';
+      return 'commonSong';
     case 'album':
-      return 'Album';
+      return 'commonAlbum';
     case 'artist':
-      return 'Artist';
+      return 'commonArtist';
     case 'playlist':
-      return 'Playlist';
+      return 'commonPlaylist';
   }
 }
 
@@ -30,6 +31,7 @@ function kindLabel(kind: CatalogItem['kind']): string {
  * `music/get_search_suggestions`.
  */
 export function TopSearchBar() {
+  const { t } = useI18n();
   const searchDraft = usePlayerStore((s) => s.searchDraft);
   const setSearchDraft = usePlayerStore((s) => s.setSearchDraft);
   const submitSearch = usePlayerStore((s) => s.submitSearch);
@@ -139,8 +141,8 @@ export function TopSearchBar() {
             className="h-[38px] w-full rounded-full border border-[var(--searchBarBorderColor)] bg-[var(--pageBG)] pt-[5px] pr-[34px] pb-[5px] pl-9 type-body text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] transition-colors focus:border-[var(--keyColor)]/70 [&::-webkit-search-cancel-button]:hidden"
             type="search"
             value={searchDraft}
-            placeholder="Artists, Songs, Lyrics, and More"
-            aria-label="Search"
+            placeholder={t('searchPlaceholder')}
+            aria-label={t('searchAria')}
             role="combobox"
             aria-expanded={showList}
             aria-controls={listId}
@@ -172,7 +174,7 @@ export function TopSearchBar() {
             <button
               type="button"
               className="absolute right-2.5 grid size-4 place-items-center rounded-full bg-[var(--systemTertiary)] text-[var(--pageBG)] transition-opacity hover:opacity-90"
-              aria-label="Clear search"
+              aria-label={t('searchClear')}
               onClick={() => {
                 clearSearch();
                 setOpen(false);
@@ -259,7 +261,7 @@ export function TopSearchBar() {
                   <div className="flex min-w-0 flex-col">
                     <span className="truncate type-body-emphasized">{item.title}</span>
                     <span className="mt-px truncate type-callout text-[var(--systemSecondary)] group-data-active/option:text-white/90">
-                      {item.subtitle || kindLabel(item.kind)}
+                      {item.subtitle || t(kindLabelKey(item.kind))}
                     </span>
                   </div>
 
@@ -267,8 +269,8 @@ export function TopSearchBar() {
                     <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/option:opacity-100">
                       <button
                         type="button"
-                        title="Play Next"
-                        aria-label={`Play ${item.title} next`}
+                        title={t('playerPlayNext')}
+                        aria-label={`${t('playerPlayNext')} ${item.title}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           queueNext(catalogItemToTrack(item));
@@ -280,8 +282,8 @@ export function TopSearchBar() {
                       </button>
                       <button
                         type="button"
-                        title="Add to Queue"
-                        aria-label={`Add ${item.title} to queue`}
+                        title={t('playerAddToQueue')}
+                        aria-label={`${t('playerAddToQueue')} ${item.title}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           queueEnd(catalogItemToTrack(item));

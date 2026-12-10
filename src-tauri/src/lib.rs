@@ -300,12 +300,26 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             let mut smtc_controller: Option<Arc<smtc::SmtcController>> = None;
 
+            let saved_zoom_percent = engine
+                .get_ui_content_preferences()
+                .map(|p| p.ui_zoom_percent)
+                .unwrap_or(100);
+
             let windows = app.webview_windows();
-            tracing::info!(window_count = windows.len(), "Configuring Tauri webview windows");
+            tracing::info!(
+                window_count = windows.len(),
+                saved_zoom_percent,
+                "Configuring Tauri webview windows"
+            );
 
             for (label, window) in windows {
                 tracing::info!(%label, "Showing and focusing webview window");
                 let _ = window.set_decorations(false);
+                if label == "main" {
+                    if let Err(err) = window.set_zoom(saved_zoom_percent as f64 / 100.0) {
+                        tracing::warn!(%err, saved_zoom_percent, "Failed to restore saved WebView2 zoom");
+                    }
+                }
                 #[cfg(target_os = "windows")]
                 {
                     let _ = window_vibrancy::apply_mica(&window, Some(true));
@@ -425,6 +439,11 @@ pub fn run() {
             commands::get_local_library_settings,
             commands::set_local_filter_non_music,
             commands::pick_local_folder,
+            commands::get_ui_content_preferences,
+            commands::update_ui_content_preferences,
+            commands::set_ui_zoom_level,
+            commands::get_lyrics_sources_config,
+            commands::update_lyrics_sources_config,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BitChord Desktop");

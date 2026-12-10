@@ -13,8 +13,9 @@ use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, AudioOutputDevice, BackupImportSummary,
     DiscordRpcSettings, DiscordRpcStatus, DspSettings, LocalFolder, LocalLibrarySettings,
-    LocalScanSummary, LocalTrack, LyricDocument, NetworkShareConfig, PaletteColors, PlaybackState,
-    QueueTimeline, RepeatMode, ReplayStats, Track, YouTubeAccountSummary, YouTubeAuthStatus,
+    LocalScanSummary, LocalTrack, LyricDocument, LyricsSourcesConfig, NetworkShareConfig,
+    PaletteColors, PlaybackState, QueueTimeline, RepeatMode, ReplayStats, Track,
+    UiContentPreferences, YouTubeAccountSummary, YouTubeAuthStatus,
 };
 use bitchord_core::CORE_VERSION;
 
@@ -946,4 +947,66 @@ pub async fn pick_local_folder(app: AppHandle) -> Result<Option<String>, IpcErro
         let _ = app;
         Ok(None)
     }
+}
+
+#[tauri::command]
+pub fn get_ui_content_preferences(
+    state: State<'_, AppState>,
+) -> Result<UiContentPreferences, IpcError> {
+    state
+        .engine
+        .get_ui_content_preferences()
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn update_ui_content_preferences(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    preferences: UiContentPreferences,
+) -> Result<UiContentPreferences, IpcError> {
+    let saved = state.engine.update_ui_content_preferences(preferences)?;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_zoom(saved.ui_zoom_percent as f64 / 100.0);
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn set_ui_zoom_level(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    zoom_percent: u32,
+) -> Result<u32, IpcError> {
+    let saved = state.engine.set_ui_zoom_level(zoom_percent)?;
+    if let Some(window) = app.get_webview_window("main") {
+        window
+            .set_zoom(saved as f64 / 100.0)
+            .map_err(|e| IpcError {
+                code: "WINDOW_ERROR".to_string(),
+                message: format!("Failed to apply WebView2 zoom level {saved}%: {e}"),
+            })?;
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn get_lyrics_sources_config(
+    state: State<'_, AppState>,
+) -> Result<LyricsSourcesConfig, IpcError> {
+    state
+        .engine
+        .get_lyrics_sources_config()
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn update_lyrics_sources_config(
+    state: State<'_, AppState>,
+    config: LyricsSourcesConfig,
+) -> Result<LyricsSourcesConfig, IpcError> {
+    state
+        .engine
+        .update_lyrics_sources_config(config)
+        .map_err(Into::into)
 }

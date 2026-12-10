@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Copy, Minus, Square, X } from 'lucide-react';
+import { useI18n } from '@/lib/i18n';
 import { isTauriRuntime } from '@/lib/tauri';
 
 export function TitleBar() {
+  const { t } = useI18n();
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -49,7 +51,7 @@ export function TitleBar() {
         <button
           type="button"
           onClick={handleMinimize}
-          aria-label="Minimize"
+          aria-label={t('titleMinimize')}
           className="flex h-[36px] w-[46px] items-center justify-center text-[var(--systemSecondary)] transition-colors hover:bg-white/10 hover:text-[var(--systemPrimary)]"
         >
           <Minus className="h-3.5 w-3.5" />
@@ -57,7 +59,7 @@ export function TitleBar() {
         <button
           type="button"
           onClick={handleToggleMaximize}
-          aria-label={maximized ? 'Restore' : 'Maximize'}
+          aria-label={maximized ? t('titleRestore') : t('titleMaximize')}
           className="flex h-[36px] w-[46px] items-center justify-center text-[var(--systemSecondary)] transition-colors hover:bg-white/10 hover:text-[var(--systemPrimary)]"
         >
           {maximized ? <Copy className="h-3 w-3" /> : <Square className="h-3 w-3" />}
@@ -65,8 +67,8 @@ export function TitleBar() {
         <button
           type="button"
           onClick={handleClose}
-          aria-label="Close"
-          title="Minimize to System Tray"
+          aria-label={t('titleClose')}
+          title={t('titleMinimizeToTray')}
           className="flex h-[36px] w-[46px] items-center justify-center text-[var(--systemSecondary)] transition-colors hover:bg-[#c42b1c] hover:text-white"
         >
           <X className="h-3.5 w-3.5" />

@@ -234,6 +234,61 @@ export interface LocalScanSummary {
   errors: string[];
 }
 
+export const VALID_UI_ZOOM_LEVELS = [70, 80, 90, 100, 110, 120, 130] as const;
+export type UiZoomLevel = (typeof VALID_UI_ZOOM_LEVELS)[number];
+export type AppLanguage = 'id' | 'en';
+
+export interface UiContentPreferences {
+  preferMusicOnly: boolean;
+  hideRecents: boolean;
+  hideVideosFromHome: boolean;
+  hideTopPicks: boolean;
+  hideMoods: boolean;
+  uiZoomPercent: number;
+  blurUnfocusedLyrics: boolean;
+  appLanguage: AppLanguage;
+}
+
+export const DEFAULT_UI_CONTENT_PREFERENCES: UiContentPreferences = {
+  preferMusicOnly: false,
+  hideRecents: false,
+  hideVideosFromHome: false,
+  hideTopPicks: false,
+  hideMoods: false,
+  uiZoomPercent: 100,
+  blurUnfocusedLyrics: true,
+  appLanguage: 'id',
+};
+
+export const CANONICAL_LYRICS_SOURCE_IDS = [
+  'LRC_RED',
+  'BINI_LYRICS',
+  'BETTER_LYRICS',
+  'BETTER_LYRICS_PORTATO',
+  'LYRICS_PLUS',
+  'UNISON',
+  'YOUTUBE_TRANSCRIPT',
+  'YOUTUBE_MUSIC',
+  'KUGOU',
+  'LRCLIB',
+  'GENIUS',
+] as const;
+
+export type LyricsSourceId = (typeof CANONICAL_LYRICS_SOURCE_IDS)[number];
+
+export interface LyricsSourceConfig {
+  id: LyricsSourceId;
+  enabled: boolean;
+}
+
+export interface LyricsSourcesConfig {
+  sources: LyricsSourceConfig[];
+}
+
+export const DEFAULT_LYRICS_SOURCES_CONFIG: LyricsSourcesConfig = {
+  sources: CANONICAL_LYRICS_SOURCE_IDS.map((id) => ({ id, enabled: true })),
+};
+
 export function localSourceLabel(kind: LocalSourceKind): string {
   switch (kind) {
     case 'smb':
@@ -1179,6 +1234,60 @@ export async function setLocalFilterNonMusic(enabled: boolean): Promise<LocalLib
 export async function pickLocalFolder(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   return invoke<string | null>('pick_local_folder');
+}
+
+/* ── Content Preferences, Zoom Level & Lyrics Sources ─────────────────────── */
+
+let previewUiContentPreferences: UiContentPreferences = { ...DEFAULT_UI_CONTENT_PREFERENCES };
+let previewLyricsSourcesConfig: LyricsSourcesConfig = {
+  sources: DEFAULT_LYRICS_SOURCES_CONFIG.sources.map((s) => ({ ...s })),
+};
+
+export async function getUiContentPreferences(): Promise<UiContentPreferences> {
+  if (!isTauriRuntime()) {
+    return { ...previewUiContentPreferences };
+  }
+  return invoke<UiContentPreferences>('get_ui_content_preferences');
+}
+
+export async function updateUiContentPreferences(
+  preferences: UiContentPreferences,
+): Promise<UiContentPreferences> {
+  if (!isTauriRuntime()) {
+    previewUiContentPreferences = { ...preferences };
+    return { ...previewUiContentPreferences };
+  }
+  return invoke<UiContentPreferences>('update_ui_content_preferences', { preferences });
+}
+
+export async function setUiZoomLevel(zoomPercent: number): Promise<number> {
+  if (!isTauriRuntime()) {
+    previewUiContentPreferences = {
+      ...previewUiContentPreferences,
+      uiZoomPercent: zoomPercent,
+    };
+    return zoomPercent;
+  }
+  return invoke<number>('set_ui_zoom_level', { zoomPercent });
+}
+
+export async function getLyricsSourcesConfig(): Promise<LyricsSourcesConfig> {
+  if (!isTauriRuntime()) {
+    return { sources: previewLyricsSourcesConfig.sources.map((s) => ({ ...s })) };
+  }
+  return invoke<LyricsSourcesConfig>('get_lyrics_sources_config');
+}
+
+export async function updateLyricsSourcesConfig(
+  config: LyricsSourcesConfig,
+): Promise<LyricsSourcesConfig> {
+  if (!isTauriRuntime()) {
+    previewLyricsSourcesConfig = {
+      sources: config.sources.map((s) => ({ ...s })),
+    };
+    return { sources: previewLyricsSourcesConfig.sources.map((s) => ({ ...s })) };
+  }
+  return invoke<LyricsSourcesConfig>('update_lyrics_sources_config', { config });
 }
 
 /* ── Tauri Event Listeners ────────────────────────────────────────────────── */

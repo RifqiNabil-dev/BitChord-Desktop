@@ -543,6 +543,88 @@ impl InnerTubeClient {
         Ok(results)
     }
 
+    /// Resolves the official Audio Track Video (ATV) counterpart for a music video track
+    /// when `prefer_music_only` is enabled. Returns `Ok(None)` if no confident song match exists.
+    pub async fn resolve_official_audio_track(&self, video_track: &Track) -> CoreResult<Option<Track>> {
+        if !video_track.is_video {
+            return Ok(None);
+        }
+        let clean_title = crate::lyrics::parsers::clean_track_title(&video_track.title);
+        let clean_artist = crate::lyrics::parsers::clean_artist_name(&video_track.artist);
+        let query = if clean_artist.is_empty() {
+            clean_title.clone()
+        } else {
+            format!("{clean_title} {clean_artist}")
+        };
+        if query.trim().is_empty() {
+            return Ok(None);
+        }
+
+        let candidates = self.search(&query, SearchFilter::Songs).await?;
+        let target_title_tokens: Vec<String> = clean_title
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let target_artist_tokens: Vec<String> = clean_artist
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| s.len() >= 2)
+            .map(ToString::to_string)
+            .collect();
+
+        for mut cand in candidates {
+            if cand.is_video || cand.video_id == video_track.video_id {
+                continue;
+            }
+            let cand_title_tokens: Vec<String> =
+                crate::lyrics::parsers::clean_track_title(&cand.title)
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+
+            if !target_title_tokens.is_empty() && !cand_title_tokens.is_empty() {
+                let overlap = target_title_tokens
+                    .iter()
+                    .filter(|t| cand_title_tokens.contains(t))
+                    .count();
+                let min_len = target_title_tokens.len().min(cand_title_tokens.len());
+                if overlap == 0 || (min_len >= 2 && overlap * 2 < min_len) {
+                    continue;
+                }
+            }
+
+            if !target_artist_tokens.is_empty() {
+                let cand_artist_lower =
+                    crate::lyrics::parsers::clean_artist_name(&cand.artist).to_lowercase();
+                if !target_artist_tokens
+                    .iter()
+                    .any(|tok| cand_artist_lower.contains(tok))
+                {
+                    continue;
+                }
+            }
+
+            if let (Some(v_dur), Some(c_dur)) = (video_track.duration_ms, cand.duration_ms) {
+                // Music videos may include intros/outros, so allow a wider 60s tolerance.
+                if v_dur.abs_diff(c_dur) > 60_000 {
+                    continue;
+                }
+            }
+
+            cand.is_video = false;
+            cand.queue_tier = video_track.queue_tier;
+            cand.queue_entry_id = video_track.queue_entry_id.clone();
+            cand.playback_source = video_track.playback_source.clone();
+            return Ok(Some(cand));
+        }
+
+        Ok(None)
+    }
+
     /// Fetches the watch queue / radio (`POST /youtubei/v1/next`) for `video_id`.
     pub async fn next(&self, video_id: &str) -> CoreResult<WatchQueue> {
         let raw = self.next_raw(video_id).await?;

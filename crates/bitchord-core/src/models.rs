@@ -1292,3 +1292,184 @@ pub struct LocalScanSummary {
     pub tracks_filtered_out: usize,
     pub errors: Vec<String>,
 }
+
+/// Valid discrete UI zoom percentages supported by BitChord Desktop (native WebView2 zoom).
+pub const VALID_UI_ZOOM_LEVELS: [u32; 7] = [70, 80, 90, 100, 110, 120, 130];
+
+/// Default UI zoom percentage.
+pub const DEFAULT_UI_ZOOM_PERCENT: u32 = 100;
+
+/// Returns true if `zoom_percent` is one of `[70, 80, 90, 100, 110, 120, 130]`.
+pub fn is_valid_ui_zoom_percent(zoom_percent: u32) -> bool {
+    VALID_UI_ZOOM_LEVELS.contains(&zoom_percent)
+}
+
+/// Snaps any zoom percentage to the nearest valid discrete step in `VALID_UI_ZOOM_LEVELS`.
+pub fn normalize_ui_zoom_percent(zoom_percent: u32) -> u32 {
+    if is_valid_ui_zoom_percent(zoom_percent) {
+        return zoom_percent;
+    }
+    VALID_UI_ZOOM_LEVELS
+        .iter()
+        .copied()
+        .min_by_key(|&step| step.abs_diff(zoom_percent))
+        .unwrap_or(DEFAULT_UI_ZOOM_PERCENT)
+}
+
+/// Normalizes `app_language` to `"id"` or `"en"` (defaults to `"id"`).
+pub fn normalize_app_language(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "en" | "en-us" | "en-gb" | "english" => "en".to_string(),
+        _ => "id".to_string(),
+    }
+}
+
+/// Canonical ordered list of all 11 supported lyrics provider IDs.
+pub const CANONICAL_LYRICS_SOURCES: [&str; 11] = [
+    "LRC_RED",
+    "BINI_LYRICS",
+    "BETTER_LYRICS",
+    "BETTER_LYRICS_PORTATO",
+    "LYRICS_PLUS",
+    "UNISON",
+    "YOUTUBE_TRANSCRIPT",
+    "YOUTUBE_MUSIC",
+    "KUGOU",
+    "LRCLIB",
+    "GENIUS",
+];
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_zoom_percent() -> u32 {
+    DEFAULT_UI_ZOOM_PERCENT
+}
+
+fn default_app_language() -> String {
+    "id".to_string()
+}
+
+/// User-facing content, Home shelf, lyrics display, zoom, and language preferences
+/// persisted in SQLite (`app_settings`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiContentPreferences {
+    /// When enabled, prefer official audio-only tracks (ATV) over music videos on YouTube Music.
+    #[serde(default)]
+    pub prefer_music_only: bool,
+    /// Hide the Recently Played / Listen Again shelf from the Home feed.
+    #[serde(default)]
+    pub hide_recents: bool,
+    /// Hide music video shelves and video items from the Home feed.
+    #[serde(default)]
+    pub hide_videos_from_home: bool,
+    /// Hide Top Picks / Quick Picks shelves from the Home feed.
+    #[serde(default)]
+    pub hide_top_picks: bool,
+    /// Hide Moods & Genres shelves from the Home feed.
+    #[serde(default)]
+    pub hide_moods: bool,
+    /// Native WebView2 zoom percentage (`70`, `80`, `90`, `100`, `110`, `120`, `130`).
+    #[serde(default = "default_zoom_percent")]
+    pub ui_zoom_percent: u32,
+    /// Apply progressive blur to unfocused (inactive) lyric lines in synced lyrics view.
+    #[serde(default = "default_true")]
+    pub blur_unfocused_lyrics: bool,
+    /// UI language code (`"id"` or `"en"`, defaults to `"id"`).
+    #[serde(default = "default_app_language")]
+    pub app_language: String,
+}
+
+impl Default for UiContentPreferences {
+    fn default() -> Self {
+        Self {
+            prefer_music_only: false,
+            hide_recents: false,
+            hide_videos_from_home: false,
+            hide_top_picks: false,
+            hide_moods: false,
+            ui_zoom_percent: DEFAULT_UI_ZOOM_PERCENT,
+            blur_unfocused_lyrics: true,
+            app_language: default_app_language(),
+        }
+    }
+}
+
+impl UiContentPreferences {
+    pub fn normalized(&self) -> Self {
+        Self {
+            prefer_music_only: self.prefer_music_only,
+            hide_recents: self.hide_recents,
+            hide_videos_from_home: self.hide_videos_from_home,
+            hide_top_picks: self.hide_top_picks,
+            hide_moods: self.hide_moods,
+            ui_zoom_percent: normalize_ui_zoom_percent(self.ui_zoom_percent),
+            blur_unfocused_lyrics: self.blur_unfocused_lyrics,
+            app_language: normalize_app_language(&self.app_language),
+        }
+    }
+}
+
+/// Priority & enablement entry for a single lyrics provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsSourceConfig {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Ordered list of all 11 lyrics providers with per-source enablement persisted in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsSourcesConfig {
+    pub sources: Vec<LyricsSourceConfig>,
+}
+
+impl Default for LyricsSourcesConfig {
+    fn default() -> Self {
+        Self {
+            sources: CANONICAL_LYRICS_SOURCES
+                .iter()
+                .map(|&id| LyricsSourceConfig {
+                    id: id.to_string(),
+                    enabled: true,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl LyricsSourcesConfig {
+    /// Deduplicates, filters unknown IDs, preserves user priority ordering, and appends any
+    /// missing canonical providers (enabled by default) so all 11 providers are always present.
+    pub fn normalized(&self) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(CANONICAL_LYRICS_SOURCES.len());
+
+        for entry in &self.sources {
+            let upper = entry.id.trim().to_ascii_uppercase();
+            if let Some(&canonical) = CANONICAL_LYRICS_SOURCES.iter().find(|&&c| c == upper) {
+                if seen.insert(canonical) {
+                    out.push(LyricsSourceConfig {
+                        id: canonical.to_string(),
+                        enabled: entry.enabled,
+                    });
+                }
+            }
+        }
+
+        for &canonical in &CANONICAL_LYRICS_SOURCES {
+            if seen.insert(canonical) {
+                out.push(LyricsSourceConfig {
+                    id: canonical.to_string(),
+                    enabled: true,
+                });
+            }
+        }
+
+        Self { sources: out }
+    }
+}

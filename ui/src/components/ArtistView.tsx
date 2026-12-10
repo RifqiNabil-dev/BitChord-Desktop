@@ -9,6 +9,7 @@ import {
 import { ExplicitBadge, PlayIcon } from '@/components/icons/Transport';
 import { useArtistDetailQuery } from '@/hooks/useMusicQueries';
 import { highestArtwork, sizedArtwork } from '@/lib/artwork';
+import { useI18n } from '@/lib/i18n';
 import type { CatalogItem, CatalogShelf } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -40,6 +41,7 @@ function pickLatestRelease(shelves: CatalogShelf[]): CatalogItem | null {
 }
 
 export function ArtistView({ browseId, initialName, initialThumbnail }: ArtistViewProps) {
+  const { t } = useI18n();
   const { data, isLoading, isError, error, refetch } = useArtistDetailQuery(browseId);
   const goBackDetail = usePlayerStore((s) => s.goBackDetail);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
@@ -93,10 +95,10 @@ export function ArtistView({ browseId, initialName, initialThumbnail }: ArtistVi
         </button>
         <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-6">
           <div className="type-title-3-emphasized text-[var(--systemPrimary)]">
-            Unable to load Artist
+            {t('artistUnableToLoad')}
           </div>
           <p className="mt-1 type-body text-[var(--systemSecondary)]">
-            {error instanceof Error ? error.message : 'Check your connection and try again.'}
+            {error instanceof Error ? error.message : t('commonCheckConnection')}
           </p>
           <button
             type="button"
@@ -104,7 +106,7 @@ export function ArtistView({ browseId, initialName, initialThumbnail }: ArtistVi
             className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--button-pill-background-color)] px-4 py-1.5 type-body-emphasized text-[var(--button-pill-color)]"
           >
             <RefreshCw size={14} />
-            <span>Retry</span>
+            <span>{t('commonRetry')}</span>
           </button>
         </div>
       </div>
@@ -122,8 +124,8 @@ export function ArtistView({ browseId, initialName, initialThumbnail }: ArtistVi
         <button
           type="button"
           onClick={goBackDetail}
-          aria-label="Back"
-          title="Back"
+          aria-label={t('commonBack')}
+          title={t('commonBack')}
           className="absolute top-4 left-[var(--body-gutter)] z-20 inline-grid size-9 place-items-center rounded-full bg-black/45 text-white shadow-[0_4px_16px_#00000033] ring-1 ring-white/20 transition-colors hover:bg-black/65"
         >
           <ChevronLeft size={20} strokeWidth={2.2} />
@@ -183,8 +185,8 @@ export function ArtistView({ browseId, initialName, initialThumbnail }: ArtistVi
                   sourceTitle: topSourceTitle,
                 })
               }
-              aria-label={`Shuffle ${data.name}`}
-              title="Shuffle Top Songs"
+              aria-label={`${t('playerShuffle')} ${data.name}`}
+              title={t('artistShuffleTopSongs')}
               className="grid size-10 place-items-center rounded-full border border-white/15 bg-black/45 text-[var(--systemPrimary)] transition-transform disabled:opacity-40 enabled:hover:scale-[1.05] active:scale-95"
             >
               <Shuffle size={17} />
@@ -208,7 +210,7 @@ export function ArtistView({ browseId, initialName, initialThumbnail }: ArtistVi
               >
                 <div className="mb-3.5 flex min-h-[22px] items-center">
                   <h2 className="type-title-2-emphasized text-[var(--systemPrimary)]">
-                    Latest Release
+                    {t('artistLatestRelease')}
                   </h2>
                 </div>
                 <div
@@ -258,7 +260,9 @@ export function ArtistView({ browseId, initialName, initialThumbnail }: ArtistVi
             {hasTopSongs && (
               <section className="min-w-0 md:flex-none" aria-label="Top Songs">
                 <div className="mb-3.5 flex min-h-[22px] items-center max-md:mx-[var(--body-gutter)]">
-                  <h2 className="type-title-2-emphasized text-[var(--systemPrimary)]">Top Songs</h2>
+                  <h2 className="type-title-2-emphasized text-[var(--systemPrimary)]">
+                    {t('artistTopSongs')}
+                  </h2>
                 </div>
                 <ul className="no-scrollbar grid grid-flow-col grid-rows-[repeat(4,max-content)] auto-cols-[270px] gap-x-2.5 gap-y-0 *:min-w-0 *:snap-start max-md:overflow-x-auto max-md:px-[var(--body-gutter)] md:auto-cols-[295px] lg:auto-cols-[310px] lg:gap-x-5 xl:auto-cols-[330px]">
                   {data.topSongs.map((track, idx) => (
@@ -292,7 +296,7 @@ export function ArtistView({ browseId, initialName, initialThumbnail }: ArtistVi
           aria-label={`About ${data.name}`}
         >
           <h2 className="type-title-2-emphasized text-[var(--systemPrimary)]">
-            About {data.name}
+            {t('artistAbout', { name: data.name })}
           </h2>
           <p className="mt-2 whitespace-pre-line type-body-tall text-[var(--systemSecondary)]">
             {data.description}

@@ -20,10 +20,12 @@ import {
   getLikedSongs,
   getLocalLibrarySettings,
   getLocalTracks,
+  getLyricsSourcesConfig,
   getMoodsAndGenres,
   getPlaylistTracks,
   getReplayStats,
   getSearchSuggestions,
+  getUiContentPreferences,
   getUserPlaylists,
   getYouTubeAuthStatus,
   importBackupData,
@@ -46,16 +48,21 @@ import {
   setAudioOutputDevice,
   setLocalFilterNonMusic,
   setTrackLiked,
+  setUiZoomLevel,
   switchYouTubeAccount,
   toggleAddon,
   updateDiscordRpcSettings,
   updateDspSettings,
+  updateLyricsSourcesConfig,
+  updateUiContentPreferences,
   type AddonResolutionMode,
   type DiscordRpcSettings,
   type DspSettings,
+  type LyricsSourcesConfig,
   type NetworkShareConfig,
   type SearchFilter,
   type Track,
+  type UiContentPreferences,
 } from '@/lib/tauri';
 
 export function useAppInfoQuery() {
@@ -453,6 +460,9 @@ export function useImportBackupMutation() {
       qc.invalidateQueries({ queryKey: ['discord-rpc-status'] });
       qc.invalidateQueries({ queryKey: ['dsp-settings'] });
       qc.invalidateQueries({ queryKey: ['audio-output-devices'] });
+      qc.invalidateQueries({ queryKey: ['ui-content-preferences'] });
+      qc.invalidateQueries({ queryKey: ['lyrics-sources-config'] });
+      qc.invalidateQueries({ queryKey: ['lyrics'] });
     },
   });
 }
@@ -557,4 +567,91 @@ export function useLocalLibraryMutations() {
   });
 
   return { addFolder, removeFolder, configureShare, scan, setFilterNonMusic };
+}
+
+export function useUiContentPreferencesQuery() {
+  return useQuery({
+    queryKey: ['ui-content-preferences'],
+    queryFn: getUiContentPreferences,
+    staleTime: 60_000,
+  });
+}
+
+export function useUpdateUiContentPreferencesMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (preferences: UiContentPreferences) => updateUiContentPreferences(preferences),
+    onMutate: async (nextPrefs) => {
+      await qc.cancelQueries({ queryKey: ['ui-content-preferences'] });
+      const prev = qc.getQueryData<UiContentPreferences>(['ui-content-preferences']);
+      qc.setQueryData(['ui-content-preferences'], nextPrefs);
+      return { prev };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.prev) {
+        qc.setQueryData(['ui-content-preferences'], ctx.prev);
+      }
+    },
+    onSuccess: (saved) => {
+      qc.setQueryData(['ui-content-preferences'], saved);
+    },
+  });
+}
+
+export function useSetUiZoomLevelMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (zoomPercent: number) => setUiZoomLevel(zoomPercent),
+    onMutate: async (zoomPercent) => {
+      await qc.cancelQueries({ queryKey: ['ui-content-preferences'] });
+      const prev = qc.getQueryData<UiContentPreferences>(['ui-content-preferences']);
+      if (prev) {
+        qc.setQueryData<UiContentPreferences>(['ui-content-preferences'], {
+          ...prev,
+          uiZoomPercent: zoomPercent,
+        });
+      }
+      return { prev };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.prev) {
+        qc.setQueryData(['ui-content-preferences'], ctx.prev);
+      }
+    },
+    onSuccess: (savedZoom) => {
+      qc.setQueryData<UiContentPreferences | undefined>(['ui-content-preferences'], (prev) =>
+        prev ? { ...prev, uiZoomPercent: savedZoom } : prev,
+      );
+    },
+  });
+}
+
+export function useLyricsSourcesConfigQuery() {
+  return useQuery({
+    queryKey: ['lyrics-sources-config'],
+    queryFn: getLyricsSourcesConfig,
+    staleTime: 60_000,
+  });
+}
+
+export function useUpdateLyricsSourcesConfigMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (config: LyricsSourcesConfig) => updateLyricsSourcesConfig(config),
+    onMutate: async (nextConfig) => {
+      await qc.cancelQueries({ queryKey: ['lyrics-sources-config'] });
+      const prev = qc.getQueryData<LyricsSourcesConfig>(['lyrics-sources-config']);
+      qc.setQueryData(['lyrics-sources-config'], nextConfig);
+      return { prev };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.prev) {
+        qc.setQueryData(['lyrics-sources-config'], ctx.prev);
+      }
+    },
+    onSuccess: (saved) => {
+      qc.setQueryData(['lyrics-sources-config'], saved);
+      qc.invalidateQueries({ queryKey: ['lyrics'] });
+    },
+  });
 }

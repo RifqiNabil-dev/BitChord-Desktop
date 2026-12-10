@@ -20,6 +20,7 @@ import { LyricsView } from '@/components/LyricsView';
 import { QueueListView } from '@/components/RightSidePanel';
 import { useProgressRefs } from '@/hooks/useProgressRefs';
 import { highestArtwork } from '@/lib/artwork';
+import { useI18n } from '@/lib/i18n';
 import { formatAudioBadge, type BackdropTrio, type RgbColor } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -162,6 +163,7 @@ function AmbientMeshBackdrop({
 }
 
 export function NowPlayingView() {
+  const { t } = useI18n();
   const nowPlayingOpen = usePlayerStore((s) => s.nowPlayingOpen);
   const setNowPlayingOpen = usePlayerStore((s) => s.setNowPlayingOpen);
   const setStatsOpen = usePlayerStore((s) => s.setStatsOpen);
@@ -216,11 +218,11 @@ export function NowPlayingView() {
         <button
           type="button"
           onClick={() => setNowPlayingOpen(false)}
-          aria-label="Minimize Now Playing"
+          aria-label={t('playerMinimizeNowPlaying')}
           className="flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/12 px-3.5 text-[13px] font-semibold text-white/90 transition-colors hover:bg-white/20 active:scale-95"
         >
           <ChevronDown className="h-4 w-4" />
-          <span>Close</span>
+          <span>{t('commonClose')}</span>
         </button>
 
         <div className="flex items-center gap-2">
@@ -233,7 +235,7 @@ export function NowPlayingView() {
             }`}
           >
             <Mic2 className="h-3.5 w-3.5" />
-            <span>Lyrics</span>
+            <span>{t('playerLyrics')}</span>
           </button>
 
           <button
@@ -245,7 +247,7 @@ export function NowPlayingView() {
             }`}
           >
             <ListOrdered className="h-3.5 w-3.5" />
-            <span>Up Next</span>
+            <span>{t('playerUpNext')}</span>
           </button>
         </div>
       </div>
@@ -294,7 +296,7 @@ export function NowPlayingView() {
           {/* Track Metadata */}
           <div className="w-full space-y-1 text-left">
             <h2 className="truncate text-[22px] leading-[28px] font-bold tracking-[-0.015em] text-white">
-              {track ? track.title : 'Nothing Playing'}
+              {track ? track.title : t('playerNothingPlaying')}
             </h2>
             <div className="truncate text-[15px] leading-[20px] text-white/75">
               {track ? (
@@ -327,7 +329,7 @@ export function NowPlayingView() {
                   )}
                 </>
               ) : (
-                'Select a track from Home or Search'
+                t('playerSelectTrackHint')
               )}
             </div>
           </div>
@@ -336,7 +338,7 @@ export function NowPlayingView() {
           <div className="group/scrub mt-5 w-full space-y-1.5">
             <div
               role="slider"
-              aria-label="Seek position"
+              aria-label={t('playerSeekPosition')}
               aria-valuemin={0}
               aria-valuemax={durationMs}
               tabIndex={0}
@@ -382,7 +384,7 @@ export function NowPlayingView() {
             <button
               type="button"
               onClick={toggleQueueShuffle}
-              aria-label="Shuffle"
+              aria-label={t('playerShuffle')}
               className={`rounded-full p-2 transition-colors ${
                 queue.shuffleEnabled ? 'text-[var(--keyColor)]' : 'text-white/70 hover:text-white'
               }`}
@@ -393,7 +395,7 @@ export function NowPlayingView() {
             <button
               type="button"
               onClick={previousTrack}
-              aria-label="Previous"
+              aria-label={t('playerPrevious')}
               className="rounded-full p-2 text-white/90 transition-transform hover:scale-105 active:scale-95"
             >
               <SkipBack className="h-7 w-7 fill-current" />
@@ -402,7 +404,7 @@ export function NowPlayingView() {
             <button
               type="button"
               onClick={togglePlayPause}
-              aria-label={isLoading ? 'Loading' : isPlaying ? 'Pause' : 'Play'}
+              aria-label={isLoading ? t('playerLoading') : isPlaying ? t('playerPause') : t('playerPlay')}
               className="flex h-13 w-13 items-center justify-center rounded-full bg-white text-black shadow-lg transition-transform hover:scale-105 active:scale-95"
             >
               {isLoading ? (
@@ -417,7 +419,7 @@ export function NowPlayingView() {
             <button
               type="button"
               onClick={nextTrack}
-              aria-label="Next"
+              aria-label={t('playerNext')}
               className="rounded-full p-2 text-white/90 transition-transform hover:scale-105 active:scale-95"
             >
               <SkipForward className="h-7 w-7 fill-current" />
@@ -426,7 +428,7 @@ export function NowPlayingView() {
             <button
               type="button"
               onClick={cycleRepeat}
-              aria-label="Repeat"
+              aria-label={t('playerRepeat')}
               className={`rounded-full p-2 transition-colors ${
                 queue.repeatMode !== 'off' ? 'text-[var(--keyColor)]' : 'text-white/70 hover:text-white'
               }`}
@@ -444,7 +446,7 @@ export function NowPlayingView() {
             <button
               type="button"
               onClick={toggleMute}
-              aria-label={playback.muted ? 'Unmute' : 'Mute'}
+              aria-label={playback.muted ? t('playerUnmute') : t('playerMute')}
               className="text-white/70 hover:text-white"
             >
               {playback.muted || playback.volume === 0 ? (
@@ -460,7 +462,7 @@ export function NowPlayingView() {
               step={0.01}
               value={playback.muted ? 0 : playback.volume}
               onChange={(e) => changeVolume(parseFloat(e.target.value))}
-              aria-label="Volume"
+              aria-label={t('playerVolume')}
               className="h-1 flex-1 cursor-pointer accent-white"
             />
           </div>

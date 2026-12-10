@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAddonsQuery } from '@/hooks/useMusicQueries';
+import { useI18n } from '@/lib/i18n';
 import {
   extractErrorMessage,
   formatAudioBadge,
@@ -19,7 +20,11 @@ import {
 } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
-function formatUpgradeError(err: unknown): { message: string; isUnavailable: boolean } {
+function formatUpgradeError(
+  err: unknown,
+  unavailableMsg: string,
+  failedMsg: string,
+): { message: string; isUnavailable: boolean } {
   const ipc = err && typeof err === 'object' ? (err as Partial<IpcError>) : null;
   const raw =
     typeof ipc?.message === 'string' && ipc.message.trim().length > 0
@@ -40,16 +45,13 @@ function formatUpgradeError(err: unknown): { message: string; isUnavailable: boo
     lower.includes('not found');
 
   return {
-    message:
-      cleaned ||
-      (isUnavailable
-        ? 'Versi lossless tidak tersedia untuk lagu ini'
-        : 'Gagal meningkatkan ke versi lossless'),
+    message: cleaned || (isUnavailable ? unavailableMsg : failedMsg),
     isUnavailable,
   };
 }
 
 export function StatsForNerdsPopover() {
+  const { t } = useI18n();
   const statsOpen = usePlayerStore((s) => s.statsOpen);
   const setStatsOpen = usePlayerStore((s) => s.setStatsOpen);
   const playback = usePlayerStore((s) => s.playback);
@@ -90,7 +92,11 @@ export function StatsForNerdsPopover() {
       applyAudioFormatChanged(upgraded);
       setUnavailableTrackId(null);
     } catch (err) {
-      const parsed = formatUpgradeError(err);
+      const parsed = formatUpgradeError(
+        err,
+        t('statsLosslessUnavailable'),
+        t('statsLosslessFailed'),
+      );
       setSwitchError(parsed.message);
       if (parsed.isUnavailable && trackId) {
         setUnavailableTrackId(trackId);
@@ -121,19 +127,19 @@ export function StatsForNerdsPopover() {
     >
       <div
         role="dialog"
-        aria-label="Audio Pipeline Stats for Nerds"
+        aria-label={t('statsTitle')}
         onClick={(e) => e.stopPropagation()}
         className="liquid-glass w-[360px] rounded-[14px] p-4 text-[var(--systemPrimary)]"
       >
         <div className="flex items-center justify-between border-b border-[var(--labelDivider)] pb-2.5">
           <div className="flex items-center gap-2">
             <Activity className="h-4 w-4 text-[var(--keyColor)]" />
-            <span className="text-[13px] font-bold">Audio Pipeline · Stats for Nerds</span>
+            <span className="text-[13px] font-bold">{t('statsTitle')}</span>
           </div>
           <button
             type="button"
             onClick={() => setStatsOpen(false)}
-            aria-label="Close Stats for Nerds"
+            aria-label={t('statsClose')}
             className="rounded-full p-1 text-[var(--systemSecondary)] hover:bg-white/10 hover:text-[var(--systemPrimary)]"
           >
             <X className="h-3.5 w-3.5" />
@@ -142,7 +148,7 @@ export function StatsForNerdsPopover() {
 
         {!fmt ? (
           <div className="py-6 text-center text-[12px] text-[var(--systemSecondary)]">
-            No active decoder telemetry yet. Play a track to inspect measured WASAPI &amp; Symphonia stats.
+            {t('statsNoTelemetry')}
           </div>
         ) : (
           <div className="mt-3 space-y-3">
@@ -168,49 +174,49 @@ export function StatsForNerdsPopover() {
 
             <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-[12px]">
               <div>
-                <dt className="text-[11px] text-[var(--systemTertiary)]">Codec (Measured)</dt>
+                <dt className="text-[11px] text-[var(--systemTertiary)]">{t('statsCodec')}</dt>
                 <dd className="mt-0.5 font-semibold uppercase">{fmt.codec}</dd>
               </div>
               <div>
-                <dt className="text-[11px] text-[var(--systemTertiary)]">Source</dt>
+                <dt className="text-[11px] text-[var(--systemTertiary)]">{t('statsSource')}</dt>
                 <dd className="mt-0.5 truncate font-semibold" title={fmt.sourceName}>
                   {fmt.sourceName}
                 </dd>
               </div>
               <div>
-                <dt className="text-[11px] text-[var(--systemTertiary)]">Sample Rate</dt>
+                <dt className="text-[11px] text-[var(--systemTertiary)]">{t('statsSampleRate')}</dt>
                 <dd className="tabular-nums mt-0.5 font-semibold">
                   {fmt.sampleRateHz ? `${(fmt.sampleRateHz / 1000).toFixed(1).replace(/\.0$/, '')} kHz` : '—'}
                 </dd>
               </div>
               <div>
-                <dt className="text-[11px] text-[var(--systemTertiary)]">Bit Depth</dt>
+                <dt className="text-[11px] text-[var(--systemTertiary)]">{t('statsBitDepth')}</dt>
                 <dd className="tabular-nums mt-0.5 font-semibold">
                   {fmt.bitDepth ? `${fmt.bitDepth}-bit` : 'Float32'}
                 </dd>
               </div>
               <div>
-                <dt className="text-[11px] text-[var(--systemTertiary)]">Bitrate</dt>
+                <dt className="text-[11px] text-[var(--systemTertiary)]">{t('statsBitrate')}</dt>
                 <dd className="tabular-nums mt-0.5 font-semibold">
                   {fmt.bitrateKbps ? `${fmt.bitrateKbps} kbps` : '—'}
                 </dd>
               </div>
               <div>
-                <dt className="text-[11px] text-[var(--systemTertiary)]">Channels</dt>
+                <dt className="text-[11px] text-[var(--systemTertiary)]">{t('statsChannels')}</dt>
                 <dd className="tabular-nums mt-0.5 font-semibold">
                   {fmt.channels ? `${fmt.channels} ch` : '2 ch'}
                 </dd>
               </div>
               <div>
-                <dt className="text-[11px] text-[var(--systemTertiary)]">DSP Crossfade</dt>
+                <dt className="text-[11px] text-[var(--systemTertiary)]">{t('statsDspCrossfade')}</dt>
                 <dd className="tabular-nums mt-0.5 font-semibold">
                   {playback.crossfadeSeconds > 0
                     ? `${playback.crossfadeSeconds.toFixed(1)}s Equal-Power`
-                    : 'Zero-Touch Bypass'}
+                    : t('statsZeroTouch')}
                 </dd>
               </div>
               <div>
-                <dt className="text-[11px] text-[var(--systemTertiary)]">Output Pipeline</dt>
+                <dt className="text-[11px] text-[var(--systemTertiary)]">{t('statsOutputPipeline')}</dt>
                 <dd className="mt-0.5 flex items-center gap-1 font-semibold">
                   <ShieldCheck className="h-3.5 w-3.5 text-[var(--systemGreen)]" />
                   <span>WASAPI Lock-Free</span>
@@ -221,7 +227,7 @@ export function StatsForNerdsPopover() {
             {playback.currentTrack && playback.currentTrack.videoId.startsWith('local:') && (
               <div className="flex items-center justify-between rounded-[10px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-3 py-2 text-[11px]">
                 <span className="font-semibold text-[var(--systemPrimary)]">
-                  Native Local / Network Stream
+                  {t('statsNativeLocalStream')}
                 </span>
                 <span className="text-[var(--systemSecondary)]">{fmt.sourceName}</span>
               </div>
@@ -231,10 +237,10 @@ export function StatsForNerdsPopover() {
               <div className="space-y-2 border-t border-[var(--labelDivider)] pt-2.5">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="font-semibold text-[var(--systemSecondary)]">
-                    Pilih Kualitas Audio
+                    {t('statsSelectQuality')}
                   </span>
                   <span className="text-[10.5px] text-[var(--systemTertiary)]">
-                    Ganti sumber tanpa ulang lagu
+                    {t('statsSwitchSeamless')}
                   </span>
                 </div>
 
@@ -259,7 +265,7 @@ export function StatsForNerdsPopover() {
                       <span>YouTube Music</span>
                     </span>
                     <span className="mt-0.5 text-[10.5px] text-[var(--systemSecondary)]">
-                      Opus / AAC · Versi asli
+                      {t('statsYtmOriginal')}
                     </span>
                   </button>
 
@@ -286,10 +292,10 @@ export function StatsForNerdsPopover() {
                     </span>
                     <span className="mt-0.5 text-[10.5px] text-[var(--systemSecondary)]">
                       {!hasEnabledAddons
-                        ? 'Aktifkan add-on dulu'
+                        ? t('statsEnableAddonFirst')
                         : isUnavailableForTrack
-                          ? 'Coba lagi · FLAC'
-                          : 'FLAC / Hi-Res'}
+                          ? t('statsRetryFlac')
+                          : t('statsFlacHiRes')}
                     </span>
                   </button>
                 </div>

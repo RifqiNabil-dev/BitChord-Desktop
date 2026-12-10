@@ -2,6 +2,7 @@ import { memo } from 'react';
 import { Disc3, Infinity as InfinityIcon, X } from 'lucide-react';
 import { LyricsView } from '@/components/LyricsView';
 import { sizedArtwork } from '@/lib/artwork';
+import { useI18n } from '@/lib/i18n';
 import { formatTimeMs, type QueueTier, type Track } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -11,6 +12,7 @@ interface IndexedTrack {
 }
 
 export const QueueListView = memo(function QueueListView({ compact = false }: { compact?: boolean }) {
+  const { t } = useI18n();
   const queue = usePlayerStore((s) => s.queue);
   const jumpToQueue = usePlayerStore((s) => s.jumpToQueue);
   const removeFromQueue = usePlayerStore((s) => s.removeFromQueue);
@@ -80,10 +82,10 @@ export const QueueListView = memo(function QueueListView({ compact = false }: { 
       {!compact && (
         <div className="flex items-center gap-2 px-5 pt-5 pb-3">
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <h3 className="type-title-2-emphasized">Up Next</h3>
+            <h3 className="type-title-2-emphasized">{t('playerUpNext')}</h3>
             {playingFrom && (
               <p className="truncate type-callout text-[var(--systemSecondary)]">
-                Playing from {playingFrom}
+                {t('queuePlayingFrom', { source: playingFrom })}
               </p>
             )}
           </div>
@@ -93,7 +95,7 @@ export const QueueListView = memo(function QueueListView({ compact = false }: { 
               onClick={clearManualQueue}
               className="type-title-3 text-[var(--keyColor)] hover:underline"
             >
-              Clear
+              {t('commonClear')}
             </button>
           )}
         </div>
@@ -101,8 +103,10 @@ export const QueueListView = memo(function QueueListView({ compact = false }: { 
 
       {upcoming.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 pb-20 text-center type-callout text-[var(--systemSecondary)]">
-          <p className="type-callout-emphasized text-[var(--systemPrimary)]">Nothing in Up Next</p>
-          <p>Songs you play next or add to queue appear here.</p>
+          <p className="type-callout-emphasized text-[var(--systemPrimary)]">
+            {t('queueEmptyTitle')}
+          </p>
+          <p>{t('queueEmptyDesc')}</p>
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2.5 pb-[120px]">
@@ -111,14 +115,14 @@ export const QueueListView = memo(function QueueListView({ compact = false }: { 
               {compact && (
                 <div className="mx-2.5 mb-1 flex items-center justify-between">
                   <span className="type-callout-emphasized text-[var(--systemSecondary)]">
-                    User Queue
+                    {t('queueUserQueue')}
                   </span>
                   <button
                     type="button"
                     onClick={clearManualQueue}
                     className="type-callout-emphasized text-[var(--keyColor)] hover:underline"
                   >
-                    Clear
+                    {t('commonClear')}
                   </button>
                 </div>
               )}
@@ -130,7 +134,9 @@ export const QueueListView = memo(function QueueListView({ compact = false }: { 
             <div className="mb-3">
               {userQueue.length > 0 && (
                 <h4 className="mx-2.5 mt-3 mb-1 type-callout-emphasized text-[var(--systemSecondary)]">
-                  {playingFrom ? `Continue from ${playingFrom}` : 'Continue Playing'}
+                  {playingFrom
+                    ? t('queueContinueFrom', { source: playingFrom })
+                    : t('queueContinuePlaying')}
                 </h4>
               )}
               <ol className="flex flex-col">{contextQueue.map(renderRow)}</ol>
@@ -140,10 +146,10 @@ export const QueueListView = memo(function QueueListView({ compact = false }: { 
           {autoplayQueue.length > 0 && (
             <div className="mt-4">
               <h4 className="mx-2.5 mb-0.5 flex items-center gap-1.5 type-callout-emphasized text-[var(--systemPrimary)]">
-                <InfinityIcon size={14} strokeWidth={2.4} /> AutoPlay
+                <InfinityIcon size={14} strokeWidth={2.4} /> {t('queueAutoplay')}
               </h4>
               <p className="mx-2.5 mb-2 type-callout text-[var(--systemSecondary)]">
-                Similar music, from YouTube Music&rsquo;s radio.
+                {t('queueAutoplayDesc')}
               </p>
               <ol className="flex flex-col">{autoplayQueue.map(renderRow)}</ol>
             </div>
@@ -155,6 +161,7 @@ export const QueueListView = memo(function QueueListView({ compact = false }: { 
 });
 
 export const RightSidePanel = memo(function RightSidePanel() {
+  const { t } = useI18n();
   const sidePanel = usePlayerStore((s) => s.sidePanel);
   const setSidePanel = usePlayerStore((s) => s.setSidePanel);
   const clearManualQueue = usePlayerStore((s) => s.clearManualQueue);
@@ -168,17 +175,17 @@ export const RightSidePanel = memo(function RightSidePanel() {
 
   return (
     <aside
-      aria-label={sidePanel === 'queue' ? 'Up Next' : 'Lyrics'}
+      aria-label={sidePanel === 'queue' ? t('playerUpNext') : t('playerLyrics')}
       className="glass-material shadow-glass animate-slide-in absolute inset-y-0 right-0 z-30 flex w-[var(--side-panel-width)] flex-col border-l border-[var(--labelDivider)] will-change-transform [contain:layout_style]"
     >
       <div className="flex shrink-0 items-center justify-between gap-2 px-5 pt-5 pb-3">
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <h3 className="type-title-2-emphasized text-[var(--systemPrimary)]">
-            {sidePanel === 'queue' ? 'Up Next' : 'Lyrics'}
+            {sidePanel === 'queue' ? t('playerUpNext') : t('playerLyrics')}
           </h3>
           {sidePanel === 'queue' && playingFrom && (
             <p className="truncate type-callout text-[var(--systemSecondary)]">
-              Playing from {playingFrom}
+              {t('queuePlayingFrom', { source: playingFrom })}
             </p>
           )}
         </div>
@@ -189,14 +196,14 @@ export const RightSidePanel = memo(function RightSidePanel() {
             onClick={clearManualQueue}
             className="mr-1 type-title-3 text-[var(--keyColor)] hover:underline"
           >
-            Clear
+            {t('commonClear')}
           </button>
         )}
 
         <button
           type="button"
           onClick={() => setSidePanel(null)}
-          aria-label="Close panel"
+          aria-label={t('queueClosePanel')}
           className="grid size-8 flex-none place-items-center rounded-full bg-[var(--systemQuinary)] text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)]"
         >
           <X size={15} strokeWidth={2.2} />

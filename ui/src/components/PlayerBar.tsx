@@ -33,6 +33,7 @@ import {
 } from '@/hooks/useMusicQueries';
 import { useProgressRefs } from '@/hooks/useProgressRefs';
 import { sizedArtwork } from '@/lib/artwork';
+import { useI18n } from '@/lib/i18n';
 import { formatAudioBadge } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -46,6 +47,7 @@ const actionBtn =
   'inline-flex h-7 w-6 items-center justify-center rounded-[6px] leading-none text-[var(--systemSecondary)] transition-colors hover:text-[var(--systemPrimary)] aria-pressed:bg-[var(--systemQuinary)] aria-pressed:text-[var(--systemPrimary)]';
 
 export function PlayerBar() {
+  const { t } = useI18n();
   const playback = usePlayerStore((s) => s.playback);
   const queue = usePlayerStore((s) => s.queue);
   const sidePanel = usePlayerStore((s) => s.sidePanel);
@@ -280,7 +282,7 @@ export function PlayerBar() {
               <button
                 type="button"
                 className={toggleBtn}
-                aria-label="Shuffle"
+                aria-label={t('playerShuffle')}
                 aria-pressed={queue.shuffleEnabled}
                 onClick={() => {
                   setShufflePulse((n) => n + 1);
@@ -295,7 +297,7 @@ export function PlayerBar() {
                   type="button"
                   className={transportBtn}
                   disabled={!track}
-                  aria-label="Previous"
+                  aria-label={t('playerPrevious')}
                   onClick={previousTrack}
                 >
                   <BackwardIcon size={26} pulse={prevPulse} />
@@ -304,7 +306,7 @@ export function PlayerBar() {
                   type="button"
                   className={transportBtn}
                   disabled={!track}
-                  aria-label={isLoading ? 'Loading' : isPlaying ? 'Pause' : 'Play'}
+                  aria-label={isLoading ? t('playerLoading') : isPlaying ? t('playerPause') : t('playerPlay')}
                   onClick={togglePlayPause}
                 >
                   {isLoading ? (
@@ -317,7 +319,7 @@ export function PlayerBar() {
                   type="button"
                   className={transportBtn}
                   disabled={!track}
-                  aria-label="Next"
+                  aria-label={t('playerNext')}
                   onClick={nextTrack}
                 >
                   <ForwardIcon size={26} pulse={nextPulse} />
@@ -329,10 +331,10 @@ export function PlayerBar() {
                 className={toggleBtn}
                 aria-label={
                   queue.repeatMode === 'one'
-                    ? 'Repeat one'
+                    ? t('playerRepeatOne')
                     : queue.repeatMode === 'all'
-                      ? 'Repeat all'
-                      : 'Repeat'
+                      ? t('playerRepeatAll')
+                      : t('playerRepeat')
                 }
                 aria-pressed={queue.repeatMode !== 'off'}
                 onClick={() => {
@@ -359,7 +361,7 @@ export function PlayerBar() {
                   <button
                     type="button"
                     onClick={() => setNowPlayingOpen(true)}
-                    aria-label="Open full screen player"
+                    aria-label={t('playerOpenFullScreen')}
                     className="group/art relative block size-[34px] overflow-hidden rounded-[6px] bg-[var(--genericJoeColor)]"
                   >
                     {track.thumbnailUrl ? (
@@ -540,8 +542,8 @@ export function PlayerBar() {
                   <button
                     type="button"
                     onClick={handleToggleLike}
-                    aria-label={isLiked ? 'Remove from Liked Music' : 'Add to Liked Music'}
-                    title={isLiked ? 'Remove from Liked Music' : 'Add to Liked Music'}
+                    aria-label={isLiked ? t('playerRemoveLiked') : t('playerAddLiked')}
+                    title={isLiked ? t('playerRemoveLiked') : t('playerAddLiked')}
                     aria-pressed={isLiked}
                     className={`${actionBtn} ${fadeOnVolume} ${
                       isLiked ? 'text-[var(--keyColor)] hover:text-[var(--keyColor)]' : ''
@@ -558,7 +560,7 @@ export function PlayerBar() {
                     ref={menuBtnRef}
                     type="button"
                     onClick={toggleMenu}
-                    aria-label="More track actions"
+                    aria-label={t('playerMoreActions')}
                     aria-expanded={menuOpen}
                     className={`${actionBtn} ${fadeOnVolume}`}
                   >
@@ -570,7 +572,7 @@ export function PlayerBar() {
               <button
                 type="button"
                 onClick={() => toggleSidePanel('lyrics')}
-                aria-label="Lyrics"
+                aria-label={t('playerLyrics')}
                 aria-pressed={sidePanel === 'lyrics'}
                 className={`${actionBtn} ${fadeOnVolume}`}
               >
@@ -580,7 +582,7 @@ export function PlayerBar() {
               <button
                 type="button"
                 onClick={() => toggleSidePanel('queue')}
-                aria-label="Up Next"
+                aria-label={t('playerUpNext')}
                 aria-pressed={sidePanel === 'queue'}
                 className={`${actionBtn} ${fadeOnVolume}`}
               >
@@ -593,7 +595,7 @@ export function PlayerBar() {
                 onClick={toggleMute}
                 onPointerEnter={openVolume}
                 onFocus={openVolume}
-                aria-label={playback.muted ? 'Unmute' : 'Mute'}
+                aria-label={playback.muted ? t('playerUnmute') : t('playerMute')}
                 aria-pressed={playback.muted}
                 className={actionBtn}
               >
@@ -625,7 +627,7 @@ export function PlayerBar() {
               className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
             >
               <ListStart className="h-4 w-4 text-[var(--systemSecondary)]" />
-              <span>Play Next</span>
+              <span>{t('playerPlayNext')}</span>
             </button>
             <button
               type="button"
@@ -637,7 +639,7 @@ export function PlayerBar() {
               className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
             >
               <ListEnd className="h-4 w-4 text-[var(--systemSecondary)]" />
-              <span>Add to Queue</span>
+              <span>{t('playerAddToQueue')}</span>
             </button>
 
             <div className="my-1 border-t border-[var(--vibrantDivider)]" />
@@ -656,7 +658,7 @@ export function PlayerBar() {
                 className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
               >
                 <User className="h-4 w-4 text-[var(--systemSecondary)]" />
-                <span>Go to Artist</span>
+                <span>{t('playerGoToArtist')}</span>
               </button>
             )}
 
@@ -674,7 +676,7 @@ export function PlayerBar() {
                 className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
               >
                 <Disc3 className="h-4 w-4 text-[var(--systemSecondary)]" />
-                <span>Go to Album</span>
+                <span>{t('playerGoToAlbum')}</span>
               </button>
             )}
 
@@ -698,7 +700,7 @@ export function PlayerBar() {
                     : 'text-[var(--systemSecondary)]'
                 }`}
               />
-              <span>{isLiked ? 'Remove from Liked Music' : 'Add to Liked Music'}</span>
+              <span>{isLiked ? t('playerRemoveLiked') : t('playerAddLiked')}</span>
             </button>
             <button
               type="button"
@@ -710,7 +712,7 @@ export function PlayerBar() {
               className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
             >
               <Activity className="h-4 w-4 text-[var(--systemSecondary)]" />
-              <span>Stats for Nerds</span>
+              <span>{t('playerStatsForNerds')}</span>
             </button>
           </div>,
           document.body,

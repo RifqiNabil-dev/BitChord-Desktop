@@ -12,6 +12,7 @@ import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport
 import { PlayingIndicator } from '@/components/PlayingIndicator';
 import { useAlbumDetailQuery } from '@/hooks/useMusicQueries';
 import { highestArtwork, sizedArtwork } from '@/lib/artwork';
+import { useI18n } from '@/lib/i18n';
 import { formatTimeMs, type Track } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -22,6 +23,7 @@ interface AlbumViewProps {
 }
 
 export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumViewProps) {
+  const { t } = useI18n();
   const { data, isLoading, isError, error, refetch } = useAlbumDetailQuery(browseId);
   const [descExpanded, setDescExpanded] = useState(false);
 
@@ -40,8 +42,8 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
       <button
         type="button"
         onClick={goBackDetail}
-        aria-label="Back"
-        title="Back"
+        aria-label={t('commonBack')}
+        title={t('commonBack')}
         className="inline-grid size-9 place-items-center rounded-full bg-[var(--systemQuinary)] text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)]"
       >
         <ChevronLeft size={20} strokeWidth={2.2} />
@@ -89,10 +91,10 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
         {backButton}
         <div className="mx-[var(--body-gutter)] mt-6 rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-6">
           <div className="type-title-3-emphasized text-[var(--systemPrimary)]">
-            Unable to load Album
+            {t('albumUnableToLoad')}
           </div>
           <p className="mt-1 type-body text-[var(--systemSecondary)]">
-            {error instanceof Error ? error.message : 'Check your connection and try again.'}
+            {error instanceof Error ? error.message : t('commonCheckConnection')}
           </p>
           <button
             type="button"
@@ -100,7 +102,7 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
             className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--button-pill-background-color)] px-4 py-1.5 type-body-emphasized text-[var(--button-pill-color)]"
           >
             <RefreshCw size={14} />
-            <span>Retry</span>
+            <span>{t('commonRetry')}</span>
           </button>
         </div>
       </div>
@@ -183,7 +185,7 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
                 onClick={() => setDescExpanded(true)}
                 className="shrink-0 ps-[5px] type-subhead-emphasized text-[var(--systemPrimary)]"
               >
-                MORE
+                {t('commonMore')}
               </button>
             )}
           </div>
@@ -194,7 +196,7 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
             type="button"
             onClick={() => canPlay && playContextNow(tracks, 0, { shuffle: true, sourceTitle: data.title })}
             disabled={!canPlay}
-            aria-label="Shuffle"
+            aria-label={t('playerShuffle')}
             className="grid size-9 place-items-center rounded-full border-[0.75px] border-[var(--systemQuaternary)] bg-[var(--systemQuinary)] text-[var(--systemPrimary)] disabled:opacity-40 enabled:hover:bg-[var(--systemQuaternary)]"
           >
             <Shuffle size={18} strokeWidth={2.2} />
@@ -206,7 +208,7 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
             className="inline-flex h-9 min-w-[150px] items-center justify-center gap-1.5 rounded-full bg-[var(--button-pill-background-color)] px-3 type-title-3-emphasized text-[var(--button-pill-color)] disabled:opacity-40 enabled:hover:opacity-90"
           >
             <PlayIcon size={18} />
-            <span>Play</span>
+            <span>{t('commonPlay')}</span>
           </button>
         </div>
       </header>
@@ -273,8 +275,8 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
                 <div className="hidden items-center gap-0.5 group-hover/row:flex">
                   <button
                     type="button"
-                    title="Play Next"
-                    aria-label={`Play ${track.title} next`}
+                    title={t('playerPlayNext')}
+                    aria-label={`${t('playerPlayNext')} ${track.title}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       queueNext(track);
@@ -285,8 +287,8 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
                   </button>
                   <button
                     type="button"
-                    title="Add to Queue"
-                    aria-label={`Add ${track.title} to queue`}
+                    title={t('playerAddToQueue')}
+                    aria-label={`${t('playerAddToQueue')} ${track.title}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       queueEnd(track);
