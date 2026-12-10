@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -15,7 +16,9 @@ use crate::models::{
     NON_MUSIC_FILTER_MIN_DURATION_MS, VALID_UI_ZOOM_LEVELS,
 };
 
-const CURRENT_SCHEMA_VERSION: i32 = 5;
+const CURRENT_SCHEMA_VERSION: i32 = 6;
+/// Default 24-hour TTL for cached Moods & Genres category cover URLs.
+pub const MOOD_COVER_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
 pub const SETTING_ADDON_RESOLUTION_MODE: &str = "addon_resolution_mode";
 pub const SETTING_DISCORD_RPC_ENABLED: &str = "discord_rpc_enabled";
 pub const SETTING_DISCORD_SHOW_LOSSLESS_BADGE: &str = "discord_show_lossless_badge";
@@ -264,7 +267,7 @@ impl Database {
             }
             conn.execute_batch("PRAGMA user_version = 4;")?;
         }
-        if version < CURRENT_SCHEMA_VERSION {
+        if version < 5 {
             // Safe v4 -> v5 migration adding local music & SMB/WebDAV network share index tables.
             conn.execute_batch(
                 r#"
@@ -308,6 +311,21 @@ impl Database {
                     ON local_tracks(artist, album, track_number, title);
 
                 PRAGMA user_version = 5;
+                "#,
+            )?;
+        }
+        if version < CURRENT_SCHEMA_VERSION {
+            // Safe v5 -> v6 migration adding persistent Moods & Genres category cover cache (24h TTL).
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS mood_cover_cache (
+                    params TEXT PRIMARY KEY,
+                    thumbnail_url TEXT NOT NULL,
+                    fetched_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
+
+                PRAGMA user_version = 6;
                 "#,
             )?;
         }
@@ -815,6 +833,71 @@ impl Database {
                 expires_at = excluded.expires_at
             "#,
             params![cache_key, doc.provider, sync_type, content, now, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// Reads a non-expired category cover URL from `mood_cover_cache` keyed by category `params`.
+    pub fn get_cached_mood_cover(&self, params_key: &str) -> CoreResult<Option<String>> {
+        let trimmed = params_key.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let url: Option<String> = conn
+            .query_row(
+                "SELECT thumbnail_url FROM mood_cover_cache WHERE params = ?1 AND expires_at > ?2",
+                params![trimmed, now],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(url)
+    }
+
+    /// Reads all non-expired `(params -> thumbnail_url)` mappings from `mood_cover_cache`.
+    pub fn get_cached_mood_covers(&self) -> CoreResult<HashMap<String, String>> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT params, thumbnail_url FROM mood_cover_cache WHERE expires_at > ?1",
+        )?;
+        let rows = stmt.query_map(params![now], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    /// Stores a `(params -> thumbnail_url)` mapping in `mood_cover_cache` with the given TTL in seconds.
+    pub fn put_cached_mood_cover(
+        &self,
+        params_key: &str,
+        thumbnail_url: &str,
+        ttl_secs: i64,
+    ) -> CoreResult<()> {
+        let key = params_key.trim();
+        let url = thumbnail_url.trim();
+        if key.is_empty() || url.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp();
+        let expires_at = now + ttl_secs.max(60);
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO mood_cover_cache (params, thumbnail_url, fetched_at, expires_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(params) DO UPDATE SET
+                thumbnail_url = excluded.thumbnail_url,
+                fetched_at = excluded.fetched_at,
+                expires_at = excluded.expires_at
+            "#,
+            params![key, url, now, expires_at],
         )?;
         Ok(())
     }
@@ -1852,6 +1935,7 @@ mod tests {
             "auth_sessions",
             "local_folders",
             "local_tracks",
+            "mood_cover_cache",
         ];
         {
             let conn = db.conn.lock().unwrap();
@@ -2310,5 +2394,36 @@ mod tests {
         assert_eq!(saved.sources[1].id, "LRC_RED");
         assert!(!saved.sources[1].enabled);
         assert!(db.get_cached_lyrics("test_key").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_mood_cover_cache_roundtrip_and_ttl() {
+        let db = Database::open_in_memory().unwrap();
+        let key = "ggMPOg1uX1JOQWZFeDByc2Jm";
+        let url = "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj";
+
+        assert_eq!(db.get_cached_mood_cover(key).unwrap(), None);
+
+        db.put_cached_mood_cover(key, url, MOOD_COVER_CACHE_TTL_SECS)
+            .unwrap();
+        assert_eq!(
+            db.get_cached_mood_cover(key).unwrap().as_deref(),
+            Some(url)
+        );
+
+        let all = db.get_cached_mood_covers().unwrap();
+        assert_eq!(all.get(key).map(String::as_str), Some(url));
+
+        // Force expiry in the past and verify cache miss.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE mood_cover_cache SET expires_at = 1 WHERE params = ?1",
+                params![key],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.get_cached_mood_cover(key).unwrap(), None);
+        assert!(db.get_cached_mood_covers().unwrap().is_empty());
     }
 }

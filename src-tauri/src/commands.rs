@@ -79,8 +79,7 @@ pub async fn get_moods_and_genres(
 ) -> Result<Vec<MoodCategoryGroup>, IpcError> {
     state
         .engine
-        .innertube
-        .browse_moods_and_genres()
+        .get_moods_and_genres()
         .await
         .map_err(Into::into)
 }
@@ -334,7 +333,21 @@ pub fn set_repeat_mode(state: State<'_, AppState>, mode: RepeatMode) -> QueueTim
 
 #[tauri::command]
 pub fn toggle_shuffle(state: State<'_, AppState>) -> QueueTimeline {
-    state.engine.toggle_shuffle()
+    let snapshot = state.engine.toggle_shuffle();
+    let status = state.engine.playback_state().status;
+    if matches!(
+        status,
+        bitchord_core::models::PlaybackStatus::Playing
+            | bitchord_core::models::PlaybackStatus::Paused
+    ) {
+        let engine = Arc::clone(&state.engine);
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = engine.prebuffer_next_in_queue(true).await {
+                tracing::debug!(%err, "Standby Deck pre-buffer refresh after shuffle skipped");
+            }
+        });
+    }
+    snapshot
 }
 
 #[tauri::command]

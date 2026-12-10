@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -44,6 +47,10 @@ pub struct QueueTimeline {
     pub autoplay_enabled: bool,
     #[serde(default)]
     pub playing_from: Option<String>,
+    /// Original order of upcoming queue entry keys saved before shuffling,
+    /// used to restore remaining unplayed tracks when shuffle is disabled.
+    #[serde(skip)]
+    original_upcoming_order: Option<Vec<String>>,
 }
 
 impl Default for QueueTimeline {
@@ -55,6 +62,7 @@ impl Default for QueueTimeline {
             shuffle_enabled: false,
             autoplay_enabled: true,
             playing_from: None,
+            original_upcoming_order: None,
         }
     }
 }
@@ -117,6 +125,8 @@ impl QueueTimeline {
         if context_tracks.is_empty() {
             self.tracks.clear();
             self.current_index = None;
+            self.shuffle_enabled = false;
+            self.original_upcoming_order = None;
             self.sync_playing_from();
             return;
         }
@@ -139,6 +149,8 @@ impl QueueTimeline {
 
         self.tracks = timeline;
         self.current_index = Some(safe_idx);
+        self.shuffle_enabled = false;
+        self.original_upcoming_order = None;
         self.sync_playing_from();
     }
 
@@ -154,6 +166,8 @@ impl QueueTimeline {
         timeline.extend(preserved);
         self.tracks = timeline;
         self.current_index = Some(0);
+        self.shuffle_enabled = false;
+        self.original_upcoming_order = None;
         self.sync_playing_from();
     }
 
@@ -473,33 +487,139 @@ impl QueueTimeline {
         self.repeat_mode = mode;
     }
 
-    /// Toggles shuffle mode. When enabling shuffle, shuffles upcoming `Context` tracks
-    /// without disturbing `current_index` or `UserQueue` entries.
-    pub fn toggle_shuffle(&mut self) -> bool {
-        self.shuffle_enabled = !self.shuffle_enabled;
-        if self.shuffle_enabled {
-            let start = self.current_index.map(|i| i + 1).unwrap_or(0);
-            let ctx_indices: Vec<usize> = (start..self.tracks.len())
-                .filter(|&i| self.tracks[i].queue_tier == QueueTier::Context)
-                .collect();
-            if ctx_indices.len() > 1 {
-                // Lightweight xorshift64 seeded from wall-clock nanos (no extra crate needed).
-                let mut seed = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0x9E37_79B9_7F4A_7C15);
-                if seed == 0 {
-                    seed = 0x517C_C1B7_2722_0A95;
+    fn track_order_key(track: &Track) -> String {
+        track
+            .queue_entry_id
+            .clone()
+            .unwrap_or_else(|| track.video_id.clone())
+    }
+
+    fn shuffle_tier_at_indices(&mut self, indices: &[usize]) {
+        if indices.len() <= 1 {
+            return;
+        }
+        let original_keys: Vec<String> = indices
+            .iter()
+            .map(|&i| Self::track_order_key(&self.tracks[i]))
+            .collect();
+        let mut bucket: Vec<Track> = indices.iter().map(|&i| self.tracks[i].clone()).collect();
+        let mut rng = rand::rng();
+        bucket.shuffle(&mut rng);
+
+        // Avoid a no-op identity permutation when there are >= 2 distinct tracks.
+        let has_distinct = original_keys.windows(2).any(|w| w[0] != w[1]);
+        if has_distinct {
+            for _ in 0..8 {
+                let changed = bucket
+                    .iter()
+                    .zip(original_keys.iter())
+                    .any(|(t, orig)| Self::track_order_key(t) != *orig);
+                if changed {
+                    break;
                 }
-                for i in (1..ctx_indices.len()).rev() {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    let j = (seed as usize) % (i + 1);
-                    self.tracks.swap(ctx_indices[i], ctx_indices[j]);
-                }
+                bucket.shuffle(&mut rng);
+            }
+            let still_same = bucket
+                .iter()
+                .zip(original_keys.iter())
+                .all(|(t, orig)| Self::track_order_key(t) == *orig);
+            if still_same {
+                bucket.rotate_left(1);
             }
         }
+
+        for (&slot, track) in indices.iter().zip(bucket) {
+            self.tracks[slot] = track;
+        }
+    }
+
+    fn restore_tier_at_indices(
+        &mut self,
+        indices: &[usize],
+        original_pos: &HashMap<String, usize>,
+    ) {
+        if indices.len() <= 1 {
+            return;
+        }
+        let mut bucket: Vec<(usize, usize, Track)> = indices
+            .iter()
+            .enumerate()
+            .map(|(rel_idx, &slot)| {
+                let track = self.tracks[slot].clone();
+                let key = Self::track_order_key(&track);
+                let rank = original_pos.get(&key).copied().unwrap_or(usize::MAX);
+                (rank, rel_idx, track)
+            })
+            .collect();
+        bucket.sort_by_key(|&(rank, rel_idx, _)| (rank, rel_idx));
+        for (&slot, (_, _, track)) in indices.iter().zip(bucket) {
+            self.tracks[slot] = track;
+        }
+    }
+
+    /// Toggles shuffle mode.
+    ///
+    /// - Keeps the currently playing track at `current_index` intact without interrupting or duplicating it.
+    /// - When enabling shuffle: saves a copy of the original upcoming order, then shuffles all upcoming
+    ///   `Context` tracks using `rand::seq::SliceRandom`. If upcoming `Context` has <= 1 track (e.g.
+    ///   single-song playback from Search/Home relying on `Autoplay` radio), shuffles upcoming `Autoplay`
+    ///   tracks as well so Shuffle remains effective.
+    /// - When disabling shuffle: restores the original relative order of remaining upcoming tracks.
+    pub fn toggle_shuffle(&mut self) -> bool {
+        self.shuffle_enabled = !self.shuffle_enabled;
+        let start = self.current_index.map(|i| i + 1).unwrap_or(0);
+
+        if self.shuffle_enabled {
+            if start < self.tracks.len() {
+                for track in &mut self.tracks[start..] {
+                    if track.queue_entry_id.is_none() {
+                        track.queue_entry_id = Some(uuid::Uuid::new_v4().to_string());
+                    }
+                }
+                self.original_upcoming_order = Some(
+                    self.tracks[start..]
+                        .iter()
+                        .map(Self::track_order_key)
+                        .collect(),
+                );
+
+                let ctx_indices: Vec<usize> = (start..self.tracks.len())
+                    .filter(|&i| self.tracks[i].queue_tier == QueueTier::Context)
+                    .collect();
+
+                if ctx_indices.len() > 1 {
+                    self.shuffle_tier_at_indices(&ctx_indices);
+                } else {
+                    let autoplay_indices: Vec<usize> = (start..self.tracks.len())
+                        .filter(|&i| self.tracks[i].queue_tier == QueueTier::Autoplay)
+                        .collect();
+                    if autoplay_indices.len() > 1 {
+                        self.shuffle_tier_at_indices(&autoplay_indices);
+                    }
+                }
+            } else {
+                self.original_upcoming_order = None;
+            }
+        } else if let Some(original_keys) = self.original_upcoming_order.take() {
+            if start < self.tracks.len() {
+                let original_pos: HashMap<String, usize> = original_keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(pos, key)| (key, pos))
+                    .collect();
+
+                let ctx_indices: Vec<usize> = (start..self.tracks.len())
+                    .filter(|&i| self.tracks[i].queue_tier == QueueTier::Context)
+                    .collect();
+                self.restore_tier_at_indices(&ctx_indices, &original_pos);
+
+                let autoplay_indices: Vec<usize> = (start..self.tracks.len())
+                    .filter(|&i| self.tracks[i].queue_tier == QueueTier::Autoplay)
+                    .collect();
+                self.restore_tier_at_indices(&autoplay_indices, &original_pos);
+            }
+        }
+
         self.shuffle_enabled
     }
 }

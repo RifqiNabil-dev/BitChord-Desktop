@@ -1,6 +1,7 @@
 pub mod parser;
 pub mod stream;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -9,17 +10,21 @@ use reqwest::header::{ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, ORIGIN, REFERER, U
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::Track;
+use crate::storage::{Database, MOOD_COVER_CACHE_TTL_SECS};
 
 pub use parser::{
-    parse_account_menu, parse_album_detail, parse_artist_detail, parse_browse_category,
-    parse_explore_feed, parse_home_feed, parse_library_items, parse_library_tracks,
-    parse_moods_and_genres, parse_search_catalog, parse_search_results, parse_search_suggestions,
-    parse_watch_queue, AccountProfile, AlbumDetail, ArtistDetail, BrowseCategoryPage, CatalogItem,
-    CatalogItemKind, CatalogShelf, HomeFeed, HomeShelf, MoodCategory, MoodCategoryGroup,
-    SearchCatalogResult, SearchSuggestionQuery, SearchSuggestions, WatchQueue,
+    extract_first_category_thumbnail, normalize_category_thumbnail_url, parse_account_menu,
+    parse_album_detail, parse_artist_detail, parse_browse_category, parse_explore_feed,
+    parse_home_feed, parse_library_items, parse_library_tracks, parse_moods_and_genres,
+    parse_search_catalog, parse_search_results, parse_search_suggestions, parse_watch_queue,
+    AccountProfile, AlbumDetail, ArtistDetail, BrowseCategoryPage, CatalogItem, CatalogItemKind,
+    CatalogShelf, HomeFeed, HomeShelf, MoodCategory, MoodCategoryGroup, SearchCatalogResult,
+    SearchSuggestionQuery, SearchSuggestions, WatchQueue,
 };
 pub use stream::{
     compute_probe_range, select_best_audio_format, PlayerClientKind, ResolvedInnerTubeStream,
@@ -44,6 +49,12 @@ pub const BROWSE_HOME_ID: &str = "FEmusic_home";
 pub const BROWSE_EXPLORE_ID: &str = "FEmusic_explore";
 /// Moods & genres browseId.
 pub const BROWSE_MOODS_AND_GENRES_ID: &str = "FEmusic_moods_and_genres";
+/// Moods & genres single category browseId.
+pub const BROWSE_MOODS_AND_GENRES_CATEGORY_ID: &str = "FEmusic_moods_and_genres_category";
+/// Maximum number of concurrent InnerTube category browse requests when resolving covers.
+pub const MOOD_COVER_MAX_CONCURRENT_REQUESTS: usize = 6;
+/// Per-category timeout when resolving automatic cover artwork.
+const MOOD_COVER_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
 /// Library liked songs browseId.
 pub const BROWSE_LIKED_SONGS_ID: &str = "FEmusic_liked_videos";
 /// Library user playlists browseId.
@@ -398,10 +409,103 @@ impl InnerTubeClient {
         Ok(parse_home_feed(&raw))
     }
 
-    /// Fetches and parses YouTube Music's Moods & Genres (`FEmusic_moods_and_genres`).
+    /// Fetches and parses YouTube Music's Moods & Genres (`FEmusic_moods_and_genres`),
+    /// resolving category cover artwork in bounded parallel without persistent caching.
     pub async fn browse_moods_and_genres(&self) -> CoreResult<Vec<MoodCategoryGroup>> {
+        self.browse_moods_and_genres_with_cache(None).await
+    }
+
+    /// Fetches and parses YouTube Music's Moods & Genres (`FEmusic_moods_and_genres`),
+    /// resolving missing category cover artwork via bounded parallel requests
+    /// (max `MOOD_COVER_MAX_CONCURRENT_REQUESTS` = 6) to `FEmusic_moods_and_genres_category`
+    /// and caching `(params -> thumbnail_url)` in SQLite with a 24-hour TTL.
+    pub async fn browse_moods_and_genres_with_cache(
+        &self,
+        db: Option<&Database>,
+    ) -> CoreResult<Vec<MoodCategoryGroup>> {
         let raw = self.browse(BROWSE_MOODS_AND_GENRES_ID, None).await?;
-        Ok(parse_moods_and_genres(&raw))
+        let mut groups = parse_moods_and_genres(&raw);
+
+        let mut cover_map: HashMap<String, String> = db
+            .and_then(|d| d.get_cached_mood_covers().ok())
+            .unwrap_or_default();
+
+        // Collect unique uncached category `(browse_id, params)` pairs.
+        let mut pending: Vec<(String, String)> = Vec::new();
+        let mut queued_params: HashSet<String> = HashSet::new();
+
+        for group in &mut groups {
+            for item in &mut group.items {
+                let Some(params) = item.params.as_deref().map(str::trim).filter(|p| !p.is_empty())
+                else {
+                    continue;
+                };
+                if let Some(cached_url) = cover_map.get(params) {
+                    item.thumbnail_url = Some(cached_url.clone());
+                } else if queued_params.insert(params.to_string()) {
+                    let browse_id = if item.browse_id.trim().is_empty() {
+                        BROWSE_MOODS_AND_GENRES_CATEGORY_ID.to_string()
+                    } else {
+                        item.browse_id.clone()
+                    };
+                    pending.push((browse_id, params.to_string()));
+                }
+            }
+        }
+
+        if !pending.is_empty() {
+            let semaphore = Arc::new(Semaphore::new(MOOD_COVER_MAX_CONCURRENT_REQUESTS));
+            let mut join_set: JoinSet<(String, Option<String>)> = JoinSet::new();
+
+            for (browse_id, params) in pending {
+                let permit_sem = Arc::clone(&semaphore);
+                let client = self.clone();
+                join_set.spawn(async move {
+                    let Ok(_permit) = permit_sem.acquire_owned().await else {
+                        return (params, None);
+                    };
+                    let fetched = tokio::time::timeout(
+                        MOOD_COVER_FETCH_TIMEOUT,
+                        client.browse_category(&browse_id, Some(&params), None),
+                    )
+                    .await;
+                    let thumb = match fetched {
+                        Ok(Ok(page)) => extract_first_category_thumbnail(&page),
+                        _ => None,
+                    };
+                    (params, thumb)
+                });
+            }
+
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((params, Some(url))) = res {
+                    if let Some(database) = db {
+                        let _ = database.put_cached_mood_cover(
+                            &params,
+                            &url,
+                            MOOD_COVER_CACHE_TTL_SECS,
+                        );
+                    }
+                    cover_map.insert(params, url);
+                }
+            }
+
+            for group in &mut groups {
+                for item in &mut group.items {
+                    if item.thumbnail_url.is_none() {
+                        if let Some(params) =
+                            item.params.as_deref().map(str::trim).filter(|p| !p.is_empty())
+                        {
+                            if let Some(url) = cover_map.get(params) {
+                                item.thumbnail_url = Some(url.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(groups)
     }
 
     /// Fetches and parses YouTube Music's Explore / New feed (`FEmusic_explore`).

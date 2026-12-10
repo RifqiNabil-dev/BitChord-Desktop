@@ -59,6 +59,98 @@ const FALLBACK_MOOD_GROUPS: MoodCategoryGroup[] = [
 ];
 
 /**
+ * Single 16:9 Moods & Genres tile matching BitChord Web (`CategoryTiles.tsx`):
+ * - Smooth `color` gradient fallback when `thumbnailUrl` is missing, loading, or fails.
+ * - Grayscale cover art with `mix-blend-multiply` + `mix-blend-screen` duotone tint
+ *   and bottom contrast scrim so the category title stays crisp.
+ * - Solid 4px vertical accent bar on the left edge.
+ */
+function MoodCategoryTile({
+  cat,
+  onClick,
+}: {
+  cat: MoodCategory;
+  onClick: (cat: MoodCategory) => void;
+}) {
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const [imgError, setImgError] = useState(false);
+
+  const coverUrl = cat.thumbnailUrl?.trim() || null;
+
+  useEffect(() => {
+    setImgLoaded(false);
+    setImgError(false);
+  }, [coverUrl]);
+
+  const showCover = Boolean(coverUrl && !imgError);
+  const fadeStyle: React.CSSProperties = {
+    opacity: imgLoaded ? 1 : 0,
+    transition: 'opacity 300ms ease',
+  };
+
+  return (
+    <li className="[content-visibility:auto] [contain-intrinsic-size:auto_160px]">
+      <button
+        type="button"
+        onClick={() => onClick(cat)}
+        style={
+          {
+            '--tile-color': cat.color,
+            background: `radial-gradient(120% 90% at 100% 0%, color-mix(in srgb, ${cat.color} 70%, #ffffff) 0%, transparent 70%), linear-gradient(160deg, ${cat.color}, color-mix(in srgb, ${cat.color} 55%, #000000))`,
+          } as React.CSSProperties
+        }
+        className="relative isolate flex aspect-video w-full items-end overflow-hidden rounded-[var(--radius-artwork-large)] px-3.5 py-3 text-left text-white [contain:layout_style_paint] transition-transform duration-200 ease-[var(--ease-out-panel)] hover:scale-[1.015] active:scale-[0.99]"
+      >
+        {showCover && (
+          <>
+            <img
+              src={coverUrl!}
+              alt=""
+              referrerPolicy="no-referrer"
+              loading="lazy"
+              decoding="async"
+              draggable={false}
+              onLoad={() => setImgLoaded(true)}
+              onError={() => setImgError(true)}
+              className="pointer-events-none absolute inset-0 size-full object-cover grayscale contrast-[1.05]"
+              style={{ ...fadeStyle, objectPosition: '50% 25%' }}
+            />
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 mix-blend-multiply"
+              style={{
+                ...fadeStyle,
+                background: 'color-mix(in srgb, var(--tile-color) 68%, #ffffff)',
+              }}
+            />
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 mix-blend-screen"
+              style={{
+                ...fadeStyle,
+                background: 'color-mix(in srgb, var(--tile-color) 32%, #000000)',
+              }}
+            />
+          </>
+        )}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-3/5 bg-[linear-gradient(to_top,rgba(0,0,0,0.45),transparent)]"
+        />
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 left-0 w-[4px]"
+          style={{ background: 'var(--tile-color)' }}
+        />
+        <span className="relative pl-1 type-title-2-emphasized [text-shadow:0_1px_8px_rgba(0,0,0,0.35)]">
+          {cat.title}
+        </span>
+      </button>
+    </li>
+  );
+}
+
+/**
  * Search view:
  * - Landing: Moods & Genres 16:9 CategoryTiles (from FEmusic_moods_and_genres)
  * - Active query (submitted from the permanent Global TopSearchBar): Songs-first results
@@ -86,8 +178,14 @@ export function SearchView() {
   }, [searchQuery]);
 
   const { data: moodGroupsData, isLoading: moodsLoading } = useMoodsAndGenresQuery();
-  const moodGroups =
-    moodGroupsData && moodGroupsData.length > 0 ? moodGroupsData : FALLBACK_MOOD_GROUPS;
+  const moodGroups = useMemo(() => {
+    const raw =
+      moodGroupsData && moodGroupsData.length > 0 ? moodGroupsData : FALLBACK_MOOD_GROUPS;
+    return raw.filter((group) => {
+      const normalized = group.title.trim().toLowerCase();
+      return normalized !== 'for you' && normalized !== 'untuk anda';
+    });
+  }, [moodGroupsData]);
 
   const {
     data: catalog,
@@ -140,32 +238,11 @@ export function SearchView() {
                 </h2>
                 <ul className="mx-[var(--body-gutter)] mt-3 mb-8 grid grid-cols-4 gap-5 max-lg:grid-cols-3 max-[607px]:grid-cols-2 max-[607px]:gap-2.5">
                   {group.items.map((cat) => (
-                    <li key={`${group.title}-${cat.title}-${cat.params ?? ''}`}>
-                      <button
-                        type="button"
-                        onClick={() => handleCategoryClick(cat)}
-                        style={
-                          {
-                            '--tile-color': cat.color,
-                            background: `radial-gradient(120% 90% at 100% 0%, color-mix(in srgb, ${cat.color} 70%, #ffffff) 0%, transparent 70%), linear-gradient(160deg, ${cat.color}, color-mix(in srgb, ${cat.color} 55%, #000000))`,
-                          } as React.CSSProperties
-                        }
-                        className="relative isolate flex aspect-video w-full items-end overflow-hidden rounded-[var(--radius-artwork-large)] px-3.5 py-3 text-left text-white transition-transform duration-200 ease-[var(--ease-out-panel)] hover:scale-[1.015] active:scale-[0.99]"
-                      >
-                        <span
-                          aria-hidden="true"
-                          className="absolute inset-y-0 left-0 w-2.5"
-                          style={{ background: cat.color }}
-                        />
-                        <span
-                          aria-hidden="true"
-                          className="pointer-events-none absolute inset-x-0 bottom-0 h-3/5 bg-gradient-to-t from-black/45 to-transparent"
-                        />
-                        <span className="relative pl-1 type-title-2-emphasized [text-shadow:0_1px_8px_rgba(0,0,0,0.3)]">
-                          {cat.title}
-                        </span>
-                      </button>
-                    </li>
+                    <MoodCategoryTile
+                      key={`${group.title}-${cat.title}-${cat.params ?? ''}`}
+                      cat={cat}
+                      onClick={handleCategoryClick}
+                    />
                   ))}
                 </ul>
               </section>

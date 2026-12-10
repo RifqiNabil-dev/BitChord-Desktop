@@ -124,6 +124,8 @@ pub struct MoodCategory {
     pub color: String,
     pub browse_id: String,
     pub params: Option<String>,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
 }
 
 /// A titled group of Mood or Genre tiles (e.g. "Moods & moments", "Genres").
@@ -1422,6 +1424,13 @@ pub fn parse_moods_and_genres(root: &Value) -> Vec<MoodCategoryGroup> {
             .and_then(extract_text)
             .unwrap_or_else(|| "Browse Categories".to_string());
 
+        let normalized_title = title.trim();
+        if normalized_title.eq_ignore_ascii_case("for you")
+            || normalized_title.eq_ignore_ascii_case("untuk anda")
+        {
+            continue;
+        }
+
         let mut items = Vec::new();
         if let Some(raw_items) = grid.get("items").and_then(Value::as_array) {
             for item in raw_items {
@@ -1451,6 +1460,7 @@ pub fn parse_moods_and_genres(root: &Value) -> Vec<MoodCategoryGroup> {
                     color,
                     browse_id,
                     params,
+                    thumbnail_url: None,
                 });
             }
         }
@@ -1461,6 +1471,52 @@ pub fn parse_moods_and_genres(root: &Value) -> Vec<MoodCategoryGroup> {
     }
 
     groups
+}
+
+/// Normalizes a Google CDN thumbnail URL (`googleusercontent.com` / `ggpht.com`) to a crisp
+/// `=w544-h544-l90-rj` square cover for Moods & Genres tiles. Non-Google URLs (such as wide
+/// `i.ytimg.com` stills) are returned unchanged.
+pub fn normalize_category_thumbnail_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_google_cdn = trimmed.contains("googleusercontent.com") || trimmed.contains("ggpht.com");
+    if !is_google_cdn {
+        return trimmed.to_string();
+    }
+    let last_slash = trimmed.rfind('/').unwrap_or(0);
+    if let Some(eq_offset) = trimmed[last_slash..].rfind('=') {
+        let eq_pos = last_slash + eq_offset;
+        format!("{}=w544-h544-l90-rj", &trimmed[..eq_pos])
+    } else {
+        format!("{trimmed}=w544-h544-l90-rj")
+    }
+}
+
+/// Extracts the first usable high-resolution cover artwork from a parsed Mood/Genre category
+/// browse page (`FEmusic_moods_and_genres_category`), checking shelves/playlists first and
+/// falling back to tracks (matching upstream `firstBrowseArtwork`).
+pub fn extract_first_category_thumbnail(page: &BrowseCategoryPage) -> Option<String> {
+    for shelf in &page.shelves {
+        for item in &shelf.items {
+            if let Some(url) = item.thumbnail_url.as_deref() {
+                let normalized = normalize_category_thumbnail_url(url);
+                if !normalized.is_empty() {
+                    return Some(normalized);
+                }
+            }
+        }
+    }
+    for track in &page.tracks {
+        if let Some(url) = track.thumbnail_url.as_deref() {
+            let normalized = normalize_category_thumbnail_url(url);
+            if !normalized.is_empty() {
+                return Some(normalized);
+            }
+        }
+    }
+    None
 }
 
 /// Parses YouTube Music `search` JSON response into playable audio tracks (excluding YouTube Videos).
@@ -2269,5 +2325,123 @@ mod tests {
         assert_eq!(artists.len(), 1);
         assert_eq!(artists[0].id, "UC_artist_1");
         assert_eq!(artists[0].title, "Daft Punk");
+    }
+
+    #[test]
+    fn test_normalize_category_thumbnail_url_and_extract_first_cover() {
+        assert_eq!(
+            normalize_category_thumbnail_url(
+                "https://lh3.googleusercontent.com/cover123=w226-h226-l90-rj"
+            ),
+            "https://lh3.googleusercontent.com/cover123=w544-h544-l90-rj"
+        );
+        assert_eq!(
+            normalize_category_thumbnail_url("https://yt3.ggpht.com/avatar=s120"),
+            "https://yt3.ggpht.com/avatar=w544-h544-l90-rj"
+        );
+        assert_eq!(
+            normalize_category_thumbnail_url("https://i.ytimg.com/vi/abc/hqdefault.jpg"),
+            "https://i.ytimg.com/vi/abc/hqdefault.jpg"
+        );
+
+        let page = BrowseCategoryPage {
+            title: "Chill".to_string(),
+            shelves: vec![CatalogShelf {
+                title: "Featured playlists".to_string(),
+                layout: "square".to_string(),
+                items: vec![CatalogItem {
+                    id: "VLPL1".to_string(),
+                    kind: CatalogItemKind::Playlist,
+                    title: "Lo-Fi Beats".to_string(),
+                    subtitle: "YouTube Music".to_string(),
+                    thumbnail_url: Some(
+                        "https://lh3.googleusercontent.com/pl1=w226-h226-l90-rj".to_string(),
+                    ),
+                    is_explicit: false,
+                    artists: Vec::new(),
+                    album_id: None,
+                    album_name: None,
+                    duration_ms: None,
+                }],
+            }],
+            tracks: Vec::new(),
+        };
+        assert_eq!(
+            extract_first_category_thumbnail(&page).as_deref(),
+            Some("https://lh3.googleusercontent.com/pl1=w544-h544-l90-rj")
+        );
+    }
+
+    #[test]
+    fn test_parse_moods_and_genres_initializes_thumbnail_url_none() {
+        let raw = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "gridRenderer": {
+                                                "header": {
+                                                    "gridHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "For you" }] }
+                                                    }
+                                                },
+                                                "items": [{
+                                                    "musicNavigationButtonRenderer": {
+                                                        "buttonText": { "runs": [{ "text": "1990s" }] },
+                                                        "solid": { "leftStripeColor": 4287604952u64 },
+                                                        "clickCommand": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "FEmusic_moods_and_genres_category",
+                                                                "params": "ggMPOg1uX18xOTkwcw=="
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "gridRenderer": {
+                                                "header": {
+                                                    "gridHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Moods & moments" }] }
+                                                    }
+                                                },
+                                                "items": [{
+                                                    "musicNavigationButtonRenderer": {
+                                                        "buttonText": { "runs": [{ "text": "Chill" }] },
+                                                        "solid": { "leftStripeColor": 4287604952u64 },
+                                                        "clickCommand": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "FEmusic_moods_and_genres_category",
+                                                                "params": "ggMPOg1uX1JOQWZFeDByc2Jm"
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let groups = parse_moods_and_genres(&raw);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title, "Moods & moments");
+        assert_eq!(groups[0].items.len(), 1);
+        let item = &groups[0].items[0];
+        assert_eq!(item.title, "Chill");
+        assert_eq!(item.color, "#8fa8d8");
+        assert_eq!(item.browse_id, "FEmusic_moods_and_genres_category");
+        assert_eq!(item.params.as_deref(), Some("ggMPOg1uX1JOQWZFeDByc2Jm"));
+        assert_eq!(item.thumbnail_url, None);
     }
 }

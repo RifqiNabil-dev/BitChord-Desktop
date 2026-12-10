@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use chrono::Utc;
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -12,7 +13,9 @@ use crate::addons::{AddonManager, ResolvedSource, SourceResolver};
 use crate::audio::{AudioEngine, AudioPipelineEvent, AudioSourceSpec};
 use crate::discord::DiscordRpcManager;
 use crate::error::{CoreError, CoreResult};
-use crate::innertube::{extract_sapisid, CatalogItem, InnerTubeAuth, InnerTubeClient};
+use crate::innertube::{
+    extract_sapisid, CatalogItem, InnerTubeAuth, InnerTubeClient, MoodCategoryGroup,
+};
 use crate::local_library::{is_local_track_id, LocalLibraryManager};
 use crate::lyrics::{LyricsManager, LyricsQuery};
 use crate::models::{
@@ -875,12 +878,43 @@ impl PlayerEngine {
         snapshot
     }
 
+    /// Invalidates any pre-buffered Standby Deck track if it no longer matches `peek_next()`.
+    fn invalidate_standby_if_stale(&self) {
+        let next_key = {
+            let q = self.queue.read().expect("queue lock poisoned");
+            if q.repeat_mode == RepeatMode::One {
+                None
+            } else {
+                q.peek_next().map(track_entry_key)
+            }
+        };
+        let is_stale = self
+            .prebuffered_entry_key
+            .lock()
+            .map(|k| k.as_deref() != next_key.as_deref())
+            .unwrap_or(true);
+        if is_stale {
+            if let Ok(mut key) = self.prebuffered_entry_key.lock() {
+                *key = None;
+            }
+            if let Ok(mut inflight) = self.prebuffer_in_flight_key.lock() {
+                if inflight.as_deref() != next_key.as_deref() {
+                    *inflight = None;
+                }
+            }
+            self.audio.clear_standby();
+        }
+    }
+
     pub fn toggle_shuffle(&self) -> QueueTimeline {
         let snapshot = {
             let mut q = self.queue.write().expect("queue lock poisoned");
             q.toggle_shuffle();
             q.clone()
         };
+        // Immediately cancel any stale Standby Deck buffer so the next pre-buffer loads
+        // the newly shuffled (or restored) upcoming track.
+        self.invalidate_standby_if_stale();
         let _ = self.events.send(EngineEvent::QueueChanged(snapshot.clone()));
         snapshot
     }
@@ -1130,20 +1164,7 @@ impl PlayerEngine {
             return Ok(None);
         }
         if shuffle && tracks.len() > 1 {
-            let mut seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x9E37_79B9_7F4A_7C15);
-            if seed == 0 {
-                seed = 0x517C_C1B7_2722_0A95;
-            }
-            for i in (1..tracks.len()).rev() {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let j = (seed as usize) % (i + 1);
-                tracks.swap(i, j);
-            }
+            tracks.shuffle(&mut rand::rng());
         }
         let idx = if shuffle { 0 } else { start_index.min(tracks.len() - 1) };
         let Some(first) = self.start_context_queue(tracks, idx, source_title) else {
@@ -1579,6 +1600,14 @@ impl PlayerEngine {
     /// Fetches synced lyrics for a track using the multi-provider race + 12h SQLite cache.
     pub async fn fetch_lyrics(&self, query: &LyricsQuery) -> CoreResult<Option<LyricDocument>> {
         self.lyrics.fetch_query(query).await
+    }
+
+    /// Fetches Moods & Genres (`FEmusic_moods_and_genres`) with automatic cover resolution
+    /// (bounded to 6 concurrent InnerTube requests) backed by the 24h SQLite cover cache.
+    pub async fn get_moods_and_genres(&self) -> CoreResult<Vec<MoodCategoryGroup>> {
+        self.innertube
+            .browse_moods_and_genres_with_cache(Some(&self.db))
+            .await
     }
 
     /// Reads persisted UI/content preferences (music-only, Home filters, zoom, blur, language).
@@ -2312,5 +2341,137 @@ mod tests {
         let ids: Vec<&str> = filtered.iter().map(|t| t.video_id.as_str()).collect();
         assert_eq!(ids, vec!["new1", "new2"]);
         assert!(filtered.iter().all(|t| t.queue_tier == QueueTier::Autoplay));
+    }
+
+    #[test]
+    fn test_toggle_shuffle_context_preserves_active_and_restores_original_order() {
+        let mut q = QueueTimeline::new();
+        q.start_context(
+            vec![
+                sample_track("c0", "Track 0"),
+                sample_track("c1", "Track 1"),
+                sample_track("c2", "Track 2"),
+                sample_track("c3", "Track 3"),
+                sample_track("c4", "Track 4"),
+                sample_track("c5", "Track 5"),
+            ],
+            1,
+            Some("Album"),
+        );
+        q.play_next(sample_track("u1", "Manual Next"));
+
+        // Before shuffle: [c0, c1 (active), u1, c2, c3, c4, c5]
+        assert!(!q.shuffle_enabled);
+        assert_eq!(q.current_index, Some(1));
+        assert_eq!(q.current_track().unwrap().video_id, "c1");
+
+        // Enable shuffle
+        assert!(q.toggle_shuffle());
+        assert!(q.shuffle_enabled);
+        assert_eq!(q.current_index, Some(1));
+        assert_eq!(q.tracks[0].video_id, "c0");
+        assert_eq!(q.tracks[1].video_id, "c1");
+        assert_eq!(q.tracks[2].video_id, "u1");
+
+        let shuffled_ctx: Vec<&str> = q.tracks[3..].iter().map(|t| t.video_id.as_str()).collect();
+        let mut sorted_shuffled = shuffled_ctx.clone();
+        sorted_shuffled.sort();
+        assert_eq!(sorted_shuffled, vec!["c2", "c3", "c4", "c5"]);
+        assert_ne!(shuffled_ctx, vec!["c2", "c3", "c4", "c5"]);
+
+        // Disable shuffle -> original upcoming order is restored
+        assert!(!q.toggle_shuffle());
+        assert!(!q.shuffle_enabled);
+        assert_eq!(q.current_index, Some(1));
+        assert_eq!(q.current_track().unwrap().video_id, "c1");
+        let restored_ids: Vec<&str> = q.tracks.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(restored_ids, vec!["c0", "c1", "u1", "c2", "c3", "c4", "c5"]);
+    }
+
+    #[test]
+    fn test_toggle_shuffle_autoplay_when_single_context_track_and_restores_remaining() {
+        let mut q = QueueTimeline::new();
+        q.start_one_off(sample_track("seed", "Seed Track"), Some("Search"));
+        q.append_autoplay(vec![
+            sample_track("a1", "Auto 1"),
+            sample_track("a2", "Auto 2"),
+            sample_track("a3", "Auto 3"),
+            sample_track("a4", "Auto 4"),
+        ]);
+
+        // Enable shuffle -> Context has only 1 active track, so Autoplay tier gets shuffled
+        assert!(q.toggle_shuffle());
+        assert!(q.shuffle_enabled);
+        assert_eq!(q.current_index, Some(0));
+        assert_eq!(q.current_track().unwrap().video_id, "seed");
+
+        let shuffled_auto: Vec<&str> = q.tracks[1..].iter().map(|t| t.video_id.as_str()).collect();
+        let mut sorted_auto = shuffled_auto.clone();
+        sorted_auto.sort();
+        assert_eq!(sorted_auto, vec!["a1", "a2", "a3", "a4"]);
+        assert_ne!(shuffled_auto, vec!["a1", "a2", "a3", "a4"]);
+
+        // Advance to next track while shuffled, then turn shuffle off
+        let active_after_next = q.advance_next().unwrap().video_id.clone();
+        assert_eq!(q.current_index, Some(1));
+
+        assert!(!q.toggle_shuffle());
+        assert_eq!(q.current_index, Some(1));
+        assert_eq!(q.current_track().unwrap().video_id, active_after_next);
+
+        // Remaining unplayed autoplay tracks must be in their original relative order and not repeat active
+        let remaining: Vec<&str> = q.tracks[2..].iter().map(|t| t.video_id.as_str()).collect();
+        let expected_remaining: Vec<&str> = ["a1", "a2", "a3", "a4"]
+            .into_iter()
+            .filter(|&id| id != active_after_next.as_str())
+            .collect();
+        assert_eq!(remaining, expected_remaining);
+    }
+
+    #[test]
+    fn test_engine_toggle_shuffle_emits_queue_changed_and_clears_stale_standby() {
+        let engine = PlayerEngine::new_in_memory().unwrap();
+        engine.start_context_queue(
+            vec![
+                sample_track("t0", "Track 0"),
+                sample_track("t1", "Track 1"),
+                sample_track("t2", "Track 2"),
+                sample_track("t3", "Track 3"),
+            ],
+            0,
+            Some("Playlist"),
+        );
+
+        // Simulate stale pre-buffered entry matching the pre-shuffle next track ("t1")
+        let pre_shuffle_next_key = track_entry_key(engine.queue_snapshot().peek_next().unwrap());
+        {
+            let mut prebuf = engine.prebuffered_entry_key.lock().unwrap();
+            *prebuf = Some(pre_shuffle_next_key);
+        }
+
+        let mut rx = engine.subscribe();
+        let shuffled_snap = engine.toggle_shuffle();
+        assert!(shuffled_snap.shuffle_enabled);
+        assert_eq!(shuffled_snap.current_track().unwrap().video_id, "t0");
+
+        let ev = rx.try_recv().unwrap();
+        assert!(matches!(ev, EngineEvent::QueueChanged(q) if q.shuffle_enabled));
+
+        // If the shuffled next track changed, stale prebuffered key must have been cleared
+        let post_shuffle_next_key = track_entry_key(shuffled_snap.peek_next().unwrap());
+        let cached_key = engine.prebuffered_entry_key.lock().unwrap().clone();
+        if post_shuffle_next_key != track_entry_key(&shuffled_snap.tracks[0]) {
+            assert!(
+                cached_key.is_none() || cached_key.as_deref() == Some(post_shuffle_next_key.as_str())
+            );
+        }
+
+        // Toggle back off -> emits QueueChanged and restores original order
+        let restored_snap = engine.toggle_shuffle();
+        assert!(!restored_snap.shuffle_enabled);
+        let ids: Vec<&str> = restored_snap.tracks.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["t0", "t1", "t2", "t3"]);
+        let ev2 = rx.try_recv().unwrap();
+        assert!(matches!(ev2, EngineEvent::QueueChanged(q) if !q.shuffle_enabled));
     }
 }

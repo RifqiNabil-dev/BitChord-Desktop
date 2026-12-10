@@ -50,6 +50,7 @@ export function PlayerBar() {
   const { t } = useI18n();
   const playback = usePlayerStore((s) => s.playback);
   const queue = usePlayerStore((s) => s.queue);
+  const isShuffled = usePlayerStore((s) => s.isShuffled);
   const sidePanel = usePlayerStore((s) => s.sidePanel);
   const nowPlayingOpen = usePlayerStore((s) => s.nowPlayingOpen);
   const toggleSidePanel = usePlayerStore((s) => s.toggleSidePanel);
@@ -72,7 +73,7 @@ export function PlayerBar() {
   const changeVolume = usePlayerStore((s) => s.changeVolume);
   const toggleMute = usePlayerStore((s) => s.toggleMute);
   const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
-  const toggleQueueShuffle = usePlayerStore((s) => s.toggleQueueShuffle);
+  const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
   const queueNext = usePlayerStore((s) => s.queueNext);
   const queueEnd = usePlayerStore((s) => s.queueEnd);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
@@ -281,15 +282,27 @@ export function PlayerBar() {
             <div className="mr-2 flex h-full -translate-y-px items-center justify-between">
               <button
                 type="button"
-                className={toggleBtn}
+                className={`${controlBtn} pointer-events-auto relative size-7 ${
+                  isShuffled
+                    ? 'bg-[#fa2d48]/15 text-[#fa2d48] hover:text-[#fa2d48]'
+                    : 'text-[var(--systemSecondary)] hover:text-[var(--systemPrimary)]'
+                }`}
                 aria-label={t('playerShuffle')}
-                aria-pressed={queue.shuffleEnabled}
-                onClick={() => {
+                aria-pressed={isShuffled}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
                   setShufflePulse((n) => n + 1);
-                  toggleQueueShuffle();
+                  void toggleShuffle();
                 }}
               >
                 <ShuffleIcon size={28} pulse={shufflePulse} />
+                {isShuffled && (
+                  <span
+                    className="pointer-events-none absolute bottom-0.5 left-1/2 h-1 w-1 -translate-x-1/2 rounded-full bg-[#fa2d48]"
+                    aria-hidden="true"
+                  />
+                )}
               </button>
 
               <div className="flex items-center gap-1.5">

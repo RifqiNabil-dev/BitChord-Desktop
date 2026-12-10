@@ -21,7 +21,7 @@ import {
   setRepeatMode,
   setVolume,
   togglePlayback,
-  toggleShuffle,
+  toggleShuffle as toggleShuffleIpc,
   type AudioFormatInfo,
   type BackdropTrio,
   type PaletteColors,
@@ -160,6 +160,7 @@ interface PlayerStore {
   /* Playback & Queue */
   playback: PlaybackState;
   queue: QueueTimeline;
+  isShuffled: boolean;
   palette: PaletteColors | null;
   backdrop: BackdropTrio;
   prevPulse: number;
@@ -241,6 +242,7 @@ interface PlayerStore {
   removeFromQueue: (queueEntryId: string) => Promise<void>;
   clearManualQueue: () => Promise<void>;
   cycleRepeat: () => Promise<void>;
+  toggleShuffle: () => Promise<void>;
   toggleQueueShuffle: () => Promise<void>;
   setAutoplay: (enabled: boolean) => Promise<void>;
   refreshAutoplay: () => Promise<void>;
@@ -287,6 +289,7 @@ export function applyThemeToDocument(theme: ThemeMode): void {
 export const usePlayerStore = create<PlayerStore>((set, get) => ({
   playback: INITIAL_PLAYBACK,
   queue: INITIAL_QUEUE,
+  isShuffled: false,
   palette: null,
   backdrop: FALLBACK_BACKDROP,
   prevPulse: 0,
@@ -318,7 +321,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
       playbackClock.anchorAt = performance.now();
       playbackClock.status = playback.status;
       playbackClock.isScrubbing = false;
-      set({ playback, queue });
+      set({ playback, queue, isShuffled: Boolean(queue.shuffleEnabled) });
       notifyClockListeners();
       if (playback.currentTrack?.thumbnailUrl) {
         extractTrackPalette(playback.currentTrack.thumbnailUrl)
@@ -407,7 +410,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   },
 
   applyQueueChanged: (queue) => {
-    set({ queue });
+    set({ queue, isShuffled: Boolean(queue.shuffleEnabled) });
   },
 
   setScrubbing: (scrubbing, previewMs) => {
@@ -903,34 +906,42 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
   queueNext: async (track) => {
     const q = await enqueueNext(track);
-    set({ queue: q });
+    set({ queue: q, isShuffled: Boolean(q.shuffleEnabled) });
   },
 
   queueEnd: async (track) => {
     const q = await enqueueEnd(track);
-    set({ queue: q });
+    set({ queue: q, isShuffled: Boolean(q.shuffleEnabled) });
   },
 
   removeFromQueue: async (queueEntryId) => {
     const q = await removeQueueItem(queueEntryId);
-    set({ queue: q });
+    set({ queue: q, isShuffled: Boolean(q.shuffleEnabled) });
   },
 
   clearManualQueue: async () => {
     const q = await clearUserQueue();
-    set({ queue: q });
+    set({ queue: q, isShuffled: Boolean(q.shuffleEnabled) });
   },
 
   cycleRepeat: async () => {
     const cur = get().queue.repeatMode;
     const nextMode: RepeatMode = cur === 'off' ? 'all' : cur === 'all' ? 'one' : 'off';
     const q = await setRepeatMode(nextMode);
-    set({ queue: q });
+    set({ queue: q, isShuffled: Boolean(q.shuffleEnabled) });
+  },
+
+  toggleShuffle: async () => {
+    try {
+      const q = await toggleShuffleIpc();
+      set({ queue: q, isShuffled: Boolean(q.shuffleEnabled) });
+    } catch {
+      // Non-fatal in preview mode
+    }
   },
 
   toggleQueueShuffle: async () => {
-    const q = await toggleShuffle();
-    set({ queue: q });
+    await get().toggleShuffle();
   },
 
   setAutoplay: async (enabled) => {
@@ -947,12 +958,12 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     }));
     try {
       const q = await setAutoplayEnabled(enabled);
-      set({ queue: q });
+      set({ queue: q, isShuffled: Boolean(q.shuffleEnabled) });
     } catch {
       // Revert to backend truth on error
       try {
         const q = await getQueue();
-        set({ queue: q });
+        set({ queue: q, isShuffled: Boolean(q.shuffleEnabled) });
       } catch {
         // Ignore in preview mode
       }
@@ -962,7 +973,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   refreshAutoplay: async () => {
     try {
       const q = await refreshAutoplayQueue();
-      set({ queue: q });
+      set({ queue: q, isShuffled: Boolean(q.shuffleEnabled) });
     } catch {
       // Non-fatal
     }

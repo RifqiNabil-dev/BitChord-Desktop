@@ -138,7 +138,7 @@ export function TopSearchBar() {
           />
           <input
             ref={inputRef}
-            className="h-[38px] w-full rounded-full border border-[var(--searchBarBorderColor)] bg-[var(--pageBG)] pt-[5px] pr-[34px] pb-[5px] pl-9 type-body text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] transition-colors focus:border-[var(--keyColor)]/70 [&::-webkit-search-cancel-button]:hidden"
+            className="h-[38px] w-full rounded-full border border-[var(--searchBarBorderColor)] bg-[var(--pageBG)] pt-[5px] pr-[34px] pb-[5px] pl-9 type-body text-[var(--systemPrimary)] outline-none placeholder:text-[var(--systemTertiary)] transition-[border-color,box-shadow] duration-200 ease-out focus:border-[var(--keyColor)]/70 focus:shadow-[0_0_0_3px_rgba(var(--keyColor-rgb),0.2)] focus:outline-none [&::-webkit-search-cancel-button]:hidden"
             type="search"
             value={searchDraft}
             placeholder={t('searchPlaceholder')}

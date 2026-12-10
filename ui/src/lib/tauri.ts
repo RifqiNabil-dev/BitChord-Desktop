@@ -27,6 +27,7 @@ export interface MoodCategory {
   color: string;
   browseId: string;
   params: string | null;
+  thumbnailUrl?: string | null;
 }
 
 export interface MoodCategoryGroup {
@@ -809,8 +810,14 @@ export async function setRepeatMode(mode: RepeatMode): Promise<QueueTimeline> {
   return invoke<QueueTimeline>('set_repeat_mode', { mode });
 }
 
+let previewShuffleEnabled = false;
+
 export async function toggleShuffle(): Promise<QueueTimeline> {
-  if (!isTauriRuntime()) return getQueue();
+  if (!isTauriRuntime()) {
+    const q = await getQueue();
+    previewShuffleEnabled = !previewShuffleEnabled;
+    return { ...q, shuffleEnabled: previewShuffleEnabled };
+  }
   return invoke<QueueTimeline>('toggle_shuffle');
 }
 
