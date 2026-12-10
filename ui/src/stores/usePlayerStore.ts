@@ -105,6 +105,7 @@ function recordRecentTrack(list: Track[], track: Track): Track[] {
  */
 interface PlaybackClock {
   positionMs: number;
+  interpolatedMs: number;
   durationMs: number;
   anchorAt: number;
   status: PlaybackState['status'];
@@ -114,6 +115,7 @@ interface PlaybackClock {
 
 const playbackClock: PlaybackClock = {
   positionMs: 0,
+  interpolatedMs: 0,
   durationMs: 0,
   anchorAt: typeof performance !== 'undefined' ? performance.now() : 0,
   status: 'stopped',
@@ -137,10 +139,62 @@ export function subscribePlaybackClock(listener: () => void): () => void {
 
 /**
  * Maximum wall-clock extrapolation beyond the last backend sample-clock anchor.
- * Backend emits `player://progress` every 250ms while audio is actually advancing;
+ * Backend emits `player://progress` every 100ms while audio is actually advancing;
  * capping extrapolation prevents the timeline from drifting forward when audio stalls on network.
  */
-const MAX_CLOCK_EXTRAPOLATION_MS = 650;
+const MAX_CLOCK_EXTRAPOLATION_MS = 250;
+const CLOCK_DRIFT_SNAP_THRESHOLD_MS = 80;
+
+let clockRafId: number | null = null;
+
+function stopClockInterpolation(): void {
+  if (clockRafId !== null && typeof window !== 'undefined') {
+    window.cancelAnimationFrame(clockRafId);
+    clockRafId = null;
+  }
+}
+
+function syncClockInterpolation(): void {
+  if (typeof window === 'undefined') return;
+  const shouldRun =
+    playbackClock.status === 'playing' &&
+    !playbackClock.isScrubbing &&
+    (typeof document === 'undefined' || !document.hidden);
+
+  if (!shouldRun) {
+    stopClockInterpolation();
+    playbackClock.interpolatedMs = playbackClock.isScrubbing
+      ? playbackClock.scrubPreviewMs
+      : playbackClock.positionMs;
+    return;
+  }
+
+  if (clockRafId !== null) return;
+
+  const tick = (now: number) => {
+    if (
+      playbackClock.status !== 'playing' ||
+      playbackClock.isScrubbing ||
+      (typeof document !== 'undefined' && document.hidden)
+    ) {
+      clockRafId = null;
+      return;
+    }
+    const elapsed = Math.min(Math.max(0, now - playbackClock.anchorAt), MAX_CLOCK_EXTRAPOLATION_MS);
+    const raw = playbackClock.positionMs + elapsed;
+    playbackClock.interpolatedMs =
+      playbackClock.durationMs > 0 ? Math.min(raw, playbackClock.durationMs) : raw;
+    clockRafId = window.requestAnimationFrame(tick);
+  };
+
+  clockRafId = window.requestAnimationFrame(tick);
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    syncClockInterpolation();
+  });
+}
 
 /** Returns the current steered playback position in milliseconds without triggering React state. */
 export function getLivePositionMs(nowMs = performance.now()): number {
@@ -148,7 +202,9 @@ export function getLivePositionMs(nowMs = performance.now()): number {
   if (playbackClock.status !== 'playing') return playbackClock.positionMs;
   const elapsed = Math.min(Math.max(0, nowMs - playbackClock.anchorAt), MAX_CLOCK_EXTRAPOLATION_MS);
   const raw = playbackClock.positionMs + elapsed;
-  return playbackClock.durationMs > 0 ? Math.min(raw, playbackClock.durationMs) : raw;
+  const clamped = playbackClock.durationMs > 0 ? Math.min(raw, playbackClock.durationMs) : raw;
+  playbackClock.interpolatedMs = clamped;
+  return clamped;
 }
 
 /** Returns the current effective track duration in milliseconds. */
@@ -317,10 +373,12 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     try {
       const [playback, queue] = await Promise.all([getPlaybackState(), getQueue()]);
       playbackClock.positionMs = playback.positionMs;
+      playbackClock.interpolatedMs = playback.positionMs;
       playbackClock.durationMs = playback.durationMs || playback.currentTrack?.durationMs || 0;
       playbackClock.anchorAt = performance.now();
       playbackClock.status = playback.status;
       playbackClock.isScrubbing = false;
+      syncClockInterpolation();
       set({ playback, queue, isShuffled: Boolean(queue.shuffleEnabled) });
       notifyClockListeners();
       if (playback.currentTrack?.thumbnailUrl) {
@@ -336,12 +394,14 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   applyStateChanged: (next) => {
     const stopped = next.status === 'stopped';
     playbackClock.positionMs = next.positionMs;
+    playbackClock.interpolatedMs = next.positionMs;
     playbackClock.durationMs = next.durationMs || next.currentTrack?.durationMs || playbackClock.durationMs;
     playbackClock.anchorAt = performance.now();
     playbackClock.status = next.status;
     if (stopped) {
       playbackClock.isScrubbing = false;
     }
+    syncClockInterpolation();
     set((state) => ({
       playback: next,
       isScrubbing: stopped ? false : state.isScrubbing,
@@ -351,9 +411,11 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
   applyTrackChanged: (track) => {
     playbackClock.positionMs = 0;
+    playbackClock.interpolatedMs = 0;
     playbackClock.durationMs = track?.durationMs ?? 0;
     playbackClock.anchorAt = performance.now();
     playbackClock.isScrubbing = false;
+    syncClockInterpolation();
     set((state) => ({
       playback: {
         ...state.playback,
@@ -376,11 +438,34 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
   applyProgress: (positionMs, durationMs) => {
     if (playbackClock.status === 'stopped' && positionMs > 0) return;
+    const now = performance.now();
     const prevDuration = playbackClock.durationMs;
     const effectiveDuration = durationMs > 0 ? durationMs : prevDuration;
-    playbackClock.positionMs = positionMs;
     playbackClock.durationMs = effectiveDuration;
-    playbackClock.anchorAt = performance.now();
+
+    if (playbackClock.status === 'playing') {
+      const localPos = getLivePositionMs(now);
+      const driftMs = Math.abs(positionMs - localPos);
+      if (driftMs > CLOCK_DRIFT_SNAP_THRESHOLD_MS) {
+        // Immediate hard correction when local interpolation drifts > 80ms from backend clock.
+        playbackClock.positionMs = positionMs;
+        playbackClock.interpolatedMs = positionMs;
+        playbackClock.anchorAt = now;
+      } else {
+        // Refresh anchor from backend sample clock so interpolation stays bounded and smooth.
+        playbackClock.positionMs = positionMs;
+        playbackClock.interpolatedMs = positionMs;
+        playbackClock.anchorAt = now;
+      }
+      syncClockInterpolation();
+    } else {
+      // Strictly halt interpolation when Buffering, Paused, or Stopped.
+      playbackClock.positionMs = positionMs;
+      playbackClock.interpolatedMs = positionMs;
+      playbackClock.anchorAt = now;
+      stopClockInterpolation();
+    }
+
     notifyClockListeners();
     // Only touch Zustand state if durationMs itself changed (e.g. first frame decoded)
     if (effectiveDuration !== prevDuration) {
@@ -418,6 +503,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     if (previewMs !== undefined) {
       playbackClock.scrubPreviewMs = previewMs;
     }
+    syncClockInterpolation();
     notifyClockListeners();
     if (get().isScrubbing !== scrubbing) {
       set({ isScrubbing: scrubbing });
@@ -590,10 +676,12 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
   playTrackNow: async (track) => {
     playbackClock.positionMs = 0;
+    playbackClock.interpolatedMs = 0;
     playbackClock.durationMs = track.durationMs ?? 0;
     playbackClock.anchorAt = performance.now();
     playbackClock.status = 'buffering';
     playbackClock.isScrubbing = false;
+    stopClockInterpolation();
     set((state) => ({
       playbackError: null,
       recentTracks: recordRecentTrack(state.recentTracks, track),
@@ -624,6 +712,8 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
         err && typeof err === 'object' && 'message' in err
           ? String((err as { message: unknown }).message)
           : String(err);
+      playbackClock.status = 'paused';
+      stopClockInterpolation();
       set((state) => ({
         playbackError: message,
         playback: { ...state.playback, status: 'paused' },
@@ -637,10 +727,12 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     const safeIdx = shuffle ? 0 : Math.min(Math.max(0, startIndex), tracks.length - 1);
     const previewTrack = tracks[safeIdx];
     playbackClock.positionMs = 0;
+    playbackClock.interpolatedMs = 0;
     playbackClock.durationMs = previewTrack?.durationMs ?? 0;
     playbackClock.anchorAt = performance.now();
     playbackClock.status = 'buffering';
     playbackClock.isScrubbing = false;
+    stopClockInterpolation();
 
     set((state) => ({
       playbackError: null,
@@ -678,6 +770,8 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
         err && typeof err === 'object' && 'message' in err
           ? String((err as { message: unknown }).message)
           : String(err);
+      playbackClock.status = 'paused';
+      stopClockInterpolation();
       set((state) => ({
         playbackError: message,
         playback: { ...state.playback, status: 'paused' },
@@ -693,8 +787,10 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   seek: async (positionMs) => {
     const clamped = Math.max(0, Math.round(positionMs));
     playbackClock.positionMs = clamped;
+    playbackClock.interpolatedMs = clamped;
     playbackClock.anchorAt = performance.now();
     playbackClock.isScrubbing = false;
+    syncClockInterpolation();
     set({ isScrubbing: false });
     notifyClockListeners();
     try {
@@ -748,10 +844,12 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
     if (preview) {
       playbackClock.positionMs = 0;
+      playbackClock.interpolatedMs = 0;
       playbackClock.durationMs = preview.durationMs ?? 0;
       playbackClock.anchorAt = performance.now();
       playbackClock.status = 'buffering';
       playbackClock.isScrubbing = false;
+      stopClockInterpolation();
       set((s) => ({
         nextPulse: s.nextPulse + 1,
         playbackError: null,
@@ -786,6 +884,8 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
         err && typeof err === 'object' && 'message' in err
           ? String((err as { message: unknown }).message)
           : String(err);
+      playbackClock.status = 'paused';
+      stopClockInterpolation();
       set((s) => ({
         playbackError: message,
         playback: { ...s.playback, status: 'paused' },
@@ -814,10 +914,12 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
     if (preview) {
       playbackClock.positionMs = 0;
+      playbackClock.interpolatedMs = 0;
       playbackClock.durationMs = preview.durationMs ?? 0;
       playbackClock.anchorAt = performance.now();
       playbackClock.status = 'buffering';
       playbackClock.isScrubbing = false;
+      stopClockInterpolation();
       set((s) => ({
         prevPulse: s.prevPulse + 1,
         playbackError: null,
@@ -852,6 +954,8 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
         err && typeof err === 'object' && 'message' in err
           ? String((err as { message: unknown }).message)
           : String(err);
+      playbackClock.status = 'paused';
+      stopClockInterpolation();
       set((s) => ({
         playbackError: message,
         playback: { ...s.playback, status: 'paused' },
@@ -863,10 +967,12 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     const target = get().queue.tracks[index] ?? null;
     if (target) {
       playbackClock.positionMs = 0;
+      playbackClock.interpolatedMs = 0;
       playbackClock.durationMs = target.durationMs ?? 0;
       playbackClock.anchorAt = performance.now();
       playbackClock.status = 'buffering';
       playbackClock.isScrubbing = false;
+      stopClockInterpolation();
       set((s) => ({
         playbackError: null,
         playback: {
@@ -897,6 +1003,8 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
         err && typeof err === 'object' && 'message' in err
           ? String((err as { message: unknown }).message)
           : String(err);
+      playbackClock.status = 'paused';
+      stopClockInterpolation();
       set((s) => ({
         playbackError: message,
         playback: { ...s.playback, status: 'paused' },

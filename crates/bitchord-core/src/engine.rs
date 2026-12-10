@@ -1418,16 +1418,15 @@ impl PlayerEngine {
         let was_paused = latest_state.status == PlaybackStatus::Paused;
 
         let rt_handle = tokio::runtime::Handle::current();
-        let format_info = self
-            .audio
-            .load_and_play(spec, track.clone(), Some(rt_handle))?;
-
-        if resume_pos_ms > 0 {
-            let _ = self.audio.seek_to(resume_pos_ms);
-        }
-        if was_paused {
-            let _ = self.audio.pause();
-        }
+        let format_info = run_blocking_audio(|| {
+            self.audio.load_and_play_at(
+                spec,
+                track.clone(),
+                Some(rt_handle),
+                (resume_pos_ms > 0).then_some(resume_pos_ms),
+                was_paused,
+            )
+        })?;
 
         let state = self.audio.playback_state();
         if let Ok(mut tracker) = self.history_tracker.lock() {
@@ -1481,16 +1480,15 @@ impl PlayerEngine {
         let was_paused = latest_state.status == PlaybackStatus::Paused;
 
         let rt_handle = tokio::runtime::Handle::current();
-        let format_info = self
-            .audio
-            .load_and_play(spec, track.clone(), Some(rt_handle))?;
-
-        if resume_pos_ms > 0 {
-            let _ = self.audio.seek_to(resume_pos_ms);
-        }
-        if was_paused {
-            let _ = self.audio.pause();
-        }
+        let format_info = run_blocking_audio(|| {
+            self.audio.load_and_play_at(
+                spec,
+                track.clone(),
+                Some(rt_handle),
+                (resume_pos_ms > 0).then_some(resume_pos_ms),
+                was_paused,
+            )
+        })?;
 
         let state = self.audio.playback_state();
         if let Ok(mut tracker) = self.history_tracker.lock() {

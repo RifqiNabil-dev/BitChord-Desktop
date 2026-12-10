@@ -6,12 +6,17 @@ use tokio::time::timeout;
 
 use crate::innertube::InnerTubeClient;
 use crate::lyrics::parsers::{
-    base64_decode, is_valid_isrc, parse_lrc, parse_plain_lyrics, parse_ttml, unescape_xml,
+    base64_decode, is_valid_isrc, parse_lrc, parse_plain_lyrics, parse_timestamp_ms, parse_ttml,
+    unescape_xml,
 };
 use crate::lyrics::{
     select_winning_lyrics_with_priority, timeline_fits_duration, LyricsProviderKind,
 };
 use crate::models::{LyricDocument, LyricLine, LyricSyllable, LyricSyncType, LyricsSourcesConfig};
+
+/// Strict duration tolerance (3000 ms) enforced across all synced lyrics providers
+/// so long-intro Music Video lyrics are never matched to Official Audio tracks (or vice versa).
+pub const STRICT_LYRICS_DURATION_TOLERANCE_MS: u64 = 3_000;
 
 /// Normalized query passed to each lyrics provider.
 #[derive(Debug, Clone)]
@@ -19,9 +24,89 @@ pub struct NormalizedLyricsQuery {
     pub title: String,
     pub artist: String,
     pub album: Option<String>,
+    pub duration_ms: Option<u64>,
     pub duration_secs: Option<u64>,
     pub video_id: Option<String>,
     pub isrc: Option<String>,
+}
+
+impl NormalizedLyricsQuery {
+    /// Returns the track's known duration in milliseconds, falling back to `duration_secs * 1000`.
+    pub fn effective_duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+            .filter(|&ms| ms > 0)
+            .or_else(|| self.duration_secs.filter(|&s| s > 0).map(|s| s * 1000))
+    }
+}
+
+/// Returns `true` iff `|target_ms - candidate_ms| <= STRICT_LYRICS_DURATION_TOLERANCE_MS` (3000 ms).
+#[inline]
+pub(crate) fn duration_within_tolerance_ms(target_ms: u64, candidate_ms: u64) -> bool {
+    target_ms.abs_diff(candidate_ms) <= STRICT_LYRICS_DURATION_TOLERANCE_MS
+}
+
+/// Extracts a candidate track duration in milliseconds from common provider JSON fields.
+pub(crate) fn extract_duration_ms(val: &Value) -> Option<u64> {
+    for key in ["durationMs", "duration_ms", "timelength"] {
+        if let Some(v) = val.get(key) {
+            if let Some(ms) = v
+                .as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            {
+                if ms > 0.0 {
+                    return Some(ms.round() as u64);
+                }
+            }
+        }
+    }
+    for key in ["duration", "totalDuration", "length"] {
+        if let Some(v) = val.get(key) {
+            if let Some(raw) = v
+                .as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            {
+                if raw > 0.0 {
+                    let ms = if raw > 10_000.0 { raw } else { raw * 1000.0 };
+                    return Some(ms.round() as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// If a TTML document declares `<body ... dur="...">`, validates it is within 3000 ms of `target_ms`.
+pub(crate) fn ttml_body_duration_matches(xml: &str, target_ms: Option<u64>) -> bool {
+    let Some(target_ms) = target_ms.filter(|&d| d > 0) else {
+        return true;
+    };
+    let Some(body_start) = xml.find("<body") else {
+        return true;
+    };
+    let Some(rel_end) = xml[body_start..].find('>') else {
+        return true;
+    };
+    let body_tag = &xml[body_start..=body_start + rel_end];
+    let Some(dur_idx) = body_tag.find("dur=") else {
+        return true;
+    };
+    let after_eq = body_tag[dur_idx + 4..].trim_start();
+    let quote = after_eq.as_bytes().first().copied();
+    if quote != Some(b'"') && quote != Some(b'\'') {
+        return true;
+    }
+    let qchar = quote.unwrap() as char;
+    let rest = &after_eq[1..];
+    let Some(end_q) = rest.find(qchar) else {
+        return true;
+    };
+    let Some(body_dur_ms) = parse_timestamp_ms(&rest[..end_q]) else {
+        return true;
+    };
+    if body_dur_ms == 0 {
+        return true;
+    }
+    duration_within_tolerance_ms(target_ms, body_dur_ms)
 }
 
 /// Result of `BiniLyrics` pre-race identification (`IDENTIFY_TIMEOUT_MS = 2500ms`).
@@ -78,14 +163,7 @@ pub(crate) fn metadata_matches_query(val: &Value, q: &NormalizedLyricsQuery) -> 
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let ret_dur = meta
-        .get("duration")
-        .or_else(|| meta.get("durationMs"))
-        .or_else(|| meta.get("totalDuration"))
-        .or_else(|| meta.get("length"))
-        .and_then(Value::as_f64)
-        .filter(|&d| d > 0.0)
-        .map(|d| if d > 10_000.0 { d / 1000.0 } else { d });
+    let ret_dur_ms = extract_duration_ms(meta).or_else(|| extract_duration_ms(val));
 
     if let Some(rt) = ret_title {
         let q_toks = norm_tokens(&q.title);
@@ -110,8 +188,8 @@ pub(crate) fn metadata_matches_query(val: &Value, q: &NormalizedLyricsQuery) -> 
         }
     }
 
-    if let (Some(target_dur), Some(hit_secs)) = (q.duration_secs, ret_dur) {
-        if (hit_secs - target_dur as f64).abs() > 8.0 {
+    if let (Some(target_ms), Some(hit_ms)) = (q.effective_duration_ms(), ret_dur_ms) {
+        if !duration_within_tolerance_ms(target_ms, hit_ms) {
             return false;
         }
     }
@@ -248,13 +326,16 @@ pub async fn fetch_lrc_red(
     http: &reqwest::Client,
     q: &NormalizedLyricsQuery,
 ) -> Option<LyricDocument> {
+    let target_ms = q.effective_duration_ms();
     if let Some(isrc) = q.isrc.as_deref().filter(|s| is_valid_isrc(s)) {
         let url = format!("https://lrc.red/s/{isrc}.ttml");
         if let Ok(resp) = http.get(&url).send().await {
             if resp.status().is_success() {
                 if let Ok(xml) = resp.text().await {
-                    if let Some(doc) = parse_ttml(&xml, "lrc_red") {
-                        return Some(doc);
+                    if ttml_body_duration_matches(&xml, target_ms) {
+                        if let Some(doc) = parse_ttml(&xml, "lrc_red") {
+                            return Some(doc);
+                        }
                     }
                 }
             }
@@ -305,16 +386,8 @@ pub async fn fetch_lrc_red(
         {
             continue;
         }
-        if let (Some(target_dur), Some(hit_dur)) = (
-            q.duration_secs,
-            hit.get("duration").and_then(Value::as_f64),
-        ) {
-            let hit_secs = if hit_dur > 10_000.0 {
-                hit_dur / 1000.0
-            } else {
-                hit_dur
-            };
-            if (hit_secs - target_dur as f64).abs() > 3.0 {
+        if let (Some(target_ms), Some(hit_ms)) = (target_ms, extract_duration_ms(hit)) {
+            if !duration_within_tolerance_ms(target_ms, hit_ms) {
                 continue;
             }
         }
@@ -323,8 +396,10 @@ pub async fn fetch_lrc_red(
         if let Ok(ttml_resp) = http.get(&ttml_url).send().await {
             if ttml_resp.status().is_success() {
                 if let Ok(xml) = ttml_resp.text().await {
-                    if let Some(doc) = parse_ttml(&xml, "lrc_red") {
-                        return Some(doc);
+                    if ttml_body_duration_matches(&xml, target_ms) {
+                        if let Some(doc) = parse_ttml(&xml, "lrc_red") {
+                            return Some(doc);
+                        }
                     }
                 }
             }
@@ -383,6 +458,9 @@ pub async fn fetch_bini_lyrics(
         return BiniIdentifyResult { isrc, doc };
     }
 
+    if !ttml_body_duration_matches(&text, q.effective_duration_ms()) {
+        return BiniIdentifyResult::default();
+    }
     BiniIdentifyResult {
         isrc: None,
         doc: parse_text_auto(&text, "bini_lyrics"),
@@ -444,6 +522,9 @@ async fn fetch_boidu_endpoint(
             return None;
         }
         return parse_generic_lyrics_payload(&val, provider);
+    }
+    if !ttml_body_duration_matches(&body, q.effective_duration_ms()) {
+        return None;
     }
     parse_text_auto(&body, provider)
 }
@@ -789,15 +870,14 @@ pub async fn fetch_kugou(
         .pointer("/data/info")
         .and_then(Value::as_array)?;
 
+    let target_ms = q.effective_duration_ms();
     let mut chosen_hash: Option<String> = None;
     for song in songs {
         let Some(hash) = song.get("hash").and_then(Value::as_str) else {
             continue;
         };
-        if let (Some(target_dur), Some(song_dur)) =
-            (q.duration_secs, song.get("duration").and_then(Value::as_u64))
-        {
-            if song_dur.abs_diff(target_dur) > 8 {
+        if let (Some(target_ms), Some(song_ms)) = (target_ms, extract_duration_ms(song)) {
+            if !duration_within_tolerance_ms(target_ms, song_ms) {
                 continue;
             }
         }
@@ -821,12 +901,16 @@ pub async fn fetch_kugou(
         return None;
     }
     let cand_json: Value = cand_resp.json().await.ok()?;
-    let first = cand_json
-        .get("candidates")
-        .and_then(Value::as_array)?
-        .first()?;
-    let id = first.get("id").and_then(Value::as_str)?;
-    let accesskey = first.get("accesskey").and_then(Value::as_str)?;
+    let candidates = cand_json.get("candidates").and_then(Value::as_array)?;
+    let chosen_cand = candidates.iter().find(|cand| {
+        if let (Some(target_ms), Some(cand_ms)) = (target_ms, extract_duration_ms(cand)) {
+            duration_within_tolerance_ms(target_ms, cand_ms)
+        } else {
+            true
+        }
+    })?;
+    let id = chosen_cand.get("id").and_then(Value::as_str)?;
+    let accesskey = chosen_cand.get("accesskey").and_then(Value::as_str)?;
 
     let dl_resp = http
         .get("https://lyrics.kugou.com/download")
@@ -856,6 +940,7 @@ pub async fn fetch_lrclib(
     http: &reqwest::Client,
     q: &NormalizedLyricsQuery,
 ) -> Option<LyricDocument> {
+    let target_ms = q.effective_duration_ms();
     if let Some(dur) = q.duration_secs.filter(|&d| d > 0) {
         let mut params = vec![
             ("track_name", q.title.clone()),
@@ -873,9 +958,15 @@ pub async fn fetch_lrclib(
         {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<Value>().await {
-                    if let Some(synced) = val.get("syncedLyrics").and_then(Value::as_str) {
-                        if let Some(doc) = parse_lrc(synced, "lrclib") {
-                            return Some(doc);
+                    let dur_ok = match (target_ms, extract_duration_ms(&val)) {
+                        (Some(t), Some(c)) => duration_within_tolerance_ms(t, c),
+                        _ => true,
+                    };
+                    if dur_ok {
+                        if let Some(synced) = val.get("syncedLyrics").and_then(Value::as_str) {
+                            if let Some(doc) = parse_lrc(synced, "lrclib") {
+                                return Some(doc);
+                            }
                         }
                     }
                 }
@@ -883,7 +974,7 @@ pub async fn fetch_lrclib(
         }
     }
 
-    // Fuzzy search fallback
+    // Fuzzy search fallback (strictly filtered to <= 3000 ms duration mismatch when duration is known)
     let resp = http
         .get("https://lrclib.net/api/search")
         .query(&[
@@ -897,7 +988,7 @@ pub async fn fetch_lrclib(
         return None;
     }
     let arr: Vec<Value> = resp.json().await.ok()?;
-    let mut best_synced: Option<(f64, &str)> = None;
+    let mut best_synced: Option<(u64, &str)> = None;
     for item in &arr {
         let Some(synced) = item.get("syncedLyrics").and_then(Value::as_str) else {
             continue;
@@ -905,12 +996,17 @@ pub async fn fetch_lrclib(
         if synced.trim().is_empty() {
             continue;
         }
-        let diff = match (q.duration_secs, item.get("duration").and_then(Value::as_f64)) {
-            (Some(target), Some(cand)) => (cand - target as f64).abs(),
-            _ => 0.0,
+        let diff_ms = match (target_ms, extract_duration_ms(item)) {
+            (Some(target), Some(cand)) => {
+                if !duration_within_tolerance_ms(target, cand) {
+                    continue;
+                }
+                target.abs_diff(cand)
+            }
+            _ => 0,
         };
-        if best_synced.map_or(true, |(best_diff, _)| diff < best_diff) {
-            best_synced = Some((diff, synced));
+        if best_synced.map_or(true, |(best_diff, _)| diff_ms < best_diff) {
+            best_synced = Some((diff_ms, synced));
         }
     }
     best_synced.and_then(|(_, synced)| parse_lrc(synced, "lrclib"))
@@ -1071,7 +1167,7 @@ pub async fn run_configured_lyrics_race(
                 if timeline_fits_duration(
                     LyricsProviderKind::BiniLyrics,
                     &doc,
-                    normalized.duration_secs,
+                    normalized.effective_duration_ms(),
                 ) {
                     candidates.push((LyricsProviderKind::BiniLyrics, doc));
                 }
@@ -1236,7 +1332,7 @@ pub async fn run_configured_lyrics_race(
                 remaining_word_capable -= 1;
             }
             if let Some(doc) = maybe_doc {
-                if timeline_fits_duration(kind, &doc, normalized.duration_secs) {
+                if timeline_fits_duration(kind, &doc, normalized.effective_duration_ms()) {
                     let is_top_word =
                         Some(kind) == top_word_provider && doc.sync_type == LyricSyncType::WordSynced;
                     candidates.push((kind, doc));
@@ -1268,4 +1364,64 @@ pub async fn run_configured_lyrics_race(
     }
 
     winner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_query(duration_ms: Option<u64>) -> NormalizedLyricsQuery {
+        NormalizedLyricsQuery {
+            title: "Blinding Lights".to_string(),
+            artist: "The Weeknd".to_string(),
+            album: Some("After Hours".to_string()),
+            duration_ms,
+            duration_secs: duration_ms.map(|ms| (ms + 500) / 1000),
+            video_id: Some("fHI8X4OXluQ".to_string()),
+            isrc: None,
+        }
+    }
+
+    #[test]
+    fn test_strict_3000ms_duration_tolerance() {
+        assert!(duration_within_tolerance_ms(200_000, 200_000));
+        assert!(duration_within_tolerance_ms(200_000, 203_000));
+        assert!(duration_within_tolerance_ms(200_000, 197_000));
+        assert!(!duration_within_tolerance_ms(200_000, 203_001));
+        assert!(!duration_within_tolerance_ms(200_000, 196_999));
+        // Long-intro Music Video (262s) vs Official Audio (200s) MUST be rejected.
+        assert!(!duration_within_tolerance_ms(200_000, 262_000));
+    }
+
+    #[test]
+    fn test_metadata_matches_query_rejects_duration_mismatch_over_3000ms() {
+        let q = sample_query(Some(200_000));
+
+        let within = json!({
+            "metadata": {
+                "title": "Blinding Lights",
+                "artist": "The Weeknd",
+                "durationMs": 202_800
+            }
+        });
+        assert!(metadata_matches_query(&within, &q));
+
+        let too_long_mv = json!({
+            "metadata": {
+                "title": "Blinding Lights",
+                "artist": "The Weeknd",
+                "duration": 205
+            }
+        });
+        assert!(!metadata_matches_query(&too_long_mv, &q));
+    }
+
+    #[test]
+    fn test_ttml_body_duration_matches_3000ms() {
+        let ttml_ok = r#"<tt><body dur="03:22.000"><div><p begin="1000ms">Hi</p></div></body></tt>"#;
+        let ttml_mv = r#"<tt><body dur="04:22.000"><div><p begin="1000ms">Hi</p></div></body></tt>"#;
+        assert!(ttml_body_duration_matches(ttml_ok, Some(200_000)));
+        assert!(!ttml_body_duration_matches(ttml_mv, Some(200_000)));
+    }
 }

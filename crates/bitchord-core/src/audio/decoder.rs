@@ -351,6 +351,7 @@ pub struct DecodedDeck {
     backend: DeckBackend,
     source_sample_rate: u32,
     source_channels: usize,
+    opus_pre_skip_frames: u64,
     total_frames: Option<u64>,
     decoded_frames: u64,
     /// Residual interleaved output-rate f32 samples not yet consumed by the mixer/ringbuf.
@@ -384,6 +385,7 @@ impl DecodedDeck {
                 backend: DeckBackend::Wav(wav),
                 source_sample_rate,
                 source_channels,
+                opus_pre_skip_frames: 0,
                 total_frames,
                 decoded_frames: 0,
                 pending_out: Vec::new(),
@@ -441,11 +443,26 @@ impl DecodedDeck {
             .map(|c| c.count())
             .unwrap_or(2)
             .max(1);
+        let opus_pre_skip_frames = if resolved_params.codec == CODEC_TYPE_OPUS {
+            resolved_params.delay.unwrap_or(0) as u64
+        } else {
+            0
+        };
         let total_frames = match (resolved_params.n_frames, time_base) {
             (Some(n), Some(tb)) if n > 0 && source_sample_rate > 0 => {
-                let t = tb.calc_time(n);
+                let effective_n = if opus_pre_skip_frames > 0
+                    && tb == TimeBase::new(1, OPUS_SAMPLE_RATE_HZ)
+                {
+                    n.saturating_sub(opus_pre_skip_frames)
+                } else {
+                    n
+                };
+                let t = tb.calc_time(effective_n);
                 let secs = t.seconds as f64 + t.frac;
                 Some((secs * source_sample_rate as f64).round() as u64)
+            }
+            (Some(n), None) if opus_pre_skip_frames > 0 => {
+                Some(n.saturating_sub(opus_pre_skip_frames))
             }
             (n, _) => n,
         };
@@ -463,6 +480,7 @@ impl DecodedDeck {
             },
             source_sample_rate,
             source_channels,
+            opus_pre_skip_frames,
             total_frames,
             decoded_frames: 0,
             pending_out: Vec::new(),
@@ -514,10 +532,18 @@ impl DecodedDeck {
 
                 decoder.reset();
                 if let Some(tb) = *time_base {
-                    let t = tb.calc_time(seeked.actual_ts);
+                    let effective_ts = if self.opus_pre_skip_frames > 0
+                        && tb == TimeBase::new(1, OPUS_SAMPLE_RATE_HZ)
+                    {
+                        seeked.actual_ts.saturating_sub(self.opus_pre_skip_frames)
+                    } else {
+                        seeked.actual_ts
+                    };
+                    let t = tb.calc_time(effective_ts);
                     ((t.seconds as f64 + t.frac) * 1000.0).round() as u64
                 } else if self.source_sample_rate > 0 {
-                    (seeked.actual_ts * 1000) / self.source_sample_rate as u64
+                    let effective_ts = seeked.actual_ts.saturating_sub(self.opus_pre_skip_frames);
+                    (effective_ts * 1000) / self.source_sample_rate as u64
                 } else {
                     position_ms
                 }

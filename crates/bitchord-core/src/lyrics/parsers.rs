@@ -157,12 +157,19 @@ pub fn parse_timestamp_ms(raw: &str) -> Option<u64> {
     if s.is_empty() {
         return None;
     }
-    if let Some(ms_str) = s.strip_suffix("ms") {
-        return ms_str.trim().parse::<f64>().ok().map(|v| v.max(0.0).round() as u64);
+    let lower = s.to_ascii_lowercase();
+    if let Some(ms_str) = lower.strip_suffix("ms") {
+        return ms_str
+            .trim()
+            .replace(',', ".")
+            .parse::<f64>()
+            .ok()
+            .map(|v| v.max(0.0).round() as u64);
     }
-    if let Some(sec_str) = s.strip_suffix('s') {
+    if let Some(sec_str) = lower.strip_suffix('s') {
         return sec_str
             .trim()
+            .replace(',', ".")
             .parse::<f64>()
             .ok()
             .map(|v| (v.max(0.0) * 1000.0).round() as u64);
@@ -171,18 +178,18 @@ pub fn parse_timestamp_ms(raw: &str) -> Option<u64> {
     let parts: Vec<&str> = s.split(':').collect();
     match parts.len() {
         1 => {
-            let secs = parts[0].parse::<f64>().ok()?;
+            let secs = parts[0].replace(',', ".").parse::<f64>().ok()?;
             Some((secs.max(0.0) * 1000.0).round() as u64)
         }
         2 => {
-            let mins = parts[0].parse::<u64>().ok()?;
-            let secs = parts[1].parse::<f64>().ok()?;
+            let mins = parts[0].trim().parse::<u64>().ok()?;
+            let secs = parts[1].trim().replace(',', ".").parse::<f64>().ok()?;
             Some(mins * 60_000 + (secs.max(0.0) * 1000.0).round() as u64)
         }
         3 => {
-            let hours = parts[0].parse::<u64>().ok()?;
-            let mins = parts[1].parse::<u64>().ok()?;
-            let secs = parts[2].parse::<f64>().ok()?;
+            let hours = parts[0].trim().parse::<u64>().ok()?;
+            let mins = parts[1].trim().parse::<u64>().ok()?;
+            let secs = parts[2].trim().replace(',', ".").parse::<f64>().ok()?;
             Some(hours * 3_600_000 + mins * 60_000 + (secs.max(0.0) * 1000.0).round() as u64)
         }
         _ => None,
@@ -316,7 +323,10 @@ pub fn parse_ttml(xml: &str, provider: &str) -> Option<LyricDocument> {
         cursor = open_end + 1 + rel_close + 4;
 
         let p_begin = extract_xml_attr(open_tag, "begin").and_then(|v| parse_timestamp_ms(&v));
-        let p_end = extract_xml_attr(open_tag, "end").and_then(|v| parse_timestamp_ms(&v));
+        let p_dur = extract_xml_attr(open_tag, "dur").and_then(|v| parse_timestamp_ms(&v));
+        let p_end = extract_xml_attr(open_tag, "end")
+            .and_then(|v| parse_timestamp_ms(&v))
+            .or_else(|| p_begin.zip(p_dur).map(|(b, d)| b.saturating_add(d)));
         let agent = extract_xml_attr(open_tag, "ttm:agent")
             .or_else(|| extract_xml_attr(open_tag, "agent"));
         let p_is_backing = extract_xml_attr(open_tag, "ttm:role")
@@ -339,6 +349,7 @@ pub fn parse_ttml(xml: &str, provider: &str) -> Option<LyricDocument> {
 
         let cleaned_main = main_text.split_whitespace().collect::<Vec<_>>().join(" ");
         if !cleaned_main.is_empty() {
+            fill_missing_ttml_syllable_ends(&mut main_syllables, p_end);
             if !main_syllables.is_empty() {
                 any_syllables = true;
             }
@@ -356,6 +367,7 @@ pub fn parse_ttml(xml: &str, provider: &str) -> Option<LyricDocument> {
 
         let cleaned_bg = bg_text.split_whitespace().collect::<Vec<_>>().join(" ");
         if !cleaned_bg.is_empty() {
+            fill_missing_ttml_syllable_ends(&mut bg_syllables, p_end);
             if !bg_syllables.is_empty() {
                 any_syllables = true;
             }
@@ -454,8 +466,11 @@ fn parse_ttml_spans(
                             .is_some_and(|r| r.eq_ignore_ascii_case("x-bg"));
                     let span_begin =
                         extract_xml_attr(tag, "begin").and_then(|v| parse_timestamp_ms(&v));
-                    let span_end =
-                        extract_xml_attr(tag, "end").and_then(|v| parse_timestamp_ms(&v));
+                    let span_dur =
+                        extract_xml_attr(tag, "dur").and_then(|v| parse_timestamp_ms(&v));
+                    let span_end = extract_xml_attr(tag, "end")
+                        .and_then(|v| parse_timestamp_ms(&v))
+                        .or_else(|| span_begin.zip(span_dur).map(|(b, d)| b.saturating_add(d)));
 
                     if span_inner.contains("<span") {
                         parse_ttml_spans(
@@ -471,20 +486,20 @@ fn parse_ttml_spans(
                         if !word.is_empty() {
                             if is_bg_span {
                                 bg_text.push_str(&word);
-                                if let (Some(s), Some(e)) = (span_begin, span_end) {
+                                if let Some(s) = span_begin {
                                     bg_syllables.push(LyricSyllable {
                                         text: word,
                                         start_ms: s,
-                                        end_ms: e.max(s),
+                                        end_ms: span_end.unwrap_or(s).max(s),
                                     });
                                 }
                             } else {
                                 main_text.push_str(&word);
-                                if let (Some(s), Some(e)) = (span_begin, span_end) {
+                                if let Some(s) = span_begin {
                                     main_syllables.push(LyricSyllable {
                                         text: word,
                                         start_ms: s,
-                                        end_ms: e.max(s),
+                                        end_ms: span_end.unwrap_or(s).max(s),
                                     });
                                 }
                             }
@@ -513,9 +528,50 @@ fn parse_ttml_spans(
     }
 }
 
+fn fill_missing_ttml_syllable_ends(syllables: &mut [LyricSyllable], line_end: Option<u64>) {
+    for i in 0..syllables.len() {
+        if syllables[i].end_ms <= syllables[i].start_ms {
+            let inferred_end = syllables
+                .get(i + 1)
+                .map(|next| next.start_ms)
+                .or(line_end)
+                .unwrap_or(syllables[i].start_ms + 300);
+            syllables[i].end_ms = inferred_end.max(syllables[i].start_ms);
+        }
+    }
+}
+
+fn parse_lrc_offset_tag(tag: &str) -> Option<i64> {
+    let (key, raw_val) = tag.split_once(':')?;
+    if !key.trim().eq_ignore_ascii_case("offset") {
+        return None;
+    }
+    let cleaned = raw_val
+        .trim()
+        .trim_end_matches("ms")
+        .trim_end_matches("MS")
+        .trim();
+    cleaned.parse::<i64>().ok()
+}
+
 /// Parses standard LRC (`[mm:ss.xx]line`) and Enhanced LRC (`<mm:ss.xx>word`) into a `LyricDocument`.
 pub fn parse_lrc(input: &str, provider: &str) -> Option<LyricDocument> {
+    // Pre-scan for `[offset:+/-ms]` so offset tags placed anywhere in the file (even at the bottom)
+    // are consistently applied to all standard LRC lines and Enhanced LRC word timestamps.
     let mut offset_ms: i64 = 0;
+    for raw_line in input.lines() {
+        let mut rest = raw_line.trim();
+        while rest.starts_with('[') {
+            let Some(close) = rest.find(']') else {
+                break;
+            };
+            if let Some(val) = parse_lrc_offset_tag(&rest[1..close]) {
+                offset_ms = val;
+            }
+            rest = &rest[close + 1..];
+        }
+    }
+
     let mut entries: Vec<LyricLine> = Vec::new();
     let mut any_word_synced = false;
 
@@ -540,10 +596,8 @@ pub fn parse_lrc(input: &str, provider: &str) -> Option<LyricDocument> {
                 break;
             };
             let tag = &rest[1..close];
-            if let Some(off) = tag.strip_prefix("offset:") {
-                if let Ok(val) = off.trim().parse::<i64>() {
-                    offset_ms = val;
-                }
+            if let Some(val) = parse_lrc_offset_tag(tag) {
+                offset_ms = val;
                 is_metadata_tag = true;
             } else if let Some(ts) = parse_timestamp_ms(tag) {
                 timestamps.push(ts);
@@ -810,5 +864,59 @@ mod tests {
         assert_eq!(doc.lines[1].text, "(yeah yeah)");
         assert!(doc.lines[1].is_backing);
         assert_eq!(doc.lines[1].syllables.len(), 1);
+    }
+
+    #[test]
+    fn test_lrc_offset_positive_negative_and_enhanced_words() {
+        // Positive offset (+500ms) shifts timestamps earlier by 500ms.
+        let lrc_pos = r#"
+[OFFSET:+500]
+[00:10.00]First line
+[00:14.50]<00:14.50>Word <00:15.20>two
+"#;
+        let doc_pos = parse_lrc(lrc_pos, "lrclib").unwrap();
+        assert_eq!(doc_pos.sync_type, LyricSyncType::WordSynced);
+        assert_eq!(doc_pos.lines[0].start_ms, Some(9_500));
+        assert_eq!(doc_pos.lines[1].start_ms, Some(14_000));
+        assert_eq!(doc_pos.lines[1].syllables[0].start_ms, 14_000);
+        assert_eq!(doc_pos.lines[1].syllables[1].start_ms, 14_700);
+
+        // Negative offset (-750ms) placed at the bottom of the file shifts timestamps later by 750ms.
+        let lrc_neg = r#"
+[00:05.00]Line one
+[00:08.00]<00:08.00>Alpha <00:08.60>Beta
+[offset:-750ms]
+"#;
+        let doc_neg = parse_lrc(lrc_neg, "kugou").unwrap();
+        assert_eq!(doc_neg.lines[0].start_ms, Some(5_750));
+        assert_eq!(doc_neg.lines[1].start_ms, Some(8_750));
+        assert_eq!(doc_neg.lines[1].syllables[0].start_ms, 8_750);
+        assert_eq!(doc_neg.lines[1].syllables[1].start_ms, 9_350);
+    }
+
+    #[test]
+    fn test_parse_apple_ttml_millisecond_begin_and_dur() {
+        let ttml = r#"
+<tt xmlns="http://www.w3.org/ns/ttml">
+  <body dur="200000ms">
+    <div>
+      <p begin="12340ms" dur="2200ms">
+        <span begin="12340ms" end="13100ms">Hello </span>
+        <span begin="13100ms" dur="650ms">world</span>
+      </p>
+    </div>
+  </body>
+</tt>
+"#;
+        let doc = parse_ttml(ttml, "lrc_red").unwrap();
+        assert_eq!(doc.sync_type, LyricSyncType::WordSynced);
+        assert_eq!(doc.lines.len(), 1);
+        assert_eq!(doc.lines[0].start_ms, Some(12_340));
+        assert_eq!(doc.lines[0].end_ms, Some(14_540));
+        assert_eq!(doc.lines[0].syllables.len(), 2);
+        assert_eq!(doc.lines[0].syllables[0].start_ms, 12_340);
+        assert_eq!(doc.lines[0].syllables[0].end_ms, 13_100);
+        assert_eq!(doc.lines[0].syllables[1].start_ms, 13_100);
+        assert_eq!(doc.lines[0].syllables[1].end_ms, 13_750);
     }
 }

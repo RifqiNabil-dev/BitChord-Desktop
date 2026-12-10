@@ -129,7 +129,7 @@ pub struct LyricsQuery {
 pub(crate) fn timeline_fits_duration(
     kind: LyricsProviderKind,
     doc: &LyricDocument,
-    duration_secs: Option<u64>,
+    duration_ms: Option<u64>,
 ) -> bool {
     // Video-ID native providers are bound directly to the exact YouTube Music track.
     if matches!(
@@ -141,7 +141,7 @@ pub(crate) fn timeline_fits_duration(
     if doc.sync_type == LyricSyncType::Plain {
         return true;
     }
-    let Some(dur_secs) = duration_secs.filter(|&d| d >= 30) else {
+    let Some(dur_ms) = duration_ms.filter(|&d| d >= 30_000) else {
         return true;
     };
     let last_ms = doc
@@ -152,11 +152,12 @@ pub(crate) fn timeline_fits_duration(
     let Some(last_ms) = last_ms else {
         return true;
     };
-    let last_secs = last_ms / 1000;
-    // Reject if lyrics extend more than 12s past the end of the track.
-    if last_secs > dur_secs + 12 {
+    // Reject if lyrics extend more than 3000 ms past the end of the track.
+    if last_ms > dur_ms.saturating_add(providers::STRICT_LYRICS_DURATION_TOLERANCE_MS) {
         return false;
     }
+    let dur_secs = dur_ms / 1000;
+    let last_secs = last_ms / 1000;
     // For songs >= 90s, reject if timed lyrics end >75s early AND cover <80% of the track
     // (catches shorter original-song lyrics returned for longer cover/live versions).
     if dur_secs >= 90
@@ -297,6 +298,7 @@ impl LyricsManager {
             title: clean_track_title(&query.title),
             artist: clean_artist_name(&query.artist),
             album: query.album.clone(),
+            duration_ms: query.duration_ms.filter(|&ms| ms > 0),
             duration_secs: query
                 .duration_ms
                 .map(|ms| (ms + 500) / 1000)

@@ -121,7 +121,9 @@ pub struct SymphoniaOpusDecoder {
     opus_channels: OpusChannels,
     channels: usize,
     output_gain_linear: f32,
+    initial_pre_skip: usize,
     remaining_pre_skip: usize,
+    just_reset: bool,
     softclip_mem: [f32; 2],
     interleaved_pcm: Vec<f32>,
     audio_buf: AudioBuffer<f32>,
@@ -161,6 +163,9 @@ impl Decoder for SymphoniaOpusDecoder {
         normalized.sample_rate = Some(OPUS_SAMPLE_RATE_HZ);
         normalized.channels = Some(channel_layout);
         normalized.max_frames_per_packet = Some(OPUS_MAX_FRAME_SIZE_48K as u64);
+        if head.pre_skip > 0 {
+            normalized.delay = Some(head.pre_skip as u32);
+        }
 
         let spec = SignalSpec::new(OPUS_SAMPLE_RATE_HZ, channel_layout);
         let audio_buf = AudioBuffer::new(OPUS_MAX_FRAME_SIZE_48K as u64, spec);
@@ -172,7 +177,9 @@ impl Decoder for SymphoniaOpusDecoder {
             opus_channels,
             channels: head.channels,
             output_gain_linear: head.output_gain_linear,
+            initial_pre_skip: head.pre_skip,
             remaining_pre_skip: head.pre_skip,
+            just_reset: false,
             softclip_mem: [0.0; 2],
             interleaved_pcm,
             audio_buf,
@@ -193,6 +200,7 @@ impl Decoder for SymphoniaOpusDecoder {
         self.audio_buf.clear();
         self.softclip_mem = [0.0; 2];
         self.remaining_pre_skip = 0;
+        self.just_reset = true;
     }
 
     fn codec_params(&self) -> &CodecParameters {
@@ -259,6 +267,14 @@ impl Decoder for SymphoniaOpusDecoder {
             self.channels,
             &mut self.softclip_mem[..self.channels],
         );
+
+        // Re-apply initial OpusHead pre-skip when seeking back to timestamp 0 without double-skipping.
+        if self.just_reset {
+            self.just_reset = false;
+            if packet.ts() == 0 && packet.trim_start() == 0 {
+                self.remaining_pre_skip = self.initial_pre_skip;
+            }
+        }
 
         // Respect either demuxer-provided trim_start or initial OpusHead pre-skip without double-skipping.
         let skip_start = if packet.trim_start() > 0 {

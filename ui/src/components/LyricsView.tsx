@@ -1,8 +1,8 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Mic2, Sparkles } from 'lucide-react';
 import { useTrackLyricsQuery, useUiContentPreferencesQuery } from '@/hooks/useMusicQueries';
 import { useI18n } from '@/lib/i18n';
-import type { LyricLine } from '@/lib/tauri';
+import { getPlaybackState, type LyricLine, type PlaybackState } from '@/lib/tauri';
 import {
   getLivePositionMs,
   subscribePlaybackClock,
@@ -64,6 +64,23 @@ const INITIAL_SYNC: LyricSyncState = {
   showInterlude: false,
 };
 
+function computeSyncState(
+  lines: LyricLine[],
+  isSynced: boolean,
+  isWordSynced: boolean,
+  status: PlaybackState['status'],
+  positionMs: number,
+): LyricSyncState {
+  if (!isSynced || lines.length === 0 || status === 'stopped') {
+    return INITIAL_SYNC;
+  }
+  const activeLineIndex = findActiveLineIndex(lines, positionMs);
+  const activeWordIndex =
+    isWordSynced && activeLineIndex >= 0 ? findActiveWordIndex(lines[activeLineIndex], positionMs) : -1;
+  const showInterlude = isInterludeActive(lines, activeLineIndex, positionMs);
+  return { activeLineIndex, activeWordIndex, showInterlude };
+}
+
 export const LyricsView = memo(function LyricsView({ variant = 'panel' }: LyricsViewProps) {
   const track = usePlayerStore((s) => s.playback.currentTrack);
   const status = usePlayerStore((s) => s.playback.status);
@@ -78,13 +95,52 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
   const lineRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const resumeTimerRef = useRef<number | null>(null);
   const isAutoScrollingRef = useRef(false);
-
-  const [manualScrollActive, setManualScrollActive] = useState(false);
-  const [syncState, setSyncState] = useState<LyricSyncState>(INITIAL_SYNC);
+  const hasInitialScrolledRef = useRef(false);
 
   const lines = doc?.lines ?? [];
   const isWordSynced = doc?.syncType === 'wordSynced';
   const isSynced = isWordSynced || doc?.syncType === 'lineSynced';
+
+  // Always start with manual scroll pause disabled when LyricsView mounts/opens.
+  const [isUserScrolling, setIsUserScrolling] = useState(false);
+  // Synchronously compute active line index on initial render from current positionMs.
+  const [syncState, setSyncState] = useState<LyricSyncState>(() =>
+    computeSyncState(lines, isSynced, isWordSynced, status, getLivePositionMs()),
+  );
+
+  // On mount or track change: reset manual scroll state and immediately fetch authoritative
+  // positionMs from the Rust backend so mid-song opens snap to the exact active line.
+  useEffect(() => {
+    setIsUserScrolling(false);
+    hasInitialScrolledRef.current = false;
+    if (resumeTimerRef.current !== null) {
+      window.clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
+
+    let cancelled = false;
+    const initialPosMs = getLivePositionMs();
+    getPlaybackState()
+      .then((fresh) => {
+        if (cancelled) return;
+        if (Math.abs(fresh.positionMs - initialPosMs) > 1500) {
+          hasInitialScrolledRef.current = false;
+        }
+        usePlayerStore.getState().applyStateChanged(fresh);
+      })
+      .catch(() => {
+        // Ignore in non-Tauri browser preview.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [track?.videoId]);
+
+  // Reset initial-scroll flag whenever a new lyric document loads.
+  useEffect(() => {
+    hasInitialScrolledRef.current = false;
+  }, [doc]);
 
   // Only update React state when activeLineIndex, activeWordIndex, or interlude changes.
   useEffect(() => {
@@ -98,35 +154,25 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
     }
 
     const evaluate = () => {
-      const posMs = getLivePositionMs();
-      const lyricClockMs = status === 'playing' ? posMs + 80 : posMs;
-      const nextLine = findActiveLineIndex(lines, lyricClockMs);
-      const nextWord =
-        isWordSynced && nextLine >= 0 ? findActiveWordIndex(lines[nextLine], lyricClockMs) : -1;
-      const nextInterlude = isInterludeActive(lines, nextLine, lyricClockMs);
-
+      const next = computeSyncState(lines, isSynced, isWordSynced, status, getLivePositionMs());
       setSyncState((prev) => {
         if (
-          prev.activeLineIndex === nextLine &&
-          prev.activeWordIndex === nextWord &&
-          prev.showInterlude === nextInterlude
+          prev.activeLineIndex === next.activeLineIndex &&
+          prev.activeWordIndex === next.activeWordIndex &&
+          prev.showInterlude === next.showInterlude
         ) {
           return prev;
         }
-        return {
-          activeLineIndex: nextLine,
-          activeWordIndex: nextWord,
-          showInterlude: nextInterlude,
-        };
+        return next;
       });
     };
 
     evaluate();
     const unsubscribe = subscribePlaybackClock(evaluate);
 
-    // Low-frequency polling (50ms for word-sync, 120ms for line-sync), paused when hidden/paused.
+    // Low-frequency polling (50ms for word-sync, 100ms for line-sync), strictly stopped when not playing.
     let timerId: number | null = null;
-    const intervalMs = isWordSynced ? 50 : 120;
+    const intervalMs = isWordSynced ? 50 : 100;
 
     const stopTimer = () => {
       if (timerId !== null) {
@@ -159,24 +205,39 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
     };
   }, [isSynced, isWordSynced, lines, status]);
 
-  const { activeLineIndex, activeWordIndex, showInterlude } = syncState;
+  // Synchronous active state on the very first render after lyrics load (before effect runs).
+  const effectiveSync =
+    isSynced && lines.length > 0 && syncState.activeLineIndex === -1 && !hasInitialScrolledRef.current
+      ? computeSyncState(lines, isSynced, isWordSynced, status, getLivePositionMs())
+      : syncState;
+  const { activeLineIndex, activeWordIndex, showInterlude } = effectiveSync;
 
-  // Auto-scroll active line into center unless user manually scrolled.
-  useEffect(() => {
-    if (manualScrollActive || activeLineIndex < 0) return;
+  // Auto-scroll active line into center: instant ('auto') on initial open/load,
+  // then smooth ('smooth') for subsequent line transitions, unless user manually scrolled.
+  useLayoutEffect(() => {
+    if (isUserScrolling || activeLineIndex < 0) return;
     const target = lineRefs.current[activeLineIndex];
     if (!target) return;
+
+    const isInitial = !hasInitialScrolledRef.current;
+    hasInitialScrolledRef.current = true;
     isAutoScrollingRef.current = true;
-    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
+    target.scrollIntoView({
+      behavior: isInitial ? 'auto' : 'smooth',
+      block: 'center',
+    });
+
+    const clearDelayMs = isInitial ? 80 : 600;
     const clear = window.setTimeout(() => {
       isAutoScrollingRef.current = false;
-    }, 350);
+    }, clearDelayMs);
     return () => window.clearTimeout(clear);
-  }, [activeLineIndex, manualScrollActive]);
+  }, [activeLineIndex, isUserScrolling, doc]);
 
   const handleManualScroll = () => {
     if (isAutoScrollingRef.current) return;
-    setManualScrollActive(true);
+    setIsUserScrolling(true);
     if (resumeTimerRef.current !== null) {
       window.clearTimeout(resumeTimerRef.current);
       resumeTimerRef.current = null;
@@ -194,7 +255,7 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
 
     const delayMs = activeInViewport ? 600 : 5000;
     resumeTimerRef.current = window.setTimeout(() => {
-      setManualScrollActive(false);
+      setIsUserScrolling(false);
     }, delayMs);
   };
 
@@ -262,7 +323,7 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
             const distance = activeLineIndex >= 0 ? Math.min(4, Math.abs(idx - activeLineIndex)) : 0;
             const opacity = !isSynced
               ? 0.9
-              : manualScrollActive
+              : isUserScrolling
                 ? 0.85
                 : isActive
                   ? 1
@@ -278,7 +339,7 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
                 : 'text-[19px]';
 
             const blurPx =
-              blurUnfocusedLyrics && isSynced && !manualScrollActive && activeLineIndex >= 0 && !isActive
+              blurUnfocusedLyrics && isSynced && !isUserScrolling && activeLineIndex >= 0 && !isActive
                 ? DISTANCE_BLUR_PX[distance]
                 : 0;
 
@@ -291,7 +352,7 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
                   type="button"
                   onClick={() => {
                     if (line.startMs != null) {
-                      setManualScrollActive(false);
+                      setIsUserScrolling(false);
                       seek(line.startMs);
                     }
                   }}

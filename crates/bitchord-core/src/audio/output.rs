@@ -486,6 +486,9 @@ fn build_cpal_stream(
                 // 100% Real-Time Safe: zero allocs, zero mutex locks, zero I/O.
                 if atomics.flush_requested.swap(false, Ordering::AcqRel) {
                     consumer.clear();
+                    atomics.played_frames.store(0, Ordering::Release);
+                    data.fill(0.0);
+                    return;
                 }
                 if atomics.is_paused.load(Ordering::Relaxed) {
                     data.fill(0.0);
@@ -518,6 +521,9 @@ fn build_cpal_stream(
             move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                 if atomics.flush_requested.swap(false, Ordering::AcqRel) {
                     consumer.clear();
+                    atomics.played_frames.store(0, Ordering::Release);
+                    data.fill(0);
+                    return;
                 }
                 if atomics.is_paused.load(Ordering::Relaxed) {
                     data.fill(0);
@@ -548,6 +554,9 @@ fn build_cpal_stream(
             move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
                 if atomics.flush_requested.swap(false, Ordering::AcqRel) {
                     consumer.clear();
+                    atomics.played_frames.store(0, Ordering::Release);
+                    data.fill(u16::MAX / 2);
+                    return;
                 }
                 if atomics.is_paused.load(Ordering::Relaxed) {
                     data.fill(u16::MAX / 2);

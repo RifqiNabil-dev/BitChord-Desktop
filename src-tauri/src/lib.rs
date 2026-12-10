@@ -138,10 +138,10 @@ fn spawn_event_bridge(
         }
     });
 
-    // Lightweight 250ms sample-clock progress emitter while playing so the frontend stays synced
-    // without polling IPC commands aggressively.
+    // Lightweight 100ms sample-clock progress emitter while playing so the frontend stays synced
+    // with high precision for synced lyrics without polling IPC commands aggressively.
     tauri::async_runtime::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(250));
+        let mut ticker = tokio::time::interval(Duration::from_millis(100));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_emitted_pos: u64 = u64::MAX;
         loop {
