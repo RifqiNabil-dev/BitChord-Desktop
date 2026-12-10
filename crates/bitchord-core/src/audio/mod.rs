@@ -479,11 +479,25 @@ impl AudioEngine {
         self.atomics.position_ms()
     }
 
+    /// Synchronizes `guard.position_ms` from the lock-free `RealtimeAudioAtomics` clock
+    /// (clamped to `guard.duration_ms` when known) whenever an active track is not stopped.
+    fn sync_state_position_locked(&self, guard: &mut PlaybackState) {
+        if guard.current_track.is_some() && guard.status != PlaybackStatus::Stopped {
+            let pos = self.position_ms();
+            guard.position_ms = if guard.duration_ms > 0 {
+                pos.min(guard.duration_ms)
+            } else {
+                pos
+            };
+        }
+    }
+
     pub fn play(&self) -> PlaybackState {
         let mut guard = self.state.write().expect("playback state lock poisoned");
         if guard.current_track.is_some() {
             guard.status = PlaybackStatus::Playing;
-            self.atomics.is_paused.store(false, Ordering::Relaxed);
+            self.atomics.is_paused.store(false, Ordering::Release);
+            self.sync_state_position_locked(&mut guard);
         }
         guard.clone()
     }
@@ -491,9 +505,10 @@ impl AudioEngine {
     pub fn pause(&self) -> PlaybackState {
         let mut guard = self.state.write().expect("playback state lock poisoned");
         if guard.status == PlaybackStatus::Playing || guard.status == PlaybackStatus::Buffering {
+            self.atomics.is_paused.store(true, Ordering::Release);
             guard.status = PlaybackStatus::Paused;
-            self.atomics.is_paused.store(true, Ordering::Relaxed);
         }
+        self.sync_state_position_locked(&mut guard);
         guard.clone()
     }
 
@@ -515,15 +530,15 @@ impl AudioEngine {
         let mut guard = self.state.write().expect("playback state lock poisoned");
         guard.status = match guard.status {
             PlaybackStatus::Playing => {
-                self.atomics.is_paused.store(true, Ordering::Relaxed);
+                self.atomics.is_paused.store(true, Ordering::Release);
                 PlaybackStatus::Paused
             }
             PlaybackStatus::Paused => {
-                self.atomics.is_paused.store(false, Ordering::Relaxed);
+                self.atomics.is_paused.store(false, Ordering::Release);
                 PlaybackStatus::Playing
             }
             PlaybackStatus::Buffering => {
-                self.atomics.is_paused.store(true, Ordering::Relaxed);
+                self.atomics.is_paused.store(true, Ordering::Release);
                 PlaybackStatus::Paused
             }
             PlaybackStatus::Stopped => {
@@ -532,6 +547,7 @@ impl AudioEngine {
                 PlaybackStatus::Stopped
             }
         };
+        self.sync_state_position_locked(&mut guard);
         guard.clone()
     }
 
@@ -571,6 +587,7 @@ impl AudioEngine {
         }
         let mut guard = self.state.write().expect("playback state lock poisoned");
         guard.crossfade_seconds = clamped;
+        self.sync_state_position_locked(&mut guard);
         guard.clone()
     }
 
@@ -1247,5 +1264,88 @@ fn run_dual_deck_decoder_loop(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::QueueTier;
+
+    fn sample_track(duration_ms: u64) -> Track {
+        Track {
+            video_id: "vid_sync_1".to_string(),
+            title: "Blinding Lights".to_string(),
+            artist: "The Weeknd".to_string(),
+            artists: Vec::new(),
+            album_id: None,
+            album_name: Some("After Hours".to_string()),
+            duration_ms: Some(duration_ms),
+            thumbnail_url: None,
+            is_video: false,
+            is_explicit: Some(false),
+            queue_tier: QueueTier::Context,
+            queue_entry_id: None,
+            playback_source: Some("YouTube Music".to_string()),
+        }
+    }
+
+    #[test]
+    fn test_pause_resume_and_crossfade_preserve_atomic_position_ms() {
+        let engine = AudioEngine::new();
+        engine.set_track_metadata(sample_track(180_000), None);
+        let playing = engine.play();
+        assert_eq!(playing.status, PlaybackStatus::Playing);
+        assert_eq!(playing.position_ms, 0);
+
+        // Simulate 42 seconds of playback at the default 48 kHz sample rate.
+        engine.atomics.add_skipped_frames(48_000 * 42);
+        assert_eq!(engine.position_ms(), 42_000);
+
+        // Pausing must emit the live atomic position rather than stale 0.
+        let paused = engine.pause();
+        assert_eq!(paused.status, PlaybackStatus::Paused);
+        assert_eq!(paused.position_ms, 42_000);
+        assert!(engine.atomics.is_paused.load(Ordering::Acquire));
+
+        // Resuming via toggle_playback must also keep 42_000 ms.
+        let resumed = engine.toggle_playback();
+        assert_eq!(resumed.status, PlaybackStatus::Playing);
+        assert_eq!(resumed.position_ms, 42_000);
+        assert!(!engine.atomics.is_paused.load(Ordering::Acquire));
+
+        // Advance another 15 seconds (to 57_000 ms) and test set_crossfade_seconds + toggle_playback.
+        engine.atomics.add_skipped_frames(48_000 * 15);
+        assert_eq!(engine.position_ms(), 57_000);
+
+        let xfade_state = engine.set_crossfade_seconds(3.0);
+        assert_eq!(xfade_state.position_ms, 57_000);
+
+        let paused_again = engine.toggle_playback();
+        assert_eq!(paused_again.status, PlaybackStatus::Paused);
+        assert_eq!(paused_again.position_ms, 57_000);
+        assert!(engine.atomics.is_paused.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_pause_after_seek_reflects_advanced_frames_and_clamps_to_duration() {
+        let engine = AudioEngine::new();
+        engine.set_track_metadata(sample_track(100_000), None);
+        engine.play();
+
+        let sought = engine.seek_to(30_000).expect("seek should succeed");
+        assert_eq!(sought.position_ms, 30_000);
+
+        // Advance 12 seconds after the seek (to 42_000 ms).
+        engine.atomics.add_skipped_frames(48_000 * 12);
+        let paused = engine.pause();
+        assert_eq!(paused.position_ms, 42_000);
+
+        // Resuming and advancing beyond track duration clamps to duration_ms.
+        let resumed = engine.play();
+        assert_eq!(resumed.position_ms, 42_000);
+        engine.atomics.add_skipped_frames(48_000 * 80);
+        let clamped_pause = engine.pause();
+        assert_eq!(clamped_pause.position_ms, 100_000);
     }
 }

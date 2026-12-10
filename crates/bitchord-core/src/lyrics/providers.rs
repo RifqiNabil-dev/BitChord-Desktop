@@ -116,6 +116,18 @@ pub struct BiniIdentifyResult {
     pub doc: Option<LyricDocument>,
 }
 
+/// Non-identifying filler words ignored when checking artist token overlap so
+/// unrelated cover artists (e.g. "The Covers" vs "The Weeknd") do not false-match.
+const ARTIST_FILLER_TOKENS: &[&str] = &[
+    "the",
+    "feat",
+    "ft",
+    "featuring",
+    "official",
+    "topic",
+    "and",
+];
+
 /// Normalizes a title or artist string to lowercase ASCII/Unicode alphanumeric tokens for matching.
 fn norm_tokens(raw: &str) -> Vec<String> {
     raw.to_lowercase()
@@ -178,10 +190,23 @@ pub(crate) fn metadata_matches_query(val: &Value, q: &NormalizedLyricsQuery) -> 
     }
 
     if let Some(ra) = ret_artist.as_deref() {
-        let q_toks = norm_tokens(&q.artist);
-        let r_toks = norm_tokens(ra);
-        if !q_toks.is_empty() && !r_toks.is_empty() {
-            let shared = q_toks.iter().any(|t| t.len() >= 2 && r_toks.contains(t));
+        let q_all = norm_tokens(&q.artist);
+        let r_all = norm_tokens(ra);
+        let q_sig: Vec<&String> = q_all
+            .iter()
+            .filter(|t| t.len() >= 2 && !ARTIST_FILLER_TOKENS.contains(&t.as_str()))
+            .collect();
+        let r_sig: Vec<&String> = r_all
+            .iter()
+            .filter(|t| t.len() >= 2 && !ARTIST_FILLER_TOKENS.contains(&t.as_str()))
+            .collect();
+
+        if !q_sig.is_empty() && !r_sig.is_empty() {
+            if !q_sig.iter().any(|t| r_sig.contains(t)) {
+                return false;
+            }
+        } else if !q_all.is_empty() && !r_all.is_empty() {
+            let shared = q_all.iter().any(|t| t.len() >= 2 && r_all.contains(t));
             if !shared {
                 return false;
             }
@@ -958,11 +983,7 @@ pub async fn fetch_lrclib(
         {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<Value>().await {
-                    let dur_ok = match (target_ms, extract_duration_ms(&val)) {
-                        (Some(t), Some(c)) => duration_within_tolerance_ms(t, c),
-                        _ => true,
-                    };
-                    if dur_ok {
+                    if metadata_matches_query(&val, q) {
                         if let Some(synced) = val.get("syncedLyrics").and_then(Value::as_str) {
                             if let Some(doc) = parse_lrc(synced, "lrclib") {
                                 return Some(doc);
@@ -990,6 +1011,9 @@ pub async fn fetch_lrclib(
     let arr: Vec<Value> = resp.json().await.ok()?;
     let mut best_synced: Option<(u64, &str)> = None;
     for item in &arr {
+        if !metadata_matches_query(item, q) {
+            continue;
+        }
         let Some(synced) = item.get("syncedLyrics").and_then(Value::as_str) else {
             continue;
         };
@@ -1423,5 +1447,51 @@ mod tests {
         let ttml_mv = r#"<tt><body dur="04:22.000"><div><p begin="1000ms">Hi</p></div></body></tt>"#;
         assert!(ttml_body_duration_matches(ttml_ok, Some(200_000)));
         assert!(!ttml_body_duration_matches(ttml_mv, Some(200_000)));
+    }
+
+    #[test]
+    fn test_metadata_matches_query_rejects_filler_word_artist_false_positives() {
+        let q = sample_query(Some(200_000));
+
+        // Cover artist sharing only filler word "The" must be rejected.
+        let cover_the = json!({
+            "trackName": "Blinding Lights",
+            "artistName": "The Covers",
+            "duration": 200
+        });
+        assert!(!metadata_matches_query(&cover_the, &q));
+
+        // Unrelated artist sharing only filler words ("feat", "official", "topic", "and") must be rejected.
+        let q_feat = NormalizedLyricsQuery {
+            title: "Save Your Tears".to_string(),
+            artist: "The Weeknd feat. Ariana Grande".to_string(),
+            album: None,
+            duration_ms: Some(215_000),
+            duration_secs: Some(215),
+            video_id: None,
+            isrc: None,
+        };
+        let cover_feat = json!({
+            "trackName": "Save Your Tears",
+            "artistName": "Acoustic Sessions feat. Official Topic",
+            "duration": 215
+        });
+        assert!(!metadata_matches_query(&cover_feat, &q_feat));
+
+        // Actual artist match (with or without extra featured artist) must pass.
+        let exact_artist = json!({
+            "trackName": "Blinding Lights",
+            "artistName": "The Weeknd",
+            "duration": 200
+        });
+        assert!(metadata_matches_query(&exact_artist, &q));
+
+        // Payloads that intentionally omit metadata fields must still be accepted.
+        let bare_payload = json!({
+            "lyrics": [
+                { "time": 1000, "duration": 2000, "text": "I've been tryna call" }
+            ]
+        });
+        assert!(metadata_matches_query(&bare_payload, &q));
     }
 }
