@@ -19,6 +19,8 @@ const VERSION_MARKERS: &[&str] = &[
     "reverb",
     "nightcore",
     "cover",
+    "tribute",
+    "lullaby",
     "acapella",
     "pitched",
     "8d",

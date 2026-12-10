@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::addons::matcher::{build_queries, MatchConfig, TrackMatcher};
+use crate::addons::matcher::{parse_title, split_artists, MatchConfig, TrackMatcher};
 use crate::error::CoreResult;
 use crate::innertube::{InnerTubeClient, SearchFilter};
 use crate::models::{
@@ -78,12 +78,174 @@ fn youtube_candidate_to_addon_track(cand: &Track) -> AddonTrack {
     }
 }
 
-/// Evaluates YouTube Music search candidates against a `SpotifyTrack` using `TrackMatcher`
-/// (title normalization, version marker veto, artist verification, and duration tolerance).
+/// Phrases that mark a tribute, cover, karaoke, or novelty re-recording.
+/// Candidates containing any of these in title, artist, or album are rejected
+/// unless the Spotify source track explicitly contains the same phrase.
+const TRIBUTE_AND_NOVELTY_PHRASES: &[&str] = &[
+    "tribute",
+    "made famous by",
+    "originally performed by",
+    "in the style of",
+    "karaoke",
+    "lullaby",
+    "ringtone",
+    "backing track",
+    "cover version",
+    "piano version",
+    "8-bit",
+    "8bit",
+];
+
+fn contains_unrequested_tribute_phrase(sp: &SpotifyTrack, cand: &Track) -> bool {
+    let sp_haystack = format!(
+        "{} {} {}",
+        sp.title,
+        sp.artist,
+        sp.album.as_deref().unwrap_or("")
+    )
+    .to_lowercase();
+    let cand_haystack = format!(
+        "{} {} {}",
+        cand.title,
+        cand.artist,
+        cand.album_name.as_deref().unwrap_or("")
+    )
+    .to_lowercase();
+
+    TRIBUTE_AND_NOVELTY_PHRASES
+        .iter()
+        .any(|phrase| cand_haystack.contains(phrase) && !sp_haystack.contains(phrase))
+}
+
+fn strip_leading_the(artist: &str) -> &str {
+    artist.strip_prefix("the ").unwrap_or(artist).trim()
+}
+
+fn single_artist_matches(sp_artist: &str, cand_artist: &str) -> bool {
+    let a = strip_leading_the(sp_artist);
+    let b = strip_leading_the(cand_artist);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+
+    // Allow whole-word containment when one name is a clean subset of the other
+    // (e.g. "tyler creator" vs "tyler the creator"), while rejecting unrelated
+    // partial-token accidents.
+    let a_words: Vec<&str> = a.split_whitespace().collect();
+    let b_words: Vec<&str> = b.split_whitespace().collect();
+    if a_words.is_empty() || b_words.is_empty() {
+        return false;
+    }
+    let (shorter, longer) = if a_words.len() <= b_words.len() {
+        (&a_words, &b_words)
+    } else {
+        (&b_words, &a_words)
+    };
+    let shorter_char_len: usize = shorter.iter().map(|w| w.chars().count()).sum();
+    if shorter_char_len >= 4 && shorter.iter().all(|w| longer.contains(w)) {
+        return true;
+    }
+    false
+}
+
+/// Strictly verifies that a YouTube Music candidate shares at least one normalized artist
+/// with the Spotify track (no duration-based "credits disagree" bypass).
+pub fn artist_matches_strict(sp: &SpotifyTrack, cand: &Track) -> bool {
+    let mut sp_artists: Vec<String> = if !sp.artists.is_empty() {
+        sp.artists.iter().flat_map(|a| split_artists(a)).collect()
+    } else {
+        split_artists(&sp.artist)
+    };
+    sp_artists.sort();
+    sp_artists.dedup();
+
+    if sp_artists.is_empty() {
+        return true;
+    }
+
+    let mut cand_artists: Vec<String> = if !cand.artists.is_empty() {
+        cand.artists
+            .iter()
+            .flat_map(|a| split_artists(&a.name))
+            .collect()
+    } else {
+        split_artists(&cand.artist)
+    };
+    if !cand.artist.trim().is_empty() {
+        cand_artists.extend(split_artists(&cand.artist));
+    }
+    cand_artists.sort();
+    cand_artists.dedup();
+
+    if cand_artists.is_empty() {
+        return false;
+    }
+
+    sp_artists.iter().any(|sa| {
+        cand_artists
+            .iter()
+            .any(|ca| single_artist_matches(sa, ca))
+    })
+}
+
+/// Strictly verifies that a YouTube Music candidate's normalized title and version markers
+/// match the Spotify track without accepting tributes, covers, or loose substring false positives.
+pub fn title_matches_strict(sp: &SpotifyTrack, cand: &Track) -> bool {
+    if contains_unrequested_tribute_phrase(sp, cand) {
+        return false;
+    }
+
+    let sp_parsed = parse_title(&sp.title);
+    let cand_parsed = parse_title(&cand.title);
+
+    if sp_parsed.core.is_empty() || cand_parsed.core.is_empty() {
+        return false;
+    }
+    if sp_parsed.versions != cand_parsed.versions {
+        return false;
+    }
+    if sp_parsed.core == cand_parsed.core {
+        return true;
+    }
+
+    // Allow cross-script parenthetical translation match (e.g. CJK + English title in parens).
+    for seg in &sp_parsed.paren_segments {
+        let seg_core = parse_title(seg).core;
+        if !seg_core.is_empty() && seg_core == cand_parsed.core {
+            return true;
+        }
+    }
+    for seg in &cand_parsed.paren_segments {
+        let seg_core = parse_title(seg).core;
+        if !seg_core.is_empty() && seg_core == sp_parsed.core {
+            return true;
+        }
+    }
+
+    // Whole-word containment only when the shorter title has at least 2 words
+    // so short titles like "Cool" never match "Cool Kids".
+    let (shorter, longer) = if sp_parsed.words.len() <= cand_parsed.words.len() {
+        (&sp_parsed.words, &cand_parsed.words)
+    } else {
+        (&cand_parsed.words, &sp_parsed.words)
+    };
+    shorter.len() >= 2 && shorter.iter().all(|w| longer.contains(w))
+}
+
+/// Evaluates YouTube Music search candidates against a `SpotifyTrack` using strict title,
+/// artist, and tribute/version validation followed by `TrackMatcher` scoring.
 pub fn select_best_youtube_match(sp: &SpotifyTrack, candidates: &[Track]) -> Option<Track> {
     let song_candidates: Vec<&Track> = candidates
         .iter()
-        .filter(|c| !c.video_id.trim().is_empty() && !c.is_video)
+        .filter(|c| {
+            !c.video_id.trim().is_empty()
+                && !c.is_video
+                && title_matches_strict(sp, c)
+                && artist_matches_strict(sp, c)
+        })
         .collect();
     if song_candidates.is_empty() {
         return None;
@@ -101,8 +263,8 @@ pub fn select_best_youtube_match(sp: &SpotifyTrack, candidates: &[Track]) -> Opt
         hard_max_duration_diff_secs: 15.0,
         video_max_duration_diff_secs: 30.0,
     };
-    // Pass 2: Slightly wider tolerance (±15s) for intro/outro differences while still enforcing
-    // core title, version marker (live/remix/acoustic/sped-up/slowed), and artist gates.
+    // Pass 2: Slightly wider tolerance (±15s) for intro/outro differences while keeping
+    // strict title, artist, and version/tribute gates enforced above.
     let relaxed_cfg = MatchConfig {
         duration_tolerance_secs: 15.0,
         hard_max_duration_diff_secs: 20.0,
@@ -130,24 +292,57 @@ pub fn select_best_youtube_match(sp: &SpotifyTrack, candidates: &[Track]) -> Opt
 }
 
 /// Builds prioritized InnerTube search queries for a `SpotifyTrack`.
+/// Always includes the artist when known so YouTube Music searches do not drift to covers/tributes.
 pub fn build_spotify_search_queries(sp: &SpotifyTrack) -> Vec<String> {
+    let parsed = parse_title(&sp.title);
+    let mut clean_title = parsed.core.clone();
+    for ver in &parsed.versions {
+        if !parsed.words.iter().any(|w| w == ver) {
+            clean_title.push(' ');
+            clean_title.push_str(ver);
+        }
+    }
+    let clean_title = clean_title.trim().to_string();
+    let effective_title = if clean_title.is_empty() {
+        sp.title.trim().to_string()
+    } else {
+        clean_title
+    };
+
     let primary_artist = sp
         .artists
         .first()
         .map(String::as_str)
-        .unwrap_or(sp.artist.as_str());
-    let mut queries = build_queries(&sp.title, primary_artist);
+        .unwrap_or(sp.artist.as_str())
+        .trim();
 
-    let full_raw = format!("{} {}", sp.title.trim(), primary_artist.trim())
-        .trim()
-        .to_string();
-    if !full_raw.is_empty() && !queries.iter().any(|q| q.eq_ignore_ascii_case(&full_raw)) {
-        queries.push(full_raw);
-    }
-    if let Some(isrc) = sp.isrc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !queries.iter().any(|q| q.eq_ignore_ascii_case(isrc)) {
-            queries.push(isrc.to_string());
+    let mut queries = Vec::new();
+    let mut push_unique = |q: String| {
+        let trimmed = q.trim().to_string();
+        if !trimmed.is_empty() && !queries.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&trimmed)) {
+            queries.push(trimmed);
         }
+    };
+
+    if !effective_title.is_empty() {
+        if !primary_artist.is_empty() {
+            push_unique(format!("{effective_title} {primary_artist}"));
+            if let Some(album) = sp.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let clean_album = parse_title(album).core;
+                if !clean_album.is_empty() && !clean_album.eq_ignore_ascii_case(&effective_title) {
+                    push_unique(format!("{effective_title} {primary_artist} {clean_album}"));
+                }
+            }
+            if !sp.artist.trim().is_empty() && !sp.artist.trim().eq_ignore_ascii_case(primary_artist) {
+                push_unique(format!("{} {}", sp.title.trim(), sp.artist.trim()));
+            }
+        } else {
+            push_unique(effective_title);
+        }
+    }
+
+    if let Some(isrc) = sp.isrc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(isrc.to_string());
     }
     queries
 }
@@ -155,7 +350,7 @@ pub fn build_spotify_search_queries(sp: &SpotifyTrack) -> Vec<String> {
 /// Resolves a single `SpotifyTrack` against YouTube Music (`SearchFilter::Songs`).
 async fn match_single_track(innertube: &InnerTubeClient, sp: &SpotifyTrack) -> Option<Track> {
     let queries = build_spotify_search_queries(sp);
-    for query in queries.into_iter().take(2) {
+    for query in queries.into_iter().take(3) {
         match innertube.search(&query, SearchFilter::Songs).await {
             Ok(candidates) => {
                 if let Some(matched) = select_best_youtube_match(sp, &candidates) {
@@ -321,6 +516,58 @@ mod tests {
 
         let best = select_best_youtube_match(&sp, &candidates).expect("should pick studio track");
         assert_eq!(best.video_id, "studio1");
+    }
+
+    #[test]
+    fn test_rejects_same_title_wrong_artist_and_tribute_tracks() {
+        let sp = SpotifyTrack {
+            id: "sp_cool_kids".to_string(),
+            title: "Cool Kids".to_string(),
+            artist: "Echosmith".to_string(),
+            artists: vec!["Echosmith".to_string()],
+            album: Some("Talking Dreams (Deluxe Edition)".to_string()),
+            duration_ms: 238_000, // 3:58
+            isrc: Some("USWB11302274".to_string()),
+            thumbnail_url: None,
+            is_explicit: Some(false),
+        };
+
+        // Even with 1-second duration difference (3:57 vs 3:58), tribute by different artist MUST be rejected.
+        let wrong_only = vec![
+            make_yt_track(
+                "tribute1",
+                "Cool Kids (Tribute to Echosmith)",
+                "Chrome Rims",
+                Some("Chrome Rims, Vol. 4"),
+                Some(237_000),
+            ),
+            make_yt_track(
+                "same_title_diff_artist",
+                "Cool Kids",
+                "Another Band",
+                Some("Other Album"),
+                Some(238_000),
+            ),
+        ];
+        assert!(select_best_youtube_match(&sp, &wrong_only).is_none());
+
+        // When the real Echosmith track is present, it must be selected cleanly.
+        let mut with_real = wrong_only;
+        with_real.push(make_yt_track(
+            "echosmith_real",
+            "Cool Kids",
+            "Echosmith",
+            Some("Talking Dreams"),
+            Some(238_000),
+        ));
+        let best = select_best_youtube_match(&sp, &with_real).expect("should match Echosmith");
+        assert_eq!(best.video_id, "echosmith_real");
+
+        // Search queries must always include the artist (never bare "cool kids").
+        let queries = build_spotify_search_queries(&sp);
+        assert!(queries.iter().any(|q| q.to_lowercase().contains("echosmith")));
+        assert!(!queries.iter().any(|q| q.eq_ignore_ascii_case("cool kids")));
+        assert!(queries.iter().any(|q| q == "USWB11302274"));
     }
 
     #[test]
