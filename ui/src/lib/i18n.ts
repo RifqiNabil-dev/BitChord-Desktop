@@ -190,6 +190,15 @@ const DICTIONARY = {
     playerGoToAlbum: 'Lihat Album',
     playerAddLiked: 'Tambah ke Musik Disukai',
     playerRemoveLiked: 'Hapus dari Musik Disukai',
+    playerAddToPlaylist: 'Tambah ke Playlist',
+    playlistNewPlaylist: 'Playlist Baru',
+    playlistNamePlaceholder: 'Nama playlist',
+    playlistCreateBtn: 'Buat',
+    playlistCreating: 'Membuat...',
+    playlistDestYoutube: 'YouTube Music',
+    playlistDestLocal: 'Playlist Lokal',
+    playlistDestLocalShort: 'Lokal',
+    playlistNoneYet: 'Belum ada playlist. Buat baru di atas.',
     playerStatsForNerds: 'Statistik Audio',
     playerOpenFullScreen: 'Buka pemutar layar penuh',
     playerMoreActions: 'Tindakan lainnya',
@@ -650,6 +659,15 @@ const DICTIONARY = {
     playerGoToAlbum: 'Go to Album',
     playerAddLiked: 'Add to Liked Music',
     playerRemoveLiked: 'Remove from Liked Music',
+    playerAddToPlaylist: 'Add to Playlist',
+    playlistNewPlaylist: 'New Playlist',
+    playlistNamePlaceholder: 'Playlist name',
+    playlistCreateBtn: 'Create',
+    playlistCreating: 'Creating...',
+    playlistDestYoutube: 'YouTube Music',
+    playlistDestLocal: 'Local Playlist',
+    playlistDestLocalShort: 'Local',
+    playlistNoneYet: 'No playlists yet. Create one above.',
     playerStatsForNerds: 'Stats for Nerds',
     playerOpenFullScreen: 'Open full screen player',
     playerMoreActions: 'More track actions',
@@ -923,14 +941,14 @@ const DICTIONARY = {
   },
 } as const;
 
-export type I18nKey = keyof (typeof DICTIONARY)['id'];
+export type I18nKey = keyof (typeof DICTIONARY)['en'];
 
 export function translate(
   lang: AppLanguage,
   key: I18nKey,
   params?: Record<string, string | number>,
 ): string {
-  let text: string = DICTIONARY[lang]?.[key] ?? DICTIONARY.id[key];
+  let text: string = DICTIONARY[lang]?.[key] ?? DICTIONARY.en[key];
   if (params) {
     for (const [k, v] of Object.entries(params)) {
       text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
@@ -941,7 +959,7 @@ export function translate(
 
 export function useI18n() {
   const { data: prefs } = useUiContentPreferencesQuery();
-  const lang: AppLanguage = prefs?.appLanguage === 'en' ? 'en' : 'id';
+  const lang: AppLanguage = prefs?.appLanguage === 'id' ? 'id' : 'en';
   const t = (key: I18nKey, params?: Record<string, string | number>) => translate(lang, key, params);
   return { lang, t };
 }

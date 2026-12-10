@@ -1560,11 +1560,11 @@ pub fn normalize_ui_zoom_percent(zoom_percent: u32) -> u32 {
         .unwrap_or(DEFAULT_UI_ZOOM_PERCENT)
 }
 
-/// Normalizes `app_language` to `"id"` or `"en"` (defaults to `"id"`).
+/// Normalizes `app_language` to `"en"` or `"id"` (defaults to `"en"`).
 pub fn normalize_app_language(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "en" | "en-us" | "en-gb" | "english" => "en".to_string(),
-        _ => "id".to_string(),
+        "id" | "id-id" | "indonesian" | "bahasa" => "id".to_string(),
+        _ => "en".to_string(),
     }
 }
 
@@ -1592,7 +1592,7 @@ fn default_zoom_percent() -> u32 {
 }
 
 fn default_app_language() -> String {
-    "id".to_string()
+    "en".to_string()
 }
 
 /// User-facing content, Home shelf, lyrics display, zoom, and language preferences
@@ -1621,7 +1621,7 @@ pub struct UiContentPreferences {
     /// Apply progressive blur to unfocused (inactive) lyric lines in synced lyrics view.
     #[serde(default = "default_true")]
     pub blur_unfocused_lyrics: bool,
-    /// UI language code (`"id"` or `"en"`, defaults to `"id"`).
+    /// UI language code (`"en"` or `"id"`, defaults to `"en"`).
     #[serde(default = "default_app_language")]
     pub app_language: String,
 }

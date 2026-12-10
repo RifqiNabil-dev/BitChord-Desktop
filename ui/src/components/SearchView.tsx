@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Disc3, ListEnd, ListStart } from 'lucide-react';
+import { Disc3 } from 'lucide-react';
 import {
   CircleArtistCard,
   ClickableArtists,
@@ -7,6 +7,7 @@ import {
 } from '@/components/CatalogShelfView';
 import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport';
 import { PlayingIndicator } from '@/components/PlayingIndicator';
+import { TrackActionMenu } from '@/components/TrackActionMenu';
 import { useMoodsAndGenresQuery, useSearchCatalogQuery } from '@/hooks/useMusicQueries';
 import { sizedArtwork } from '@/lib/artwork';
 import { useI18n, type I18nKey } from '@/lib/i18n';
@@ -163,14 +164,13 @@ export function SearchView() {
   const openBrowseCategory = usePlayerStore((s) => s.openBrowseCategory);
   const playTrackNow = usePlayerStore((s) => s.playTrackNow);
   const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
-  const queueNext = usePlayerStore((s) => s.queueNext);
-  const queueEnd = usePlayerStore((s) => s.queueEnd);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
   const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
   const playbackStatus = usePlayerStore((s) => s.playback.status);
   const isPlayingNow = playbackStatus === 'playing' || playbackStatus === 'buffering';
 
   const [filter, setFilter] = useState<SearchFilter>('songs');
+  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
 
   // Always default to Songs whenever a new search query is submitted from TopSearchBar
   useEffect(() => {
@@ -337,17 +337,22 @@ export function SearchView() {
           {filter === 'songs' && (
             <section className="mx-[var(--body-gutter)]" aria-label="Songs">
               <div className="divide-y divide-[var(--labelDivider)]/60 border-t border-b border-[var(--labelDivider)]/60">
-                {tracks.map((track: Track) => {
+                {tracks.map((track: Track, idx: number) => {
+                  const rowKey = `${track.videoId}-${idx}`;
                   const isCurrent = currentVideoId === track.videoId;
                   const rowPlaying = isCurrent && isPlayingNow;
+                  const isMenuOpen = openMenuKey === rowKey;
                   return (
                     <div
-                      key={track.videoId}
+                      key={rowKey}
                       onClick={() => (isCurrent ? togglePlayPause() : playTrackNow(track))}
+                      data-menu-open={isMenuOpen || undefined}
                       className={`group/row flex h-[54px] cursor-pointer items-center gap-3 rounded-[8px] px-2 transition-colors ${
                         isCurrent
                           ? 'bg-[color-mix(in_srgb,var(--systemPrimary)_10%,transparent)]'
-                          : 'hover:bg-[var(--tracklistHoverColor)]'
+                          : isMenuOpen
+                            ? 'bg-[var(--tracklistHoverColor)]'
+                            : 'hover:bg-[var(--tracklistHoverColor)]'
                       }`}
                     >
                       <div className="artwork-stroke relative size-10 shrink-0 overflow-hidden rounded-[var(--radius-artwork-small)] bg-[var(--genericJoeColor)]">
@@ -413,31 +418,24 @@ export function SearchView() {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/row:opacity-100">
-                        <button
-                          type="button"
-                          title={t('playerPlayNext')}
-                          aria-label={`${t('playerPlayNext')} ${track.title}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            queueNext(track);
-                          }}
-                          className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
-                        >
-                          <ListStart size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          title={t('playerAddToQueue')}
-                          aria-label={`${t('playerAddToQueue')} ${track.title}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            queueEnd(track);
-                          }}
-                          className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
-                        >
-                          <ListEnd size={14} />
-                        </button>
+                      <div
+                        className={`flex items-center transition-opacity ${
+                          isMenuOpen ? 'opacity-100' : 'opacity-0 group-hover/row:opacity-100'
+                        }`}
+                      >
+                        <TrackActionMenu
+                          track={track}
+                          onOpenChange={(open) =>
+                            setOpenMenuKey((prev) =>
+                              open ? rowKey : prev === rowKey ? null : prev,
+                            )
+                          }
+                          triggerClassName={`grid size-7 place-items-center rounded-full transition-colors hover:bg-[var(--systemQuinary)] ${
+                            isMenuOpen
+                              ? 'bg-[var(--systemQuinary)] text-[var(--systemPrimary)]'
+                              : 'text-[var(--keyColor)]'
+                          }`}
+                        />
                       </div>
 
                       <div className="w-12 text-right type-body tabular-nums text-[var(--systemSecondary)]">

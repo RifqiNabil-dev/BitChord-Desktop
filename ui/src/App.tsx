@@ -78,7 +78,7 @@ export function App() {
   }, [uiPrefs?.uiZoomPercent]);
 
   useEffect(() => {
-    document.documentElement.lang = uiPrefs?.appLanguage === 'en' ? 'en' : 'id';
+    document.documentElement.lang = uiPrefs?.appLanguage === 'id' ? 'id' : 'en';
   }, [uiPrefs?.appLanguage]);
 
   useEffect(() => {

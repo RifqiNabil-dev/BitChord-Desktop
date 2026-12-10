@@ -266,7 +266,7 @@ export const DEFAULT_UI_CONTENT_PREFERENCES: UiContentPreferences = {
   hideMoods: false,
   uiZoomPercent: 100,
   blurUnfocusedLyrics: true,
-  appLanguage: 'id',
+  appLanguage: 'en',
 };
 
 export const CANONICAL_LYRICS_SOURCE_IDS = [
@@ -1127,9 +1127,80 @@ export async function listLocalPlaylists(): Promise<LocalPlaylist[]> {
   return invoke<LocalPlaylist[]>('list_local_playlists');
 }
 
+export async function createLocalPlaylist(params: {
+  title: string;
+  description?: string | null;
+  initialTracks?: Track[];
+}): Promise<LocalPlaylist> {
+  if (!isTauriRuntime()) {
+    const now = Math.floor(Date.now() / 1000);
+    const tracks = params.initialTracks ?? [];
+    return {
+      id: `local:playlist:preview-${now}`,
+      title: params.title.trim(),
+      description: params.description?.trim() ?? '',
+      remoteBrowseId: null,
+      thumbnailUrl: tracks[0]?.thumbnailUrl ?? null,
+      trackCount: tracks.length,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+  return invoke<LocalPlaylist>('create_local_playlist', {
+    title: params.title,
+    description: params.description ?? null,
+    initialTracks: params.initialTracks ?? [],
+  });
+}
+
+export async function addTrackToLocalPlaylist(
+  playlistId: string,
+  track: Track,
+): Promise<LocalPlaylist> {
+  if (!isTauriRuntime()) {
+    const now = Math.floor(Date.now() / 1000);
+    return {
+      id: playlistId,
+      title: 'Local Playlist',
+      description: '',
+      remoteBrowseId: null,
+      thumbnailUrl: track.thumbnailUrl,
+      trackCount: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+  return invoke<LocalPlaylist>('add_track_to_local_playlist', { playlistId, track });
+}
+
 export async function deleteLocalPlaylist(playlistId: string): Promise<boolean> {
   if (!isTauriRuntime()) return true;
   return invoke<boolean>('delete_local_playlist', { playlistId });
+}
+
+export async function addTrackToYouTubePlaylist(
+  playlistId: string,
+  videoId: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('add_track_to_youtube_playlist', { playlistId, videoId });
+}
+
+export async function createYouTubePlaylist(params: {
+  title: string;
+  description?: string | null;
+  privacyStatus?: string | null;
+  videoIds?: string[];
+}): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `PLpreview_${Date.now()}`;
+  }
+  return invoke<string>('create_youtube_playlist', {
+    title: params.title,
+    description: params.description ?? null,
+    privacyStatus: params.privacyStatus ?? null,
+    videoIds: params.videoIds ?? [],
+  });
 }
 
 export async function getUserPlaylists(): Promise<CatalogItem[]> {

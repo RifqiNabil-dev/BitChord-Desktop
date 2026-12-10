@@ -1,18 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
-  Activity,
   Disc3,
   Heart,
-  ListEnd,
-  ListStart,
   Loader2,
   Maximize2,
-  MoreHorizontal,
-  User,
 } from 'lucide-react';
 import { ClickableArtists } from '@/components/CatalogShelfView';
 import { LogoMark } from '@/components/icons/LogoMark';
+import { TrackActionMenu } from '@/components/TrackActionMenu';
 import {
   BackwardIcon,
   ExplicitBadge,
@@ -77,23 +72,17 @@ export function PlayerBar() {
   const toggleMute = usePlayerStore((s) => s.toggleMute);
   const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
   const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
-  const queueNext = usePlayerStore((s) => s.queueNext);
-  const queueEnd = usePlayerStore((s) => s.queueEnd);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
-  const openArtist = usePlayerStore((s) => s.openArtist);
 
   const [volumeOpen, setVolumeOpen] = useState(false);
   const [draggingVolume, setDraggingVolume] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [menuPos, setMenuPos] = useState<{ right: number; bottom: number } | null>(null);
   const [pressed, setPressed] = useState(false);
   const [shufflePulse, setShufflePulse] = useState(0);
   const [repeatPulse, setRepeatPulse] = useState(0);
 
   const volumeLeaveTimer = useRef<number | null>(null);
   const actionsRowRef = useRef<HTMLDivElement>(null);
-  const menuBtnRef = useRef<HTMLButtonElement>(null);
-  const menuPortalRef = useRef<HTMLDivElement>(null);
   const scrubberRef = useRef<HTMLDivElement>(null);
 
   const track = playback.currentTrack;
@@ -159,48 +148,6 @@ export function PlayerBar() {
       window.removeEventListener('pointercancel', stop);
     };
   }, [draggingVolume]);
-
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node;
-      if (
-        menuPortalRef.current &&
-        !menuPortalRef.current.contains(target) &&
-        menuBtnRef.current &&
-        !menuBtnRef.current.contains(target)
-      ) {
-        setMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuOpen(false);
-    };
-    const onResize = () => setMenuOpen(false);
-    window.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKey);
-    window.addEventListener('resize', onResize);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKey);
-      window.removeEventListener('resize', onResize);
-    };
-  }, [menuOpen]);
-
-  const toggleMenu = () => {
-    if (menuOpen) {
-      setMenuOpen(false);
-      return;
-    }
-    const rect = menuBtnRef.current?.getBoundingClientRect();
-    if (rect) {
-      setMenuPos({
-        right: Math.max(12, window.innerWidth - rect.right),
-        bottom: window.innerHeight - rect.top + 14,
-      });
-    }
-    setMenuOpen(true);
-  };
 
   useEffect(() => {
     const el = actionsRowRef.current;
@@ -572,16 +519,16 @@ export function PlayerBar() {
                     />
                   </button>
 
-                  <button
-                    ref={menuBtnRef}
-                    type="button"
-                    onClick={toggleMenu}
-                    aria-label={t('playerMoreActions')}
-                    aria-expanded={menuOpen}
-                    className={`${actionBtn} ${fadeOnVolume}`}
-                  >
-                    <MoreHorizontal size={17} />
-                  </button>
+                  <TrackActionMenu
+                    track={track}
+                    alwaysShowStats
+                    preferredVertical="up"
+                    open={menuOpen}
+                    onOpenChange={setMenuOpen}
+                    iconSize={17}
+                    ariaLabel={t('playerMoreActions')}
+                    triggerClassName={`${actionBtn} ${fadeOnVolume}`}
+                  />
                 </>
               )}
 
@@ -621,118 +568,6 @@ export function PlayerBar() {
           </div>
         </div>
       </div>
-
-      {/* Portal menu outside glass-pill so backdrop-filter blurs the page underneath */}
-      {menuOpen &&
-        track &&
-        menuPos &&
-        createPortal(
-          <div
-            ref={menuPortalRef}
-            role="menu"
-            style={{ right: `${menuPos.right}px`, bottom: `${menuPos.bottom}px` }}
-            className="glass-pill animate-menu-in fixed z-50 w-[212px] rounded-[14px] p-1.5 text-[13px] text-[var(--systemPrimary)]"
-          >
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                queueNext(track);
-                setMenuOpen(false);
-              }}
-              className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
-            >
-              <ListStart className="h-4 w-4 text-[var(--systemSecondary)]" />
-              <span>{t('playerPlayNext')}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                queueEnd(track);
-                setMenuOpen(false);
-              }}
-              className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
-            >
-              <ListEnd className="h-4 w-4 text-[var(--systemSecondary)]" />
-              <span>{t('playerAddToQueue')}</span>
-            </button>
-
-            <div className="my-1 border-t border-[var(--vibrantDivider)]" />
-
-            {track.artists.find((a) => a.browseId) && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const first = track.artists.find((a) => a.browseId);
-                  if (first?.browseId) {
-                    openArtist(first.browseId, { name: first.name });
-                  }
-                  setMenuOpen(false);
-                }}
-                className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
-              >
-                <User className="h-4 w-4 text-[var(--systemSecondary)]" />
-                <span>{t('playerGoToArtist')}</span>
-              </button>
-            )}
-
-            {track.albumId && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  openAlbum(track.albumId!, {
-                    title: track.albumName ?? undefined,
-                    thumbnailUrl: track.thumbnailUrl,
-                  });
-                  setMenuOpen(false);
-                }}
-                className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
-              >
-                <Disc3 className="h-4 w-4 text-[var(--systemSecondary)]" />
-                <span>{t('playerGoToAlbum')}</span>
-              </button>
-            )}
-
-            {(track.artists.some((a) => a.browseId) || track.albumId) && (
-              <div className="my-1 border-t border-[var(--vibrantDivider)]" />
-            )}
-
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                handleToggleLike();
-                setMenuOpen(false);
-              }}
-              className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
-            >
-              <Heart
-                className={`h-4 w-4 ${
-                  isLiked
-                    ? 'fill-[var(--keyColor)] text-[var(--keyColor)]'
-                    : 'text-[var(--systemSecondary)]'
-                }`}
-              />
-              <span>{isLiked ? t('playerRemoveLiked') : t('playerAddLiked')}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setStatsOpen(true);
-                setMenuOpen(false);
-              }}
-              className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-white/10"
-            >
-              <Activity className="h-4 w-4 text-[var(--systemSecondary)]" />
-              <span>{t('playerStatsForNerds')}</span>
-            </button>
-          </div>,
-          document.body,
-        )}
     </div>
   );
 }

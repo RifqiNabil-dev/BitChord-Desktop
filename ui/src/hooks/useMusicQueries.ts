@@ -2,7 +2,11 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tansta
 import { usePlayerStore } from '@/stores/usePlayerStore';
 import {
   addLocalFolder,
+  addTrackToLocalPlaylist,
+  addTrackToYouTubePlaylist,
   configureNetworkShare,
+  createLocalPlaylist,
+  createYouTubePlaylist,
   deleteLocalPlaylist,
   exportBackupData,
   fetchLyrics,
@@ -400,6 +404,70 @@ export function useDeleteLocalPlaylistMutation() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['local-playlists'] });
       qc.invalidateQueries({ queryKey: ['spotify-playlists'] });
+    },
+  });
+}
+
+export function useCreateLocalPlaylistMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (params: {
+      title: string;
+      description?: string | null;
+      initialTracks?: Track[];
+    }) => createLocalPlaylist(params),
+    onSuccess: (created) => {
+      qc.invalidateQueries({ queryKey: ['local-playlists'] });
+      qc.invalidateQueries({ queryKey: ['playlist-tracks', created.id] });
+    },
+  });
+}
+
+export function useAddTrackToLocalPlaylistMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ playlistId, track }: { playlistId: string; track: Track }) =>
+      addTrackToLocalPlaylist(playlistId, track),
+    onSuccess: (updated) => {
+      qc.invalidateQueries({ queryKey: ['local-playlists'] });
+      qc.invalidateQueries({ queryKey: ['playlist-tracks', updated.id] });
+      if (updated.remoteBrowseId) {
+        qc.invalidateQueries({ queryKey: ['playlist-tracks', updated.remoteBrowseId] });
+      }
+    },
+  });
+}
+
+export function useAddTrackToYouTubePlaylistMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ playlistId, videoId }: { playlistId: string; videoId: string }) =>
+      addTrackToYouTubePlaylist(playlistId, videoId),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: ['user-playlists'] });
+      qc.invalidateQueries({ queryKey: ['playlist-tracks', vars.playlistId] });
+      const stripped = vars.playlistId.startsWith('VL')
+        ? vars.playlistId.slice(2)
+        : vars.playlistId;
+      qc.invalidateQueries({ queryKey: ['playlist-tracks', stripped] });
+      qc.invalidateQueries({ queryKey: ['playlist-tracks', `VL${stripped}`] });
+    },
+  });
+}
+
+export function useCreateYouTubePlaylistMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (params: {
+      title: string;
+      description?: string | null;
+      privacyStatus?: string | null;
+      videoIds?: string[];
+    }) => createYouTubePlaylist(params),
+    onSuccess: (playlistId) => {
+      qc.invalidateQueries({ queryKey: ['user-playlists'] });
+      qc.invalidateQueries({ queryKey: ['playlist-tracks', playlistId] });
+      qc.invalidateQueries({ queryKey: ['playlist-tracks', `VL${playlistId}`] });
     },
   });
 }

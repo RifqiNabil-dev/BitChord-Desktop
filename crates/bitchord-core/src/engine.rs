@@ -2111,6 +2111,56 @@ impl PlayerEngine {
         self.db.list_local_playlists()
     }
 
+    /// Creates a new local SQLite playlist with optional initial tracks.
+    pub fn create_local_playlist(
+        &self,
+        title: &str,
+        description: Option<&str>,
+        initial_tracks: &[Track],
+    ) -> CoreResult<LocalPlaylist> {
+        self.db
+            .create_local_playlist(title, description.unwrap_or(""), initial_tracks)
+    }
+
+    /// Appends a track to a local SQLite playlist (preventing duplicate `video_id` entries).
+    pub fn add_track_to_local_playlist(
+        &self,
+        playlist_id: &str,
+        track: &Track,
+    ) -> CoreResult<LocalPlaylist> {
+        self.db.add_track_to_local_playlist(playlist_id, track)
+    }
+
+    /// Adds a track (`video_id`) to a signed-in user's YouTube Music cloud playlist.
+    pub async fn add_track_to_youtube_playlist(
+        &self,
+        playlist_id: &str,
+        video_id: &str,
+    ) -> CoreResult<()> {
+        self.innertube
+            .add_track_to_playlist(playlist_id, video_id)
+            .await
+    }
+
+    /// Creates a new YouTube Music cloud playlist on the signed-in user's account
+    /// and returns the created `playlistId`.
+    pub async fn create_youtube_playlist(
+        &self,
+        title: &str,
+        description: Option<&str>,
+        privacy_status: Option<&str>,
+        video_ids: &[String],
+    ) -> CoreResult<String> {
+        self.innertube
+            .create_playlist(
+                title,
+                description.unwrap_or(""),
+                privacy_status.unwrap_or("PRIVATE"),
+                video_ids,
+            )
+            .await
+    }
+
     /// Deletes a local SQLite playlist by ID.
     pub fn delete_local_playlist(&self, playlist_id: &str) -> CoreResult<bool> {
         self.db.delete_local_playlist(playlist_id)

@@ -2,14 +2,13 @@ import { useState } from 'react';
 import {
   ChevronLeft,
   Disc3,
-  ListEnd,
-  ListStart,
   RefreshCw,
   Shuffle,
 } from 'lucide-react';
 import { CatalogShelfView, ClickableArtists } from '@/components/CatalogShelfView';
 import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport';
 import { PlayingIndicator } from '@/components/PlayingIndicator';
+import { TrackActionMenu } from '@/components/TrackActionMenu';
 import { useAlbumDetailQuery } from '@/hooks/useMusicQueries';
 import { highestArtwork, sizedArtwork } from '@/lib/artwork';
 import { useI18n } from '@/lib/i18n';
@@ -26,12 +25,11 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
   const { t } = useI18n();
   const { data, isLoading, isError, error, refetch } = useAlbumDetailQuery(browseId);
   const [descExpanded, setDescExpanded] = useState(false);
+  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
 
   const goBackDetail = usePlayerStore((s) => s.goBackDetail);
   const playContextNow = usePlayerStore((s) => s.playContextNow);
   const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
-  const queueNext = usePlayerStore((s) => s.queueNext);
-  const queueEnd = usePlayerStore((s) => s.queueEnd);
 
   const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
   const status = usePlayerStore((s) => s.playback.status);
@@ -216,14 +214,17 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
       {/* Numbered Album TrackList (upstream 46px rows with hairline top borders) */}
       <section className="mx-[var(--body-gutter)]" aria-label="Songs">
         {tracks.map((track, idx) => {
+          const rowKey = `${track.videoId}-${idx}`;
           const isCurrent = currentVideoId === track.videoId;
           const rowPlaying = isCurrent && isPlaying;
+          const isMenuOpen = openMenuKey === rowKey;
           return (
             <div
-              key={`${track.videoId}-${idx}`}
+              key={rowKey}
               onClick={() => handleTrackClick(track, idx)}
               data-current={isCurrent || undefined}
-              className="group/row relative grid h-[46px] cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center rounded-[var(--radius-track-row)] bg-transparent [contain:layout_style] before:pointer-events-none before:absolute before:inset-x-0 before:top-0 before:border-t-[0.5px] before:border-t-[var(--labelDivider)] hover:bg-[var(--tracklistHoverColor)] hover:before:border-t-transparent data-current:bg-[color-mix(in_srgb,var(--systemPrimary)_12%,transparent)] data-current:before:border-t-transparent [&:hover+&]:before:border-t-transparent [&[data-current]+&]:before:border-t-transparent"
+              data-menu-open={isMenuOpen || undefined}
+              className="group/row relative grid h-[46px] cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center rounded-[var(--radius-track-row)] bg-transparent [contain:layout_style] before:pointer-events-none before:absolute before:inset-x-0 before:top-0 before:border-t-[0.5px] before:border-t-[var(--labelDivider)] hover:bg-[var(--tracklistHoverColor)] hover:before:border-t-transparent data-[menu-open]:bg-[var(--tracklistHoverColor)] data-[menu-open]:before:border-t-transparent data-current:bg-[color-mix(in_srgb,var(--systemPrimary)_12%,transparent)] data-current:before:border-t-transparent [&:hover+&]:before:border-t-transparent [&[data-menu-open]+&]:before:border-t-transparent [&[data-current]+&]:before:border-t-transparent"
             >
               <div className="flex h-full min-w-0 items-center gap-3">
                 <div className="relative grid w-10 shrink-0 place-items-center">
@@ -272,33 +273,24 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
               </div>
 
               <div className="relative flex items-center justify-end gap-1 pe-3">
-                <div className="hidden items-center gap-0.5 group-hover/row:flex">
-                  <button
-                    type="button"
-                    title={t('playerPlayNext')}
-                    aria-label={`${t('playerPlayNext')} ${track.title}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      queueNext(track);
-                    }}
-                    className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
-                  >
-                    <ListStart size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    title={t('playerAddToQueue')}
-                    aria-label={`${t('playerAddToQueue')} ${track.title}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      queueEnd(track);
-                    }}
-                    className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
-                  >
-                    <ListEnd size={14} />
-                  </button>
+                <div className={isMenuOpen ? 'flex items-center' : 'hidden items-center group-hover/row:flex'}>
+                  <TrackActionMenu
+                    track={track}
+                    onOpenChange={(open) =>
+                      setOpenMenuKey((prev) => (open ? rowKey : prev === rowKey ? null : prev))
+                    }
+                    triggerClassName={`grid size-7 place-items-center rounded-full transition-colors hover:bg-[var(--systemQuinary)] ${
+                      isMenuOpen
+                        ? 'bg-[var(--systemQuinary)] text-[var(--systemPrimary)]'
+                        : 'text-[var(--keyColor)]'
+                    }`}
+                  />
                 </div>
-                <span className="type-body tabular-nums text-[var(--systemSecondary)] group-hover/row:hidden">
+                <span
+                  className={`type-body tabular-nums text-[var(--systemSecondary)] ${
+                    isMenuOpen ? 'hidden' : 'group-hover/row:hidden'
+                  }`}
+                >
                   {track.durationMs ? formatTimeMs(track.durationMs) : '—'}
                 </span>
               </div>

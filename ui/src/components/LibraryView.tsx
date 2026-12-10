@@ -8,9 +8,7 @@ import {
   Globe,
   HardDrive,
   Heart,
-  ListEnd,
   ListMusic,
-  ListStart,
   Loader2,
   LogIn,
   RefreshCw,
@@ -27,6 +25,7 @@ import {
 import { SpotifyIcon } from '@/components/icons/NavIcons';
 import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport';
 import { PlayingIndicator } from '@/components/PlayingIndicator';
+import { TrackActionMenu } from '@/components/TrackActionMenu';
 import {
   useHomeFeedQuery,
   useLibraryAlbumsQuery,
@@ -106,12 +105,11 @@ export function PlaylistTrackRows({
   const { t } = useI18n();
   const playContextNow = usePlayerStore((s) => s.playContextNow);
   const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
-  const queueNext = usePlayerStore((s) => s.queueNext);
-  const queueEnd = usePlayerStore((s) => s.queueEnd);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
   const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
   const status = usePlayerStore((s) => s.playback.status);
   const isPlaying = status === 'playing' || status === 'buffering';
+  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
 
   return (
     <div className="mx-[var(--body-gutter)] mt-6">
@@ -144,20 +142,25 @@ export function PlaylistTrackRows({
 
       <div className="divide-y divide-[var(--labelDivider)]/60 border-t border-b border-[var(--labelDivider)]/60">
         {tracks.map((track, idx) => {
+          const rowKey = `${track.videoId}-${idx}`;
           const isCurrent = currentVideoId === track.videoId;
           const rowPlaying = isCurrent && isPlaying;
+          const isMenuOpen = openMenuKey === rowKey;
           return (
             <div
-              key={`${track.videoId}-${idx}`}
+              key={rowKey}
               onClick={() =>
                 isCurrent
                   ? togglePlayPause()
                   : playContextNow(tracks, idx, { shuffle: false, sourceTitle })
               }
+              data-menu-open={isMenuOpen || undefined}
               className={`group/row grid h-[54px] cursor-pointer grid-cols-[minmax(0,36.5fr)_minmax(0,25.25fr)_minmax(0,25.25fr)_minmax(0,13fr)] items-center rounded-[10px] transition-colors max-md:grid-cols-[minmax(0,1fr)_auto] ${
                 isCurrent
                   ? 'bg-[color-mix(in_srgb,var(--systemPrimary)_10%,transparent)]'
-                  : 'hover:bg-[var(--tracklistHoverColor)]'
+                  : isMenuOpen
+                    ? 'bg-[var(--tracklistHoverColor)]'
+                    : 'hover:bg-[var(--tracklistHoverColor)]'
               }`}
             >
               <div className="flex min-w-0 items-center gap-3 ps-2 pe-2">
@@ -226,31 +229,24 @@ export function PlaylistTrackRows({
               </div>
 
               <div className="flex items-center justify-end gap-1 pe-3">
-                <div className="hidden items-center gap-0.5 group-hover/row:flex">
-                  <button
-                    type="button"
-                    title={t('playerPlayNext')}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      queueNext(track);
-                    }}
-                    className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
-                  >
-                    <ListStart size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    title={t('playerAddToQueue')}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      queueEnd(track);
-                    }}
-                    className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
-                  >
-                    <ListEnd size={14} />
-                  </button>
+                <div className={isMenuOpen ? 'flex items-center' : 'hidden items-center group-hover/row:flex'}>
+                  <TrackActionMenu
+                    track={track}
+                    onOpenChange={(open) =>
+                      setOpenMenuKey((prev) => (open ? rowKey : prev === rowKey ? null : prev))
+                    }
+                    triggerClassName={`grid size-7 place-items-center rounded-full transition-colors hover:bg-[var(--systemQuinary)] ${
+                      isMenuOpen
+                        ? 'bg-[var(--systemQuinary)] text-[var(--systemPrimary)]'
+                        : 'text-[var(--keyColor)]'
+                    }`}
+                  />
                 </div>
-                <span className="type-body tabular-nums text-[var(--systemSecondary)] group-hover/row:hidden">
+                <span
+                  className={`type-body tabular-nums text-[var(--systemSecondary)] ${
+                    isMenuOpen ? 'hidden' : 'group-hover/row:hidden'
+                  }`}
+                >
                   {track.durationMs ? formatTimeMs(track.durationMs) : '—'}
                 </span>
               </div>

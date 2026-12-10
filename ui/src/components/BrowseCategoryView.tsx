@@ -1,7 +1,9 @@
-import { ChevronLeft, Disc3, ListEnd, ListStart, RefreshCw } from 'lucide-react';
+import { useState } from 'react';
+import { ChevronLeft, Disc3, RefreshCw } from 'lucide-react';
 import { CatalogShelfView, ClickableArtists } from '@/components/CatalogShelfView';
 import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport';
 import { PlayingIndicator } from '@/components/PlayingIndicator';
+import { TrackActionMenu } from '@/components/TrackActionMenu';
 import { useBrowseCategoryQuery } from '@/hooks/useMusicQueries';
 import { sizedArtwork } from '@/lib/artwork';
 import { useI18n } from '@/lib/i18n';
@@ -27,11 +29,10 @@ export function BrowseCategoryView({
   const goBackDetail = usePlayerStore((s) => s.goBackDetail);
   const playContextNow = usePlayerStore((s) => s.playContextNow);
   const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
-  const queueNext = usePlayerStore((s) => s.queueNext);
-  const queueEnd = usePlayerStore((s) => s.queueEnd);
   const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
   const status = usePlayerStore((s) => s.playback.status);
   const isPlaying = status === 'playing' || status === 'buffering';
+  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
 
   const { data, isLoading, isError, error, refetch } = useBrowseCategoryQuery(
     browseId,
@@ -101,20 +102,25 @@ export function BrowseCategoryView({
             <section className="mx-[var(--body-gutter)] pt-8" aria-label="Songs">
               <div className="divide-y divide-[var(--labelDivider)]/60 border-t border-b border-[var(--labelDivider)]/60">
                 {data.tracks.map((track, idx) => {
+                  const rowKey = `${track.videoId}-${idx}`;
                   const isCurrent = currentVideoId === track.videoId;
                   const rowPlaying = isCurrent && isPlaying;
+                  const isMenuOpen = openMenuKey === rowKey;
                   return (
                     <div
-                      key={`${track.videoId}-${idx}`}
+                      key={rowKey}
                       onClick={() =>
                         isCurrent
                           ? togglePlayPause()
                           : playContextNow(data.tracks, idx, { sourceTitle: title })
                       }
+                      data-menu-open={isMenuOpen || undefined}
                       className={`group/row flex h-[54px] cursor-pointer items-center gap-3 rounded-[8px] px-2 transition-colors ${
                         isCurrent
                           ? 'bg-[color-mix(in_srgb,var(--systemPrimary)_10%,transparent)]'
-                          : 'hover:bg-[var(--tracklistHoverColor)]'
+                          : isMenuOpen
+                            ? 'bg-[var(--tracklistHoverColor)]'
+                            : 'hover:bg-[var(--tracklistHoverColor)]'
                       }`}
                     >
                       <div className="artwork-stroke relative size-10 shrink-0 overflow-hidden rounded-[var(--radius-artwork-small)] bg-[var(--genericJoeColor)]">
@@ -158,29 +164,24 @@ export function BrowseCategoryView({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/row:opacity-100">
-                        <button
-                          type="button"
-                          title={t('playerPlayNext')}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            queueNext(track);
-                          }}
-                          className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
-                        >
-                          <ListStart size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          title={t('playerAddToQueue')}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            queueEnd(track);
-                          }}
-                          className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
-                        >
-                          <ListEnd size={14} />
-                        </button>
+                      <div
+                        className={`flex items-center transition-opacity ${
+                          isMenuOpen ? 'opacity-100' : 'opacity-0 group-hover/row:opacity-100'
+                        }`}
+                      >
+                        <TrackActionMenu
+                          track={track}
+                          onOpenChange={(open) =>
+                            setOpenMenuKey((prev) =>
+                              open ? rowKey : prev === rowKey ? null : prev,
+                            )
+                          }
+                          triggerClassName={`grid size-7 place-items-center rounded-full transition-colors hover:bg-[var(--systemQuinary)] ${
+                            isMenuOpen
+                              ? 'bg-[var(--systemQuinary)] text-[var(--systemPrimary)]'
+                              : 'text-[var(--keyColor)]'
+                          }`}
+                        />
                       </div>
 
                       <span className="w-12 text-right type-body tabular-nums text-[var(--systemSecondary)]">

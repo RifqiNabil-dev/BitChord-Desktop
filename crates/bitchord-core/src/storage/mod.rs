@@ -2163,6 +2163,202 @@ impl Database {
         })
     }
 
+    /// Creates a new local SQLite playlist (`id = "local:playlist:<uuid>"`, `remote_browse_id = NULL`)
+    /// with optional initial tracks (deduplicated by `video_id`).
+    pub fn create_local_playlist(
+        &self,
+        title: &str,
+        description: &str,
+        initial_tracks: &[Track],
+    ) -> CoreResult<LocalPlaylist> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "Playlist title cannot be empty".to_string(),
+            ));
+        }
+
+        let mut seen_video_ids = std::collections::HashSet::new();
+        let mut unique_tracks: Vec<&Track> = Vec::with_capacity(initial_tracks.len());
+        for track in initial_tracks {
+            let vid = track.video_id.trim();
+            if !vid.is_empty() && seen_video_ids.insert(vid.to_string()) {
+                unique_tracks.push(track);
+            }
+        }
+
+        let thumbnail_url = unique_tracks
+            .iter()
+            .find_map(|t| {
+                t.thumbnail_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+
+        let playlist_id = format!("local:playlist:{}", uuid::Uuid::new_v4());
+        let clean_desc = description.trim();
+        let now = Utc::now().timestamp();
+
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            r#"
+            INSERT INTO playlists (
+                id, title, description, remote_browse_id, thumbnail_url, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?5)
+            "#,
+            params![playlist_id, clean_title, clean_desc, thumbnail_url, now],
+        )?;
+
+        if !unique_tracks.is_empty() {
+            let mut stmt = tx.prepare(
+                r#"
+                INSERT INTO playlist_tracks (
+                    playlist_id, position, video_id, title, artist, album,
+                    duration_ms, thumbnail_url, added_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "#,
+            )?;
+            for (idx, track) in unique_tracks.iter().enumerate() {
+                stmt.execute(params![
+                    playlist_id,
+                    idx as i64,
+                    track.video_id.trim(),
+                    track.title,
+                    track.artist,
+                    track.album_name,
+                    track.duration_ms.map(|v| v as i64),
+                    track.thumbnail_url,
+                    now,
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+
+        Ok(LocalPlaylist {
+            id: playlist_id,
+            title: clean_title.to_string(),
+            description: clean_desc.to_string(),
+            remote_browse_id: None,
+            thumbnail_url,
+            track_count: unique_tracks.len(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Appends `track` to a local SQLite playlist (including playlists imported from Spotify)
+    /// at `MAX(position) + 1`, updating `thumbnail_url` if empty and `updated_at`, while preventing
+    /// exact `video_id` duplicates inside the playlist.
+    pub fn add_track_to_local_playlist(
+        &self,
+        playlist_id: &str,
+        track: &Track,
+    ) -> CoreResult<LocalPlaylist> {
+        let trimmed_pl = playlist_id.trim();
+        if trimmed_pl.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "playlist_id cannot be empty".to_string(),
+            ));
+        }
+        let trimmed_vid = track.video_id.trim();
+        if trimmed_vid.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "track.video_id cannot be empty".to_string(),
+            ));
+        }
+
+        let now = Utc::now().timestamp();
+        let track_thumb = track
+            .thumbnail_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let resolved_id: String = tx
+            .query_row(
+                "SELECT id FROM playlists WHERE id = ?1 OR remote_browse_id = ?1 LIMIT 1",
+                params![trimmed_pl],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                CoreError::InvalidInput(format!("Local playlist not found: {trimmed_pl}"))
+            })?;
+
+        let already_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM playlist_tracks WHERE playlist_id = ?1 AND video_id = ?2 LIMIT 1",
+                params![resolved_id, trimmed_vid],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+
+        if !already_exists {
+            let next_pos: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_tracks WHERE playlist_id = ?1",
+                params![resolved_id],
+                |row| row.get(0),
+            )?;
+
+            tx.execute(
+                r#"
+                INSERT INTO playlist_tracks (
+                    playlist_id, position, video_id, title, artist, album,
+                    duration_ms, thumbnail_url, added_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "#,
+                params![
+                    resolved_id,
+                    next_pos,
+                    trimmed_vid,
+                    track.title,
+                    track.artist,
+                    track.album_name,
+                    track.duration_ms.map(|v| v as i64),
+                    track.thumbnail_url,
+                    now,
+                ],
+            )?;
+
+            tx.execute(
+                r#"
+                UPDATE playlists
+                SET thumbnail_url = CASE
+                        WHEN thumbnail_url IS NULL OR trim(thumbnail_url) = '' THEN ?1
+                        ELSE thumbnail_url
+                    END,
+                    updated_at = ?2
+                WHERE id = ?3
+                "#,
+                params![track_thumb, now, resolved_id],
+            )?;
+        }
+
+        let updated = tx.query_row(
+            r#"
+            SELECT p.id, p.title, p.description, p.remote_browse_id, p.thumbnail_url,
+                   (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id) AS track_count,
+                   p.created_at, p.updated_at
+            FROM playlists p
+            WHERE p.id = ?1
+            "#,
+            params![resolved_id],
+            Self::map_local_playlist_row,
+        )?;
+
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Deletes a local playlist (and cascades deletion of its `playlist_tracks`).
     pub fn delete_local_playlist(&self, playlist_id: &str) -> CoreResult<bool> {
         let conn = self.conn.lock().expect("database mutex poisoned");
@@ -2597,8 +2793,19 @@ mod tests {
     #[test]
     fn test_ui_content_preferences_and_zoom_validation() {
         assert!(UiContentPreferences::default().prefer_music_only);
+        assert_eq!(UiContentPreferences::default().app_language, "en");
         let from_empty_json: UiContentPreferences = serde_json::from_str("{}").unwrap();
         assert!(from_empty_json.prefer_music_only);
+        assert_eq!(from_empty_json.app_language, "en");
+
+        assert_eq!(crate::models::normalize_app_language("id"), "id");
+        assert_eq!(crate::models::normalize_app_language("id-ID"), "id");
+        assert_eq!(crate::models::normalize_app_language("Indonesian"), "id");
+        assert_eq!(crate::models::normalize_app_language("bahasa"), "id");
+        assert_eq!(crate::models::normalize_app_language("en"), "en");
+        assert_eq!(crate::models::normalize_app_language("en-US"), "en");
+        assert_eq!(crate::models::normalize_app_language("fr"), "en");
+        assert_eq!(crate::models::normalize_app_language(""), "en");
 
         let db = Database::open_in_memory().unwrap();
         let defaults = db.get_ui_content_preferences().unwrap();
@@ -2609,7 +2816,7 @@ mod tests {
         assert!(!defaults.hide_moods);
         assert_eq!(defaults.ui_zoom_percent, 100);
         assert!(defaults.blur_unfocused_lyrics);
-        assert_eq!(defaults.app_language, "id");
+        assert_eq!(defaults.app_language, "en");
 
         let updated = db
             .set_ui_content_preferences(&UiContentPreferences {
@@ -2620,14 +2827,22 @@ mod tests {
                 hide_moods: true,
                 ui_zoom_percent: 120,
                 blur_unfocused_lyrics: false,
-                app_language: "EN".to_string(),
+                app_language: "ID".to_string(),
             })
             .unwrap();
         assert!(!updated.prefer_music_only);
         assert!(!db.get_ui_content_preferences().unwrap().prefer_music_only);
-        assert_eq!(updated.app_language, "en");
+        assert_eq!(updated.app_language, "id");
         assert_eq!(updated.ui_zoom_percent, 120);
         assert!(!updated.blur_unfocused_lyrics);
+
+        let back_to_en = db
+            .set_ui_content_preferences(&UiContentPreferences {
+                app_language: "unknown".to_string(),
+                ..updated
+            })
+            .unwrap();
+        assert_eq!(back_to_en.app_language, "en");
 
         assert_eq!(db.set_ui_zoom_percent(80).unwrap(), 80);
         assert_eq!(db.get_ui_content_preferences().unwrap().ui_zoom_percent, 80);
@@ -2710,5 +2925,116 @@ mod tests {
         }
         assert_eq!(db.get_cached_mood_cover(key).unwrap(), None);
         assert!(db.get_cached_mood_covers().unwrap().is_empty());
+    }
+
+    fn sample_track(video_id: &str, title: &str, thumb: Option<&str>) -> Track {
+        Track {
+            video_id: video_id.to_string(),
+            title: title.to_string(),
+            artist: "Test Artist".to_string(),
+            artists: vec![ArtistRef {
+                name: "Test Artist".to_string(),
+                browse_id: Some("UCtest123".to_string()),
+            }],
+            album_id: Some("MPREbtest".to_string()),
+            album_name: Some("Test Album".to_string()),
+            duration_ms: Some(210_000),
+            thumbnail_url: thumb.map(ToString::to_string),
+            is_video: false,
+            is_explicit: Some(false),
+            queue_tier: QueueTier::Context,
+            queue_entry_id: None,
+            playback_source: Some("YouTube Music".to_string()),
+        }
+    }
+
+    #[test]
+    fn test_create_local_playlist_and_add_tracks_with_dedup() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Empty title should be rejected.
+        assert!(db.create_local_playlist("   ", "", &[]).is_err());
+
+        // Create an empty local playlist first.
+        let empty_pl = db
+            .create_local_playlist("Late Night Chill", "Ambient favorites", &[])
+            .unwrap();
+        assert!(empty_pl.id.starts_with("local:playlist:"));
+        assert_eq!(empty_pl.title, "Late Night Chill");
+        assert_eq!(empty_pl.description, "Ambient favorites");
+        assert!(empty_pl.remote_browse_id.is_none());
+        assert!(empty_pl.thumbnail_url.is_none());
+        assert_eq!(empty_pl.track_count, 0);
+
+        // Adding the first track populates thumbnail_url and increments track_count to 1.
+        let t1 = sample_track("vid_aaa", "Midnight City", Some("https://img.example/1.jpg"));
+        let after_t1 = db.add_track_to_local_playlist(&empty_pl.id, &t1).unwrap();
+        assert_eq!(after_t1.track_count, 1);
+        assert_eq!(
+            after_t1.thumbnail_url.as_deref(),
+            Some("https://img.example/1.jpg")
+        );
+
+        // Adding the exact same video_id again must be ignored (no duplicate).
+        let after_dup = db.add_track_to_local_playlist(&empty_pl.id, &t1).unwrap();
+        assert_eq!(after_dup.track_count, 1);
+
+        // Adding a second distinct track appends at MAX(position) + 1 and preserves original thumbnail.
+        let t2 = sample_track("vid_bbb", "Wait", Some("https://img.example/2.jpg"));
+        let after_t2 = db.add_track_to_local_playlist(&empty_pl.id, &t2).unwrap();
+        assert_eq!(after_t2.track_count, 2);
+        assert_eq!(
+            after_t2.thumbnail_url.as_deref(),
+            Some("https://img.example/1.jpg")
+        );
+
+        let stored_tracks = db.get_local_playlist_tracks(&empty_pl.id).unwrap();
+        assert_eq!(stored_tracks.len(), 2);
+        assert_eq!(stored_tracks[0].video_id, "vid_aaa");
+        assert_eq!(stored_tracks[1].video_id, "vid_bbb");
+
+        // Creating a local playlist with initial tracks deduplicates initial_tracks and sets thumbnail.
+        let seeded = db
+            .create_local_playlist("Road Trip", "", &[t2.clone(), t2.clone(), t1.clone()])
+            .unwrap();
+        assert_eq!(seeded.track_count, 2);
+        assert_eq!(
+            seeded.thumbnail_url.as_deref(),
+            Some("https://img.example/2.jpg")
+        );
+        let seeded_tracks = db.get_local_playlist_tracks(&seeded.id).unwrap();
+        assert_eq!(seeded_tracks.len(), 2);
+        assert_eq!(seeded_tracks[0].video_id, "vid_bbb");
+        assert_eq!(seeded_tracks[1].video_id, "vid_aaa");
+
+        // Adding a track to a Spotify-synced local playlist works seamlessly too.
+        let spotify_pl = db
+            .upsert_synced_playlist(
+                "spotify:playlist:sp123",
+                "Spotify Mix",
+                "Imported",
+                None,
+                &[t1.clone()],
+            )
+            .unwrap();
+        assert_eq!(spotify_pl.track_count, 1);
+        let updated_sp = db
+            .add_track_to_local_playlist(&spotify_pl.id, &t2)
+            .unwrap();
+        assert_eq!(updated_sp.track_count, 2);
+        assert_eq!(
+            updated_sp.thumbnail_url.as_deref(),
+            Some("https://img.example/2.jpg")
+        );
+        // Duplicate prevention also holds on synced playlists.
+        let dup_sp = db
+            .add_track_to_local_playlist(&spotify_pl.id, &t1)
+            .unwrap();
+        assert_eq!(dup_sp.track_count, 2);
+
+        // Missing playlist returns error.
+        assert!(db
+            .add_track_to_local_playlist("local:playlist:does-not-exist", &t1)
+            .is_err());
     }
 }

@@ -1604,8 +1604,8 @@ export function SettingsView() {
           <div className="mt-4 grid grid-cols-2 gap-2.5">
             {(
               [
-                { id: 'id', label: t('languageIndonesian'), code: 'ID' },
                 { id: 'en', label: t('languageEnglish'), code: 'EN' },
+                { id: 'id', label: t('languageIndonesian'), code: 'ID' },
               ] as Array<{ id: AppLanguage; label: string; code: string }>
             ).map(({ id, label, code }) => {
               const active = effectiveUiPrefs.appLanguage === id;

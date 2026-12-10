@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Disc3, ListEnd, ListPlus, ListStart, User } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Disc3, User } from 'lucide-react';
 import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport';
 import { PlayingIndicator } from '@/components/PlayingIndicator';
+import { TrackActionMenu } from '@/components/TrackActionMenu';
 import { sizedArtwork } from '@/lib/artwork';
-import { useI18n } from '@/lib/i18n';
 import type { ArtistRef, CatalogItem, CatalogShelf, Track } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -149,9 +149,7 @@ export function ShelfArrows({
 
 /** Square Album, Playlist, or Song Lockup Card matching upstream Lockups.tsx */
 export function SquareCatalogCard({ item }: { item: CatalogItem }) {
-  const { t } = useI18n();
   const playTrackNow = usePlayerStore((s) => s.playTrackNow);
-  const queueEnd = usePlayerStore((s) => s.queueEnd);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
   const openArtist = usePlayerStore((s) => s.openArtist);
   const openPlaylist = usePlayerStore((s) => s.openPlaylist);
@@ -159,6 +157,7 @@ export function SquareCatalogCard({ item }: { item: CatalogItem }) {
   const isPlaying = usePlayerStore(
     (s) => s.playback.status === 'playing' || s.playback.status === 'buffering',
   );
+  const [menuOpen, setMenuOpen] = useState(false);
 
   const isSong = item.kind === 'song';
   const isCurrent = isSong && currentVideoId === item.id;
@@ -206,7 +205,11 @@ export function SquareCatalogCard({ item }: { item: CatalogItem }) {
           />
         )}
 
-        <div className="pointer-events-none absolute inset-0 z-10 rounded-[inherit] bg-[var(--lockupHoverBGColor)] opacity-0 transition-opacity duration-100 ease-in group-hover/card:opacity-100" />
+        <div
+          className={`pointer-events-none absolute inset-0 z-10 rounded-[inherit] bg-[var(--lockupHoverBGColor)] transition-opacity duration-100 ease-in ${
+            menuOpen ? 'opacity-100' : 'opacity-0 group-hover/card:opacity-100'
+          }`}
+        />
 
         {isSong && (
           <>
@@ -217,23 +220,27 @@ export function SquareCatalogCard({ item }: { item: CatalogItem }) {
                 e.stopPropagation();
                 playTrackNow(catalogItemToTrack(item));
               }}
-              className="absolute bottom-2.5 left-2.5 z-20 grid size-[30px] place-items-center rounded-full bg-black/65 text-white opacity-0 transition-[opacity,background-color] duration-100 ease-in group-hover/card:opacity-100 hover:bg-[var(--keyColorBG)]"
+              className={`absolute bottom-2.5 left-2.5 z-20 grid size-[30px] place-items-center rounded-full bg-black/65 text-white transition-[opacity,background-color] duration-100 ease-in hover:bg-[var(--keyColorBG)] ${
+                menuOpen ? 'opacity-100' : 'opacity-0 group-hover/card:opacity-100'
+              }`}
             >
               <PlayIcon size={16} />
             </button>
 
-            <button
-              type="button"
-              aria-label={`${t('playerAddToQueue')} ${item.title}`}
-              title={t('playerAddToQueue')}
-              onClick={(e) => {
-                e.stopPropagation();
-                queueEnd(catalogItemToTrack(item));
-              }}
-              className="absolute top-2 right-2 z-20 grid size-7 place-items-center rounded-full bg-black/65 text-white opacity-0 transition-[opacity,background-color] duration-100 ease-in group-hover/card:opacity-100 hover:bg-[var(--keyColorBG)]"
+            <div
+              className={`absolute top-2 right-2 z-20 transition-opacity duration-100 ease-in ${
+                menuOpen ? 'opacity-100' : 'opacity-0 group-hover/card:opacity-100'
+              }`}
             >
-              <ListPlus size={14} />
-            </button>
+              <TrackActionMenu
+                track={catalogItemToTrack(item)}
+                onOpenChange={setMenuOpen}
+                iconSize={15}
+                triggerClassName={`grid size-7 place-items-center rounded-full text-white transition-colors hover:bg-[var(--keyColorBG)] ${
+                  menuOpen ? 'bg-[var(--keyColorBG)]' : 'bg-black/65'
+                }`}
+              />
+            </div>
           </>
         )}
       </div>
@@ -269,13 +276,12 @@ export function VideoCatalogCard({
   item: CatalogItem;
   onPlay?: () => void;
 }) {
-  const { t } = useI18n();
   const playTrackNow = usePlayerStore((s) => s.playTrackNow);
-  const queueEnd = usePlayerStore((s) => s.queueEnd);
   const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
   const isPlaying = usePlayerStore(
     (s) => s.playback.status === 'playing' || s.playback.status === 'buffering',
   );
+  const [menuOpen, setMenuOpen] = useState(false);
 
   const isCurrent = currentVideoId === item.id;
   const triggerPlay = () => {
@@ -314,7 +320,11 @@ export function VideoCatalogCard({
           />
         )}
 
-        <div className="pointer-events-none absolute inset-0 z-10 rounded-[inherit] bg-[var(--lockupHoverBGColor)] opacity-0 transition-opacity duration-100 ease-in group-hover/card:opacity-100" />
+        <div
+          className={`pointer-events-none absolute inset-0 z-10 rounded-[inherit] bg-[var(--lockupHoverBGColor)] transition-opacity duration-100 ease-in ${
+            menuOpen ? 'opacity-100' : 'opacity-0 group-hover/card:opacity-100'
+          }`}
+        />
 
         <button
           type="button"
@@ -323,23 +333,27 @@ export function VideoCatalogCard({
             e.stopPropagation();
             triggerPlay();
           }}
-          className="absolute bottom-2.5 left-2.5 z-20 grid size-[30px] place-items-center rounded-full bg-black/65 text-white opacity-0 transition-[opacity,background-color] duration-100 ease-in group-hover/card:opacity-100 hover:bg-[var(--keyColorBG)]"
+          className={`absolute bottom-2.5 left-2.5 z-20 grid size-[30px] place-items-center rounded-full bg-black/65 text-white transition-[opacity,background-color] duration-100 ease-in hover:bg-[var(--keyColorBG)] ${
+            menuOpen ? 'opacity-100' : 'opacity-0 group-hover/card:opacity-100'
+          }`}
         >
           <PlayIcon size={16} />
         </button>
 
-        <button
-          type="button"
-          aria-label={`${t('playerAddToQueue')} ${item.title}`}
-          title={t('playerAddToQueue')}
-          onClick={(e) => {
-            e.stopPropagation();
-            queueEnd(catalogItemToTrack(item));
-          }}
-          className="absolute top-2 right-2 z-20 grid size-7 place-items-center rounded-full bg-black/65 text-white opacity-0 transition-[opacity,background-color] duration-100 ease-in group-hover/card:opacity-100 hover:bg-[var(--keyColorBG)]"
+        <div
+          className={`absolute top-2 right-2 z-20 transition-opacity duration-100 ease-in ${
+            menuOpen ? 'opacity-100' : 'opacity-0 group-hover/card:opacity-100'
+          }`}
         >
-          <ListPlus size={14} />
-        </button>
+          <TrackActionMenu
+            track={catalogItemToTrack(item)}
+            onOpenChange={setMenuOpen}
+            iconSize={15}
+            triggerClassName={`grid size-7 place-items-center rounded-full text-white transition-colors hover:bg-[var(--keyColorBG)] ${
+              menuOpen ? 'bg-[var(--keyColorBG)]' : 'bg-black/65'
+            }`}
+          />
+        </div>
       </div>
 
       <div className="mt-2 flex min-w-0 flex-col gap-px">
@@ -406,13 +420,11 @@ export function TrackLockupRow({
   track: Track;
   onPlay: () => void;
 }) {
-  const { t } = useI18n();
   const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
   const status = usePlayerStore((s) => s.playback.status);
   const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
-  const queueNext = usePlayerStore((s) => s.queueNext);
-  const queueEnd = usePlayerStore((s) => s.queueEnd);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
+  const [menuOpen, setMenuOpen] = useState(false);
 
   const isCurrent = currentVideoId === track.videoId;
   const isPlaying = isCurrent && (status === 'playing' || status === 'buffering');
@@ -428,7 +440,10 @@ export function TrackLockupRow({
   return (
     <div
       onClick={handlePlay}
-      className="group/track grid h-[55px] cursor-pointer grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-x-3 rounded-[6px] py-[7.5px] pr-2 pl-0 [contain:layout_style] hover:bg-[var(--tracklistHoverColor)]"
+      data-menu-open={menuOpen || undefined}
+      className={`group/track grid h-[55px] cursor-pointer grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-x-3 rounded-[6px] py-[7.5px] pr-2 pl-0 [contain:layout_style] ${
+        menuOpen ? 'bg-[var(--tracklistHoverColor)]' : 'hover:bg-[var(--tracklistHoverColor)]'
+      }`}
     >
       <div className="artwork-stroke relative size-10 shrink-0 overflow-hidden rounded-[var(--radius-artwork-small)] bg-[var(--genericJoeColor)]">
         {track.thumbnailUrl ? (
@@ -494,31 +509,20 @@ export function TrackLockupRow({
         </div>
       </div>
 
-      <div className="flex items-center gap-0.5 opacity-0 transition-opacity duration-100 group-hover/track:opacity-100">
-        <button
-          type="button"
-          title={t('playerPlayNext')}
-          aria-label={`${t('playerPlayNext')} ${track.title}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            queueNext(track);
-          }}
-          className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
-        >
-          <ListStart size={14} />
-        </button>
-        <button
-          type="button"
-          title={t('playerAddToQueue')}
-          aria-label={`${t('playerAddToQueue')} ${track.title}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            queueEnd(track);
-          }}
-          className="grid size-7 place-items-center rounded-full text-[var(--keyColor)] hover:bg-[var(--systemQuinary)]"
-        >
-          <ListEnd size={14} />
-        </button>
+      <div
+        className={`flex items-center transition-opacity duration-100 ${
+          menuOpen ? 'opacity-100' : 'opacity-0 group-hover/track:opacity-100'
+        }`}
+      >
+        <TrackActionMenu
+          track={track}
+          onOpenChange={setMenuOpen}
+          triggerClassName={`grid size-7 place-items-center rounded-full transition-colors hover:bg-[var(--systemQuinary)] ${
+            menuOpen
+              ? 'bg-[var(--systemQuinary)] text-[var(--systemPrimary)]'
+              : 'text-[var(--keyColor)]'
+          }`}
+        />
       </div>
     </div>
   );

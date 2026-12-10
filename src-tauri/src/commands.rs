@@ -850,6 +850,31 @@ pub fn list_local_playlists(state: State<'_, AppState>) -> Result<Vec<LocalPlayl
 }
 
 #[tauri::command]
+pub fn create_local_playlist(
+    state: State<'_, AppState>,
+    title: String,
+    description: Option<String>,
+    initial_tracks: Vec<Track>,
+) -> Result<LocalPlaylist, IpcError> {
+    state
+        .engine
+        .create_local_playlist(&title, description.as_deref(), &initial_tracks)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn add_track_to_local_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    track: Track,
+) -> Result<LocalPlaylist, IpcError> {
+    state
+        .engine
+        .add_track_to_local_playlist(&playlist_id, &track)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 pub fn delete_local_playlist(
     state: State<'_, AppState>,
     playlist_id: String,
@@ -857,6 +882,39 @@ pub fn delete_local_playlist(
     state
         .engine
         .delete_local_playlist(&playlist_id)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn add_track_to_youtube_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    video_id: String,
+) -> Result<(), IpcError> {
+    state
+        .engine
+        .add_track_to_youtube_playlist(&playlist_id, &video_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn create_youtube_playlist(
+    state: State<'_, AppState>,
+    title: String,
+    description: Option<String>,
+    privacy_status: Option<String>,
+    video_ids: Vec<String>,
+) -> Result<String, IpcError> {
+    state
+        .engine
+        .create_youtube_playlist(
+            &title,
+            description.as_deref(),
+            privacy_status.as_deref(),
+            &video_ids,
+        )
+        .await
         .map_err(Into::into)
 }
 

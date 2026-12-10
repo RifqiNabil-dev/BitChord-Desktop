@@ -442,6 +442,114 @@ impl InnerTubeClient {
         Ok(())
     }
 
+    /// Adds a single track (`video_id`) to a signed-in user's YouTube Music playlist
+    /// via `POST /youtubei/v1/browse/edit_playlist` (`ACTION_ADD_VIDEO`).
+    pub async fn add_track_to_playlist(&self, playlist_id: &str, video_id: &str) -> CoreResult<()> {
+        let raw_playlist_id = playlist_id.trim();
+        let clean_playlist_id = raw_playlist_id
+            .strip_prefix("VL")
+            .unwrap_or(raw_playlist_id)
+            .trim();
+        if clean_playlist_id.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "playlist_id cannot be empty".to_string(),
+            ));
+        }
+        let trimmed_video_id = video_id.trim();
+        if trimmed_video_id.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "video_id cannot be empty".to_string(),
+            ));
+        }
+        if !self.has_auth() {
+            return Err(CoreError::InnerTube(
+                "Sign in to YouTube Music to edit playlists".to_string(),
+            ));
+        }
+
+        let mut body = serde_json::Map::new();
+        body.insert("playlistId".to_string(), json!(clean_playlist_id));
+        body.insert(
+            "actions".to_string(),
+            json!([
+                {
+                    "action": "ACTION_ADD_VIDEO",
+                    "addedVideoId": trimmed_video_id,
+                }
+            ]),
+        );
+
+        let raw = self
+            .post_music("browse/edit_playlist", body, false, false)
+            .await?;
+        if let Some(status) = raw.get("status").and_then(Value::as_str) {
+            if status != "STATUS_SUCCEEDED" {
+                return Err(CoreError::InnerTube(format!(
+                    "YouTube Music refused playlist edit ({status})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates a new YouTube Music playlist on the signed-in user's account via
+    /// `POST /youtubei/v1/playlist/create` and returns the newly created `playlistId`.
+    pub async fn create_playlist(
+        &self,
+        title: &str,
+        description: &str,
+        privacy_status: &str,
+        initial_video_ids: &[String],
+    ) -> CoreResult<String> {
+        let trimmed_title = title.trim();
+        if trimmed_title.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "Playlist title cannot be empty".to_string(),
+            ));
+        }
+        if !self.has_auth() {
+            return Err(CoreError::InnerTube(
+                "Sign in to YouTube Music to create playlists".to_string(),
+            ));
+        }
+
+        let normalized_privacy = match privacy_status.trim().to_ascii_uppercase().as_str() {
+            "PUBLIC" => "PUBLIC",
+            "UNLISTED" => "UNLISTED",
+            _ => "PRIVATE",
+        };
+
+        let mut body = serde_json::Map::new();
+        body.insert("title".to_string(), json!(trimmed_title));
+        body.insert("description".to_string(), json!(description.trim()));
+        body.insert("privacyStatus".to_string(), json!(normalized_privacy));
+
+        let clean_video_ids: Vec<&str> = initial_video_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if !clean_video_ids.is_empty() {
+            body.insert("videoIds".to_string(), json!(clean_video_ids));
+        }
+
+        let raw = self
+            .post_music("playlist/create", body, false, false)
+            .await?;
+
+        raw.get("playlistId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| find_json_string_field(&raw, "playlistId"))
+            .ok_or_else(|| {
+                CoreError::InnerTube(
+                    "YouTube Music created playlist but returned no playlistId".to_string(),
+                )
+            })
+    }
+
     /// Fetches and parses YouTube Music's Home Feed (`FEmusic_home`).
     pub async fn browse_home(&self) -> CoreResult<HomeFeed> {
         let raw = self.browse(BROWSE_HOME_ID, None).await?;
@@ -885,6 +993,37 @@ impl InnerTubeClient {
         self.stream_resolver
             .resolve_for_symphonia(video_id, vd.as_deref(), auth.as_ref())
             .await
+    }
+}
+
+/// Recursively locates the first non-empty string value for `target_key` in a JSON tree.
+fn find_json_string_field(val: &Value, target_key: &str) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(s) = map
+                .get(target_key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_string());
+            }
+            for child in map.values() {
+                if let Some(found) = find_json_string_field(child, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_json_string_field(child, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 

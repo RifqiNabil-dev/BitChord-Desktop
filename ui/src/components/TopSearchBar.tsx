@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Disc3, ListEnd, ListStart, Play, Search, User, X } from 'lucide-react';
+import { Disc3, Play, Search, User, X } from 'lucide-react';
 import { catalogItemToTrack } from '@/components/CatalogShelfView';
+import { TrackActionMenu } from '@/components/TrackActionMenu';
 import { useSearchSuggestionsQuery } from '@/hooks/useMusicQueries';
 import { sizedArtwork } from '@/lib/artwork';
 import { useI18n, type I18nKey } from '@/lib/i18n';
@@ -37,14 +38,13 @@ export function TopSearchBar() {
   const submitSearch = usePlayerStore((s) => s.submitSearch);
   const clearSearch = usePlayerStore((s) => s.clearSearch);
   const playTrackNow = usePlayerStore((s) => s.playTrackNow);
-  const queueNext = usePlayerStore((s) => s.queueNext);
-  const queueEnd = usePlayerStore((s) => s.queueEnd);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
   const openArtist = usePlayerStore((s) => s.openArtist);
 
   const [debouncedDraft, setDebouncedDraft] = useState(searchDraft);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(-1);
+  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const listId = useId();
@@ -67,8 +67,13 @@ export function TopSearchBar() {
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-track-action-menu="true"]')) {
+        return;
+      }
+      if (containerRef.current && !containerRef.current.contains(target)) {
         setOpen(false);
+        setOpenMenuKey(null);
       }
     };
     window.addEventListener('pointerdown', onPointerDown);
@@ -222,13 +227,15 @@ export function TopSearchBar() {
               const { item } = option;
               const isSong = item.kind === 'song';
               const isArtist = item.kind === 'artist';
+              const rowKey = `i-${item.kind}-${item.id}`;
+              const isMenuOpen = openMenuKey === rowKey;
               return (
                 <li
-                  key={`i-${item.kind}-${item.id}`}
+                  key={rowKey}
                   id={`${listId}-${i}`}
                   role="option"
-                  aria-selected={isActive}
-                  data-active={isActive || undefined}
+                  aria-selected={isActive || isMenuOpen}
+                  data-active={isActive || isMenuOpen || undefined}
                   onMouseDown={(e) => e.preventDefault()}
                   onMouseEnter={() => setActive(i)}
                   onClick={() => pick(option)}
@@ -266,33 +273,29 @@ export function TopSearchBar() {
                   </div>
 
                   {isSong && (
-                    <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/option:opacity-100">
-                      <button
-                        type="button"
-                        title={t('playerPlayNext')}
-                        aria-label={`${t('playerPlayNext')} ${item.title}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          queueNext(catalogItemToTrack(item));
+                    <div
+                      className={`flex items-center transition-opacity ${
+                        isMenuOpen ? 'opacity-100' : 'opacity-0 group-hover/option:opacity-100'
+                      }`}
+                    >
+                      <TrackActionMenu
+                        track={catalogItemToTrack(item)}
+                        onOpenChange={(next) =>
+                          setOpenMenuKey((prev) =>
+                            next ? rowKey : prev === rowKey ? null : prev,
+                          )
+                        }
+                        onActionComplete={() => {
                           setOpen(false);
+                          setActive(-1);
+                          setOpenMenuKey(null);
                         }}
-                        className="grid size-7 place-items-center rounded-full text-[var(--systemSecondary)] hover:bg-white/20 group-data-active/option:text-white"
-                      >
-                        <ListStart size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        title={t('playerAddToQueue')}
-                        aria-label={`${t('playerAddToQueue')} ${item.title}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          queueEnd(catalogItemToTrack(item));
-                          setOpen(false);
-                        }}
-                        className="grid size-7 place-items-center rounded-full text-[var(--systemSecondary)] hover:bg-white/20 group-data-active/option:text-white"
-                      >
-                        <ListEnd size={14} />
-                      </button>
+                        triggerClassName={`grid size-7 place-items-center rounded-full transition-colors hover:bg-white/20 ${
+                          isMenuOpen
+                            ? 'bg-white/20 text-white'
+                            : 'text-[var(--systemSecondary)] group-data-active/option:text-white'
+                        }`}
+                      />
                     </div>
                   )}
                 </li>
