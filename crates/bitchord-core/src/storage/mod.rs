@@ -1,16 +1,19 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::Utc;
+use chrono::{Datelike, Local, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    AddonCapabilityFlags, AddonConfig, AddonResolutionMode, DiscordRpcSettings, LyricDocument,
-    LyricSyncType, StoredAuthSession,
+    AddonCapabilityFlags, AddonConfig, AddonResolutionMode, BackupAddonRecord,
+    BackupAppSettingRecord, BackupImportSummary, BackupPayload, BackupPlaylistRecord,
+    BackupPlaylistTrackRecord, DiscordRpcSettings, LyricDocument, LyricSyncType,
+    PlaybackHistoryEntry, ReplayAlbumStat, ReplayArtistStat, ReplaySongStat, ReplayStats,
+    StoredAuthSession, BACKUP_FORMAT_VERSION,
 };
 
-const CURRENT_SCHEMA_VERSION: i32 = 3;
+const CURRENT_SCHEMA_VERSION: i32 = 4;
 pub const SETTING_ADDON_RESOLUTION_MODE: &str = "addon_resolution_mode";
 pub const SETTING_DISCORD_RPC_ENABLED: &str = "discord_rpc_enabled";
 pub const SETTING_DISCORD_SHOW_LOSSLESS_BADGE: &str = "discord_show_lossless_badge";
@@ -189,7 +192,7 @@ impl Database {
                 "#,
             )?;
         }
-        if version < CURRENT_SCHEMA_VERSION {
+        if version < 3 {
             // Safe v2 -> v3 migration preserving existing single-account sessions while
             // upgrading auth_sessions to support multiple accounts per provider.
             conn.execute_batch(
@@ -236,6 +239,22 @@ impl Database {
                 PRAGMA user_version = 3;
                 "#,
             )?;
+        }
+        if version < CURRENT_SCHEMA_VERSION {
+            // Safe v3 -> v4 migration adding `duration_listened_ms` to `playback_history`
+            // for accurate local Replay statistics.
+            let has_duration_listened: bool = conn
+                .prepare("PRAGMA table_info(playback_history)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .any(|col| col == "duration_listened_ms");
+
+            if !has_duration_listened {
+                conn.execute_batch(
+                    "ALTER TABLE playback_history ADD COLUMN duration_listened_ms INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            conn.execute_batch("PRAGMA user_version = 4;")?;
         }
         Ok(())
     }
@@ -813,6 +832,526 @@ impl Database {
         )?;
         Ok(deleted > 0)
     }
+
+    /// Inserts a playback history entry and returns the assigned SQLite row ID.
+    pub fn record_playback_history(&self, entry: &PlaybackHistoryEntry) -> CoreResult<i64> {
+        let played_at = if entry.played_at > 0 {
+            entry.played_at
+        } else {
+            Utc::now().timestamp()
+        };
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO playback_history (
+                video_id, title, artist, album, duration_ms,
+                thumbnail_url, source_name, played_at, duration_listened_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "#,
+            params![
+                entry.video_id,
+                entry.title,
+                entry.artist,
+                entry.album,
+                entry.duration_ms.map(|v| v as i64),
+                entry.thumbnail_url,
+                entry.source_name,
+                played_at,
+                entry.duration_listened_ms as i64,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Updates `duration_listened_ms` for an existing `playback_history` row.
+    pub fn update_playback_history_duration(
+        &self,
+        id: i64,
+        duration_listened_ms: u64,
+    ) -> CoreResult<bool> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE playback_history SET duration_listened_ms = ?1 WHERE id = ?2",
+            params![duration_listened_ms as i64, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Computes local Replay statistics for `year` (defaults to current local system year via
+    /// `chrono::Local::now()`), marking `is_december_season` when the system month is December.
+    pub fn get_replay_stats(&self, year: Option<i32>) -> CoreResult<ReplayStats> {
+        let now_local = Local::now();
+        let target_year = year.unwrap_or_else(|| now_local.year());
+        let is_december_season = now_local.month() == 12;
+
+        let start_ts = Local
+            .with_ymd_and_hms(target_year, 1, 1, 0, 0, 0)
+            .earliest()
+            .map(|dt| dt.timestamp())
+            .unwrap_or_else(|| {
+                Utc.with_ymd_and_hms(target_year, 1, 1, 0, 0, 0)
+                    .single()
+                    .map(|dt| dt.timestamp())
+                    .unwrap_or(0)
+            });
+        let end_ts = Local
+            .with_ymd_and_hms(target_year + 1, 1, 1, 0, 0, 0)
+            .earliest()
+            .map(|dt| dt.timestamp())
+            .unwrap_or_else(|| {
+                Utc.with_ymd_and_hms(target_year + 1, 1, 1, 0, 0, 0)
+                    .single()
+                    .map(|dt| dt.timestamp())
+                    .unwrap_or(i64::MAX)
+            });
+
+        let conn = self.conn.lock().expect("database mutex poisoned");
+
+        let (total_plays, total_duration_ms): (u64, u64) = conn.query_row(
+            r#"
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(
+                    CASE
+                        WHEN duration_listened_ms > 0 THEN duration_listened_ms
+                        ELSE COALESCE(duration_ms, 0)
+                    END
+                ), 0)
+            FROM playback_history
+            WHERE played_at >= ?1 AND played_at < ?2
+            "#,
+            params![start_ts, end_ts],
+            |row| {
+                let plays: i64 = row.get(0)?;
+                let ms: i64 = row.get(1)?;
+                Ok((plays.max(0) as u64, ms.max(0) as u64))
+            },
+        )?;
+
+        let mut artist_stmt = conn.prepare(
+            r#"
+            SELECT
+                trim(artist) AS artist_name,
+                COUNT(*) AS play_count,
+                COALESCE(SUM(
+                    CASE
+                        WHEN duration_listened_ms > 0 THEN duration_listened_ms
+                        ELSE COALESCE(duration_ms, 0)
+                    END
+                ), 0) AS total_ms,
+                (
+                    SELECT ph2.thumbnail_url
+                    FROM playback_history ph2
+                    WHERE trim(ph2.artist) = trim(playback_history.artist)
+                      AND ph2.played_at >= ?1 AND ph2.played_at < ?2
+                      AND ph2.thumbnail_url IS NOT NULL AND trim(ph2.thumbnail_url) != ''
+                    ORDER BY ph2.played_at DESC
+                    LIMIT 1
+                ) AS thumb
+            FROM playback_history
+            WHERE played_at >= ?1 AND played_at < ?2
+              AND trim(artist) != ''
+            GROUP BY trim(artist)
+            ORDER BY total_ms DESC, play_count DESC, artist_name ASC
+            LIMIT 10
+            "#,
+        )?;
+        let top_artists = artist_stmt
+            .query_map(params![start_ts, end_ts], |row| {
+                let total_ms = row.get::<_, i64>(2)?.max(0) as u64;
+                Ok(ReplayArtistStat {
+                    artist: row.get(0)?,
+                    play_count: row.get::<_, i64>(1)?.max(0) as u64,
+                    minutes_listened: total_ms / 60_000,
+                    total_duration_ms: total_ms,
+                    thumbnail_url: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut song_stmt = conn.prepare(
+            r#"
+            SELECT
+                video_id,
+                title,
+                artist,
+                album,
+                (
+                    SELECT ph2.thumbnail_url
+                    FROM playback_history ph2
+                    WHERE ph2.video_id = playback_history.video_id
+                      AND ph2.played_at >= ?1 AND ph2.played_at < ?2
+                      AND ph2.thumbnail_url IS NOT NULL AND trim(ph2.thumbnail_url) != ''
+                    ORDER BY ph2.played_at DESC
+                    LIMIT 1
+                ) AS thumb,
+                COUNT(*) AS play_count,
+                COALESCE(SUM(
+                    CASE
+                        WHEN duration_listened_ms > 0 THEN duration_listened_ms
+                        ELSE COALESCE(duration_ms, 0)
+                    END
+                ), 0) AS total_ms
+            FROM playback_history
+            WHERE played_at >= ?1 AND played_at < ?2
+            GROUP BY video_id
+            ORDER BY play_count DESC, total_ms DESC, title ASC
+            LIMIT 10
+            "#,
+        )?;
+        let top_songs = song_stmt
+            .query_map(params![start_ts, end_ts], |row| {
+                let total_ms = row.get::<_, i64>(6)?.max(0) as u64;
+                Ok(ReplaySongStat {
+                    video_id: row.get(0)?,
+                    title: row.get(1)?,
+                    artist: row.get(2)?,
+                    album: row.get(3)?,
+                    thumbnail_url: row.get(4)?,
+                    play_count: row.get::<_, i64>(5)?.max(0) as u64,
+                    minutes_listened: total_ms / 60_000,
+                    total_duration_ms: total_ms,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut album_stmt = conn.prepare(
+            r#"
+            SELECT
+                trim(album) AS album_name,
+                artist,
+                (
+                    SELECT ph2.thumbnail_url
+                    FROM playback_history ph2
+                    WHERE trim(ph2.album) = trim(playback_history.album)
+                      AND ph2.played_at >= ?1 AND ph2.played_at < ?2
+                      AND ph2.thumbnail_url IS NOT NULL AND trim(ph2.thumbnail_url) != ''
+                    ORDER BY ph2.played_at DESC
+                    LIMIT 1
+                ) AS thumb,
+                COUNT(*) AS play_count,
+                COALESCE(SUM(
+                    CASE
+                        WHEN duration_listened_ms > 0 THEN duration_listened_ms
+                        ELSE COALESCE(duration_ms, 0)
+                    END
+                ), 0) AS total_ms
+            FROM playback_history
+            WHERE played_at >= ?1 AND played_at < ?2
+              AND album IS NOT NULL AND trim(album) != ''
+            GROUP BY trim(album)
+            ORDER BY total_ms DESC, play_count DESC, album_name ASC
+            LIMIT 10
+            "#,
+        )?;
+        let top_albums = album_stmt
+            .query_map(params![start_ts, end_ts], |row| {
+                let total_ms = row.get::<_, i64>(4)?.max(0) as u64;
+                Ok(ReplayAlbumStat {
+                    album: row.get(0)?,
+                    artist: row.get(1)?,
+                    thumbnail_url: row.get(2)?,
+                    play_count: row.get::<_, i64>(3)?.max(0) as u64,
+                    minutes_listened: total_ms / 60_000,
+                    total_duration_ms: total_ms,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(ReplayStats {
+            year: target_year,
+            is_december_season,
+            has_history: total_plays > 0,
+            total_plays,
+            total_minutes_listened: total_duration_ms / 60_000,
+            total_duration_ms,
+            top_artists,
+            top_songs,
+            top_albums,
+        })
+    }
+
+    /// Exports `playback_history`, `playlists`, `playlist_tracks`, `addons`, and `app_settings`
+    /// inside a consistent read transaction into a single structured JSON string.
+    pub fn export_backup_json(&self) -> CoreResult<String> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let playback_history = {
+            let mut stmt = tx.prepare(
+                r#"
+                SELECT id, video_id, title, artist, album, duration_ms,
+                       thumbnail_url, source_name, played_at, duration_listened_ms
+                FROM playback_history
+                ORDER BY played_at ASC, id ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(PlaybackHistoryEntry {
+                    id: Some(row.get(0)?),
+                    video_id: row.get(1)?,
+                    title: row.get(2)?,
+                    artist: row.get(3)?,
+                    album: row.get(4)?,
+                    duration_ms: row.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
+                    thumbnail_url: row.get(6)?,
+                    source_name: row.get(7)?,
+                    played_at: row.get(8)?,
+                    duration_listened_ms: row.get::<_, i64>(9)?.max(0) as u64,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let playlists = {
+            let mut stmt = tx.prepare(
+                r#"
+                SELECT id, title, description, remote_browse_id, thumbnail_url, created_at, updated_at
+                FROM playlists
+                ORDER BY created_at ASC, id ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(BackupPlaylistRecord {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    description: row.get(2)?,
+                    remote_browse_id: row.get(3)?,
+                    thumbnail_url: row.get(4)?,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let playlist_tracks = {
+            let mut stmt = tx.prepare(
+                r#"
+                SELECT playlist_id, position, video_id, title, artist, album,
+                       duration_ms, thumbnail_url, added_at
+                FROM playlist_tracks
+                ORDER BY playlist_id ASC, position ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(BackupPlaylistTrackRecord {
+                    playlist_id: row.get(0)?,
+                    position: row.get(1)?,
+                    video_id: row.get(2)?,
+                    title: row.get(3)?,
+                    artist: row.get(4)?,
+                    album: row.get(5)?,
+                    duration_ms: row.get(6)?,
+                    thumbnail_url: row.get(7)?,
+                    added_at: row.get(8)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let addons = {
+            let mut stmt = tx.prepare(
+                r#"
+                SELECT id, name, base_url, version, description, enabled, priority,
+                       allow_downloads, check_valid_lossless, bitchord_auth,
+                       quality_options_json, picked_quality, created_at, updated_at
+                FROM addons
+                ORDER BY priority ASC, created_at ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(BackupAddonRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    base_url: row.get(2)?,
+                    version: row.get(3)?,
+                    description: row.get(4)?,
+                    enabled: row.get::<_, i64>(5)? != 0,
+                    priority: row.get(6)?,
+                    allow_downloads: row.get::<_, i64>(7)? != 0,
+                    check_valid_lossless: row.get::<_, i64>(8)? != 0,
+                    bitchord_auth: row.get::<_, i64>(9)? != 0,
+                    quality_options_json: row.get(10)?,
+                    picked_quality: row.get(11)?,
+                    created_at: row.get(12)?,
+                    updated_at: row.get(13)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let app_settings = {
+            let mut stmt = tx.prepare(
+                r#"
+                SELECT key, value_json, updated_at
+                FROM app_settings
+                ORDER BY key ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(BackupAppSettingRecord {
+                    key: row.get(0)?,
+                    value_json: row.get(1)?,
+                    updated_at: row.get(2)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        tx.commit()?;
+
+        let payload = BackupPayload {
+            version: BACKUP_FORMAT_VERSION,
+            exported_at: Utc::now().timestamp(),
+            app: "BitChord Desktop".to_string(),
+            playback_history,
+            playlists,
+            playlist_tracks,
+            addons,
+            app_settings,
+        };
+
+        serde_json::to_string_pretty(&payload).map_err(|e| {
+            CoreError::InvalidInput(format!("Failed to serialize backup JSON: {e}"))
+        })
+    }
+
+    /// Atomically restores `playback_history`, `playlists`, `playlist_tracks`, `addons`, and
+    /// `app_settings` from a structured JSON backup using a single SQLite transaction.
+    /// Existing authentication sessions (`auth_sessions`) are preserved untouched.
+    pub fn import_backup_json(&self, json_str: &str) -> CoreResult<BackupImportSummary> {
+        let payload: BackupPayload = serde_json::from_str(json_str).map_err(|e| {
+            CoreError::InvalidInput(format!("Invalid backup JSON format: {e}"))
+        })?;
+
+        if payload.version == 0 || payload.version > BACKUP_FORMAT_VERSION {
+            return Err(CoreError::InvalidInput(format!(
+                "Unsupported backup format version: {} (expected 1..={})",
+                payload.version, BACKUP_FORMAT_VERSION
+            )));
+        }
+
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+
+        tx.execute("DELETE FROM playlist_tracks", [])?;
+        tx.execute("DELETE FROM playlists", [])?;
+        tx.execute("DELETE FROM playback_history", [])?;
+        tx.execute("DELETE FROM addons", [])?;
+        tx.execute("DELETE FROM app_settings", [])?;
+
+        for pl in &payload.playlists {
+            tx.execute(
+                r#"
+                INSERT INTO playlists (
+                    id, title, description, remote_browse_id, thumbnail_url, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "#,
+                params![
+                    pl.id,
+                    pl.title,
+                    pl.description,
+                    pl.remote_browse_id,
+                    pl.thumbnail_url,
+                    pl.created_at,
+                    pl.updated_at,
+                ],
+            )?;
+        }
+
+        for pt in &payload.playlist_tracks {
+            tx.execute(
+                r#"
+                INSERT INTO playlist_tracks (
+                    playlist_id, position, video_id, title, artist, album,
+                    duration_ms, thumbnail_url, added_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "#,
+                params![
+                    pt.playlist_id,
+                    pt.position,
+                    pt.video_id,
+                    pt.title,
+                    pt.artist,
+                    pt.album,
+                    pt.duration_ms,
+                    pt.thumbnail_url,
+                    pt.added_at,
+                ],
+            )?;
+        }
+
+        for item in &payload.playback_history {
+            tx.execute(
+                r#"
+                INSERT INTO playback_history (
+                    video_id, title, artist, album, duration_ms,
+                    thumbnail_url, source_name, played_at, duration_listened_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "#,
+                params![
+                    item.video_id,
+                    item.title,
+                    item.artist,
+                    item.album,
+                    item.duration_ms.map(|v| v as i64),
+                    item.thumbnail_url,
+                    item.source_name,
+                    item.played_at,
+                    item.duration_listened_ms as i64,
+                ],
+            )?;
+        }
+
+        for addon in &payload.addons {
+            tx.execute(
+                r#"
+                INSERT INTO addons (
+                    id, name, base_url, version, description, enabled, priority,
+                    allow_downloads, check_valid_lossless, bitchord_auth,
+                    quality_options_json, picked_quality, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                "#,
+                params![
+                    addon.id,
+                    addon.name,
+                    addon.base_url,
+                    addon.version,
+                    addon.description,
+                    i64::from(addon.enabled),
+                    addon.priority,
+                    i64::from(addon.allow_downloads),
+                    i64::from(addon.check_valid_lossless),
+                    i64::from(addon.bitchord_auth),
+                    addon.quality_options_json,
+                    addon.picked_quality,
+                    addon.created_at,
+                    addon.updated_at,
+                ],
+            )?;
+        }
+
+        for setting in &payload.app_settings {
+            tx.execute(
+                r#"
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?1, ?2, ?3)
+                "#,
+                params![setting.key, setting.value_json, setting.updated_at],
+            )?;
+        }
+
+        tx.commit()?;
+
+        Ok(BackupImportSummary {
+            playback_history_count: payload.playback_history.len(),
+            playlists_count: payload.playlists.len(),
+            playlist_tracks_count: payload.playlist_tracks.len(),
+            addons_count: payload.addons.len(),
+            app_settings_count: payload.app_settings.len(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1050,5 +1589,188 @@ mod tests {
             saved_reset.effective_client_id(),
             crate::models::DEFAULT_DISCORD_CLIENT_ID
         );
+    }
+
+    #[test]
+    fn test_replay_stats_aggregation_and_year_filter() {
+        let db = Database::open_in_memory().unwrap();
+        let current_year = Local::now().year();
+        let expected_december = Local::now().month() == 12;
+
+        let ts_this_year = Local
+            .with_ymd_and_hms(current_year, 6, 15, 12, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let ts_prev_year = Local
+            .with_ymd_and_hms(current_year - 1, 6, 15, 12, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+
+        let id1 = db
+            .record_playback_history(&PlaybackHistoryEntry {
+                id: None,
+                video_id: "vid1".to_string(),
+                title: "Starboy".to_string(),
+                artist: "The Weeknd".to_string(),
+                album: Some("Starboy".to_string()),
+                duration_ms: Some(230_000),
+                thumbnail_url: Some("https://img.example/starboy.jpg".to_string()),
+                source_name: Some("YouTube Music".to_string()),
+                played_at: ts_this_year,
+                duration_listened_ms: 180_000,
+            })
+            .unwrap();
+        // Update listened duration to 240_000ms (4 min)
+        assert!(db.update_playback_history_duration(id1, 240_000).unwrap());
+
+        db.record_playback_history(&PlaybackHistoryEntry {
+            id: None,
+            video_id: "vid1".to_string(),
+            title: "Starboy".to_string(),
+            artist: "The Weeknd".to_string(),
+            album: Some("Starboy".to_string()),
+            duration_ms: Some(230_000),
+            thumbnail_url: Some("https://img.example/starboy.jpg".to_string()),
+            source_name: Some("YouTube Music".to_string()),
+            played_at: ts_this_year + 300,
+            duration_listened_ms: 120_000, // 2 min
+        })
+        .unwrap();
+
+        db.record_playback_history(&PlaybackHistoryEntry {
+            id: None,
+            video_id: "vid2".to_string(),
+            title: "Midnight City".to_string(),
+            artist: "M83".to_string(),
+            album: Some("Hurry Up, We're Dreaming".to_string()),
+            duration_ms: Some(244_000),
+            thumbnail_url: Some("https://img.example/m83.jpg".to_string()),
+            source_name: Some("FLAC".to_string()),
+            played_at: ts_this_year + 600,
+            duration_listened_ms: 180_000, // 3 min
+        })
+        .unwrap();
+
+        // Previous year entry should not leak into current year stats
+        db.record_playback_history(&PlaybackHistoryEntry {
+            id: None,
+            video_id: "vid_old".to_string(),
+            title: "Old Song".to_string(),
+            artist: "Legacy Artist".to_string(),
+            album: Some("Old Album".to_string()),
+            duration_ms: Some(300_000),
+            thumbnail_url: None,
+            source_name: None,
+            played_at: ts_prev_year,
+            duration_listened_ms: 300_000,
+        })
+        .unwrap();
+
+        let stats = db.get_replay_stats(None).unwrap();
+        assert_eq!(stats.year, current_year);
+        assert_eq!(stats.is_december_season, expected_december);
+        assert!(stats.has_history);
+        assert_eq!(stats.total_plays, 3);
+        assert_eq!(stats.total_duration_ms, 540_000);
+        assert_eq!(stats.total_minutes_listened, 9);
+        assert_eq!(stats.top_artists.len(), 2);
+        assert_eq!(stats.top_artists[0].artist, "The Weeknd");
+        assert_eq!(stats.top_artists[0].play_count, 2);
+        assert_eq!(stats.top_artists[0].minutes_listened, 6);
+        assert_eq!(stats.top_songs[0].video_id, "vid1");
+        assert_eq!(stats.top_songs[0].play_count, 2);
+        assert_eq!(stats.top_albums[0].album, "Starboy");
+        assert_eq!(stats.top_albums[0].minutes_listened, 6);
+
+        let prev_stats = db.get_replay_stats(Some(current_year - 1)).unwrap();
+        assert_eq!(prev_stats.year, current_year - 1);
+        assert_eq!(prev_stats.total_plays, 1);
+        assert_eq!(prev_stats.total_minutes_listened, 5);
+    }
+
+    #[test]
+    fn test_backup_export_import_roundtrip_and_atomic_rollback() {
+        let src = Database::open_in_memory().unwrap();
+        src.upsert_addon(&sample_addon("com.test.flac", "https://flac.example.com", 0))
+            .unwrap();
+        src.set_addon_resolution_mode(AddonResolutionMode::ManualOnDemand)
+            .unwrap();
+        src.record_playback_history(&PlaybackHistoryEntry {
+            id: None,
+            video_id: "vid42".to_string(),
+            title: "Digital Love".to_string(),
+            artist: "Daft Punk".to_string(),
+            album: Some("Discovery".to_string()),
+            duration_ms: Some(298_000),
+            thumbnail_url: Some("https://img.example/discovery.jpg".to_string()),
+            source_name: Some("Lossless".to_string()),
+            played_at: Utc::now().timestamp(),
+            duration_listened_ms: 240_000,
+        })
+        .unwrap();
+
+        {
+            let conn = src.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO playlists (id, title, description, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params!["pl1", "Favorites", "Local playlist", 1_700_000_000i64, 1_700_000_000i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO playlist_tracks (playlist_id, position, video_id, title, artist, album, duration_ms, thumbnail_url, added_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params!["pl1", 0i64, "vid42", "Digital Love", "Daft Punk", "Discovery", 298_000i64, "https://img.example/discovery.jpg", 1_700_000_000i64],
+            )
+            .unwrap();
+        }
+
+        let json = src.export_backup_json().unwrap();
+
+        // Restore into a fresh database
+        let dst = Database::open_in_memory().unwrap();
+        let summary = dst.import_backup_json(&json).unwrap();
+        assert_eq!(summary.playback_history_count, 1);
+        assert_eq!(summary.playlists_count, 1);
+        assert_eq!(summary.playlist_tracks_count, 1);
+        assert_eq!(summary.addons_count, 1);
+        assert_eq!(summary.app_settings_count, 1);
+
+        assert_eq!(
+            dst.get_addon_resolution_mode().unwrap(),
+            AddonResolutionMode::ManualOnDemand
+        );
+        assert_eq!(dst.list_addons().unwrap().len(), 1);
+        assert_eq!(dst.get_replay_stats(None).unwrap().total_plays, 1);
+
+        // Invalid JSON must fail without modifying existing data
+        assert!(dst.import_backup_json("{not valid json").is_err());
+        assert_eq!(dst.get_replay_stats(None).unwrap().total_plays, 1);
+
+        // Broken foreign key in playlist_tracks must roll back transaction atomically
+        let broken_fk = r#"{
+            "version": 1,
+            "exportedAt": 1700000000,
+            "app": "BitChord Desktop",
+            "playbackHistory": [],
+            "playlists": [],
+            "playlistTracks": [{
+                "playlistId": "nonexistent_pl",
+                "position": 0,
+                "videoId": "v1",
+                "title": "Orphan",
+                "artist": "Nobody",
+                "album": null,
+                "durationMs": 120000,
+                "thumbnailUrl": null,
+                "addedAt": 1700000000
+            }],
+            "addons": [],
+            "appSettings": []
+        }"#;
+        assert!(dst.import_backup_json(broken_fk).is_err());
+        // Original restored data must remain intact after rollback
+        assert_eq!(dst.get_replay_stats(None).unwrap().total_plays, 1);
+        assert_eq!(dst.list_addons().unwrap().len(), 1);
     }
 }

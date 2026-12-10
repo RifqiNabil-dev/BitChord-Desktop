@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
+  Database,
+  Download,
   Gamepad2,
   Loader2,
   LogIn,
@@ -13,6 +15,7 @@ import {
   Sliders,
   Sparkles,
   Sun,
+  Upload,
   User,
   UserPlus,
 } from 'lucide-react';
@@ -21,6 +24,9 @@ import {
   useAppInfoQuery,
   useDiscordRpcSettingsQuery,
   useDiscordRpcStatusQuery,
+  useExportBackupMutation,
+  useImportBackupMutation,
+  useReplayStatsQuery,
   useSetAddonResolutionModeMutation,
   useUpdateDiscordRpcSettingsMutation,
   useYouTubeAccountsQuery,
@@ -69,6 +75,7 @@ export function SettingsView() {
   const theme = usePlayerStore((s) => s.theme);
   const setTheme = usePlayerStore((s) => s.setTheme);
   const setAddonModalOpen = usePlayerStore((s) => s.setAddonModalOpen);
+  const setReplayModalOpen = usePlayerStore((s) => s.setReplayModalOpen);
   const { data: appInfo } = useAppInfoQuery();
   const { data: authStatus } = useYouTubeAuthQuery();
   const { data: accounts = [] } = useYouTubeAccountsQuery();
@@ -78,6 +85,14 @@ export function SettingsView() {
   const { data: discordSettings } = useDiscordRpcSettingsQuery();
   const { data: discordStatus = 'disconnected' } = useDiscordRpcStatusQuery();
   const updateDiscordMutation = useUpdateDiscordRpcSettingsMutation();
+  const currentYear = new Date().getFullYear();
+  const { data: replayStats } = useReplayStatsQuery(currentYear, true);
+  const exportBackupMutation = useExportBackupMutation();
+  const importBackupMutation = useImportBackupMutation();
+  const importFileInputRef = useRef<HTMLInputElement>(null);
+  const [backupNotice, setBackupNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(
+    null,
+  );
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [clientIdDraft, setClientIdDraft] = useState('');
   const signedIn = Boolean(authStatus?.signedIn);
@@ -98,6 +113,53 @@ export function SettingsView() {
       ...effectiveDiscordSettings,
       ...patch,
     });
+  };
+
+  const handleExportBackup = async () => {
+    setBackupNotice(null);
+    try {
+      const jsonStr = await exportBackupMutation.mutateAsync();
+      const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `bitchord-backup-${dateStamp}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setBackupNotice({
+        kind: 'success',
+        text: `Backup exported as bitchord-backup-${dateStamp}.json.`,
+      });
+    } catch (err) {
+      setBackupNotice({
+        kind: 'error',
+        text: extractErrorMessage(err),
+      });
+    }
+  };
+
+  const handleImportFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setBackupNotice(null);
+    try {
+      const text = await file.text();
+      const summary = await importBackupMutation.mutateAsync(text);
+      setBackupNotice({
+        kind: 'success',
+        text: `Restored ${summary.playbackHistoryCount} history entries, ${summary.playlistsCount} playlists, ${summary.addonsCount} add-ons, and ${summary.appSettingsCount} settings.`,
+      });
+    } catch (err) {
+      setBackupNotice({
+        kind: 'error',
+        text: extractErrorMessage(err),
+      });
+    }
   };
 
   const trimmedDraft = clientIdDraft.trim();
@@ -648,6 +710,104 @@ export function SettingsView() {
                 WEB_REMIX {appInfo?.innertubeClientVersion ?? '1.20250101.01.00'}
               </div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Backup and Restore + Replay */}
+      <section className="space-y-3">
+        <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+          Backup and Restore
+        </div>
+        <div className="divide-y divide-[var(--labelDivider)] rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]">
+          {/* Replay Progress Entry */}
+          <div className="flex flex-col justify-between gap-3 p-5 sm:flex-row sm:items-center">
+            <div className="flex items-start gap-3">
+              <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+              <div>
+                <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                  Replay {replayStats?.year ?? currentYear}
+                </div>
+                <p className="tabular-nums mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                  {replayStats?.hasHistory
+                    ? `${replayStats.totalMinutesListened.toLocaleString()} minutes listened · ${replayStats.totalPlays.toLocaleString()} plays recorded this year.`
+                    : 'View your local listening progress for the current year anytime.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReplayModalOpen(true)}
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--keyColor)]/15 px-4 py-1.5 text-[12px] font-semibold text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>Open Replay</span>
+            </button>
+          </div>
+
+          {/* Export / Import JSON Backup */}
+          <div className="space-y-3.5 p-5">
+            <div className="flex items-start gap-3">
+              <Database className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+              <div>
+                <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                  Local Data Backup (JSON)
+                </div>
+                <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                  Export or restore your playback history, local playlists, installed add-ons, and
+                  app settings in a single JSON file.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
+              <button
+                type="button"
+                onClick={handleExportBackup}
+                disabled={exportBackupMutation.isPending || importBackupMutation.isPending}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--button-pill-bg)] px-4 py-2 text-[12px] font-semibold text-[var(--button-pill-color)] transition-transform active:scale-95 disabled:opacity-50"
+              >
+                {exportBackupMutation.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                <span>Export data (JSON)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => importFileInputRef.current?.click()}
+                disabled={exportBackupMutation.isPending || importBackupMutation.isPending}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--labelDivider)] bg-transparent px-4 py-2 text-[12px] font-semibold text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 disabled:opacity-50"
+              >
+                {importBackupMutation.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Upload className="h-3.5 w-3.5" />
+                )}
+                <span>Import data (JSON)</span>
+              </button>
+
+              <input
+                ref={importFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleImportFileSelected}
+                aria-label="Import backup JSON file"
+                className="hidden"
+              />
+            </div>
+
+            {backupNotice && (
+              <p
+                className={`text-[12px] ${
+                  backupNotice.kind === 'error' ? 'text-[#ff6961]' : 'text-[#30d158]'
+                }`}
+              >
+                {backupNotice.text}
+              </p>
+            )}
           </div>
         </div>
       </section>

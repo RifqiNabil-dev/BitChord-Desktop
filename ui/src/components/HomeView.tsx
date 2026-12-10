@@ -1,6 +1,6 @@
-import { RefreshCw, Search } from 'lucide-react';
+import { ChevronRight, RefreshCw, Search, Sparkles } from 'lucide-react';
 import { CatalogShelfView } from '@/components/CatalogShelfView';
-import { useHomeFeedQuery } from '@/hooks/useMusicQueries';
+import { useHomeFeedQuery, useReplayStatsQuery } from '@/hooks/useMusicQueries';
 import type { CatalogItem, CatalogShelf, HomeShelf, Track } from '@/lib/tauri';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
@@ -54,6 +54,13 @@ export function HomeView() {
   const { data, isLoading, isError, error, refetch, isFetching } = useHomeFeedQuery();
   const recentTracks = usePlayerStore((s) => s.recentTracks);
   const setActiveSection = usePlayerStore((s) => s.setActiveSection);
+  const setReplayModalOpen = usePlayerStore((s) => s.setReplayModalOpen);
+
+  const now = new Date();
+  const isDecember = now.getMonth() === 11;
+  const currentYear = now.getFullYear();
+  const { data: replayStats } = useReplayStatsQuery(currentYear, isDecember);
+  const showReplayBanner = isDecember && Boolean(replayStats?.hasHistory);
 
   const shelves = (data?.shelves ?? [])
     .map(toCatalogShelf)
@@ -80,6 +87,52 @@ export function HomeView() {
           <span>Refresh</span>
         </button>
       </div>
+
+      {/* Automatic December Replay Banner Card */}
+      {showReplayBanner && replayStats && (
+        <div className="mx-[var(--body-gutter)] mt-5">
+          <button
+            type="button"
+            onClick={() => setReplayModalOpen(true)}
+            className="group relative flex w-full items-center justify-between gap-4 overflow-hidden rounded-[18px] border border-white/15 bg-[var(--systemQuinary)] px-6 py-5 text-left transition-transform duration-200 hover:scale-[1.005] active:scale-[0.995]"
+          >
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 opacity-60 transition-opacity duration-300 group-hover:opacity-80"
+              style={{
+                background:
+                  'radial-gradient(ellipse 65% 120% at 8% 50%, color-mix(in srgb, var(--keyColor) 45%, transparent), transparent 72%), radial-gradient(ellipse 55% 110% at 92% 20%, rgba(255, 118, 145, 0.25), transparent 70%)',
+              }}
+            />
+            <div className="relative flex min-w-0 items-center gap-4">
+              <div className="flex size-12 shrink-0 items-center justify-center rounded-[14px] bg-[var(--keyColor)]/25 text-[var(--keyColor)] shadow-inner backdrop-blur-md">
+                <Sparkles className="h-6 w-6" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--keyColor)] uppercase">
+                  Your Year in Music
+                </div>
+                <div className="mt-0.5 text-[22px] leading-[26px] font-bold tracking-[-0.02em] text-[var(--systemPrimary)]">
+                  Replay {replayStats.year}
+                </div>
+                <p className="tabular-nums mt-0.5 truncate text-[13px] text-[var(--systemSecondary)]">
+                  {replayStats.totalMinutesListened > 0
+                    ? `${replayStats.totalMinutesListened.toLocaleString()} minutes listened`
+                    : 'Listening stats ready'}{' '}
+                  · {replayStats.totalPlays.toLocaleString()}{' '}
+                  {replayStats.totalPlays === 1 ? 'play' : 'plays'}
+                  {replayStats.topArtists[0] ? ` · Top artist: ${replayStats.topArtists[0].artist}` : ''}
+                </p>
+              </div>
+            </div>
+
+            <div className="relative inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--button-pill-bg)] px-4 py-2 text-[12.5px] font-semibold text-[var(--button-pill-color)] shadow-sm">
+              <span>View Replay</span>
+              <ChevronRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
+            </div>
+          </button>
+        </div>
+      )}
 
       {recentTracks.length > 0 && (
         <CatalogShelfView

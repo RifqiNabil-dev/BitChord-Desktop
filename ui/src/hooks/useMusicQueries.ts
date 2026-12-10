@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 import {
+  exportBackupData,
   fetchLyrics,
   getAddonResolutionMode,
   getAlbumDetail,
@@ -16,9 +17,11 @@ import {
   getLikedSongs,
   getMoodsAndGenres,
   getPlaylistTracks,
+  getReplayStats,
   getSearchSuggestions,
   getUserPlaylists,
   getYouTubeAuthStatus,
+  importBackupData,
   installAddon,
   listAddons,
   listYouTubeAccounts,
@@ -404,6 +407,36 @@ export function useUpdateDiscordRpcSettingsMutation() {
       } else {
         qc.invalidateQueries({ queryKey: ['discord-rpc-status'] });
       }
+    },
+  });
+}
+
+export function useReplayStatsQuery(year?: number | null, enabled = true) {
+  return useQuery({
+    queryKey: ['replay-stats', year ?? 'current'],
+    queryFn: () => getReplayStats(year),
+    enabled,
+    staleTime: 30_000,
+  });
+}
+
+export function useExportBackupMutation() {
+  return useMutation({
+    mutationFn: () => exportBackupData(),
+  });
+}
+
+export function useImportBackupMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (jsonStr: string) => importBackupData(jsonStr),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['replay-stats'] });
+      qc.invalidateQueries({ queryKey: ['addons'] });
+      qc.invalidateQueries({ queryKey: ['app-info'] });
+      qc.invalidateQueries({ queryKey: ['addon-resolution-mode'] });
+      qc.invalidateQueries({ queryKey: ['discord-rpc-settings'] });
+      qc.invalidateQueries({ queryKey: ['discord-rpc-status'] });
     },
   });
 }

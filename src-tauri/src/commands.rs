@@ -11,9 +11,9 @@ use bitchord_core::innertube::{
 };
 use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
-    AddonConfig, AddonResolutionMode, AudioFormatInfo, DiscordRpcSettings, DiscordRpcStatus,
-    LyricDocument, PaletteColors, PlaybackState, QueueTimeline, RepeatMode, Track,
-    YouTubeAccountSummary, YouTubeAuthStatus,
+    AddonConfig, AddonResolutionMode, AudioFormatInfo, BackupImportSummary, DiscordRpcSettings,
+    DiscordRpcStatus, LyricDocument, PaletteColors, PlaybackState, QueueTimeline, RepeatMode,
+    ReplayStats, Track, YouTubeAccountSummary, YouTubeAuthStatus,
 };
 use bitchord_core::CORE_VERSION;
 
@@ -692,4 +692,28 @@ pub fn update_discord_rpc_settings(
 #[tauri::command]
 pub fn get_discord_rpc_status(state: State<'_, AppState>) -> DiscordRpcStatus {
     state.engine.get_discord_rpc_status()
+}
+
+#[tauri::command]
+pub fn get_replay_stats(
+    state: State<'_, AppState>,
+    year: Option<i32>,
+) -> Result<ReplayStats, IpcError> {
+    state.engine.get_replay_stats(year).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn export_backup_data(state: State<'_, AppState>) -> Result<String, IpcError> {
+    state.engine.export_backup_json().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn import_backup_data(
+    state: State<'_, AppState>,
+    json_str: String,
+) -> Result<BackupImportSummary, IpcError> {
+    state
+        .engine
+        .import_backup_json(&json_str)
+        .map_err(Into::into)
 }

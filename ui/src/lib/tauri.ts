@@ -182,6 +182,54 @@ export interface DiscordRpcSettings {
 
 export type DiscordRpcStatus = 'connected' | 'disconnected' | 'disabled';
 
+export interface ReplayArtistStat {
+  artist: string;
+  playCount: number;
+  minutesListened: number;
+  totalDurationMs: number;
+  thumbnailUrl: string | null;
+}
+
+export interface ReplaySongStat {
+  videoId: string;
+  title: string;
+  artist: string;
+  album: string | null;
+  thumbnailUrl: string | null;
+  playCount: number;
+  minutesListened: number;
+  totalDurationMs: number;
+}
+
+export interface ReplayAlbumStat {
+  album: string;
+  artist: string;
+  thumbnailUrl: string | null;
+  playCount: number;
+  minutesListened: number;
+  totalDurationMs: number;
+}
+
+export interface ReplayStats {
+  year: number;
+  isDecemberSeason: boolean;
+  hasHistory: boolean;
+  totalPlays: number;
+  totalMinutesListened: number;
+  totalDurationMs: number;
+  topArtists: ReplayArtistStat[];
+  topSongs: ReplaySongStat[];
+  topAlbums: ReplayAlbumStat[];
+}
+
+export interface BackupImportSummary {
+  playbackHistoryCount: number;
+  playlistsCount: number;
+  playlistTracksCount: number;
+  addonsCount: number;
+  appSettingsCount: number;
+}
+
 export interface AddonCapabilityFlags {
   allowDownloads: boolean;
   checkValidLossless: boolean;
@@ -798,6 +846,64 @@ export async function getDiscordRpcStatus(): Promise<DiscordRpcStatus> {
     return previewDiscordSettings.enabled ? 'disconnected' : 'disabled';
   }
   return invoke<DiscordRpcStatus>('get_discord_rpc_status');
+}
+
+export async function getReplayStats(year?: number | null): Promise<ReplayStats> {
+  if (!isTauriRuntime()) {
+    const now = new Date();
+    return {
+      year: year ?? now.getFullYear(),
+      isDecemberSeason: now.getMonth() === 11,
+      hasHistory: false,
+      totalPlays: 0,
+      totalMinutesListened: 0,
+      totalDurationMs: 0,
+      topArtists: [],
+      topSongs: [],
+      topAlbums: [],
+    };
+  }
+  return invoke<ReplayStats>('get_replay_stats', { year: year ?? null });
+}
+
+export async function exportBackupData(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return JSON.stringify(
+      {
+        version: 1,
+        exportedAt: Math.floor(Date.now() / 1000),
+        app: 'BitChord Desktop',
+        playbackHistory: [],
+        playlists: [],
+        playlistTracks: [],
+        addons: [],
+        appSettings: [],
+      },
+      null,
+      2,
+    );
+  }
+  return invoke<string>('export_backup_data');
+}
+
+export async function importBackupData(jsonStr: string): Promise<BackupImportSummary> {
+  if (!isTauriRuntime()) {
+    const parsed = JSON.parse(jsonStr) as {
+      playbackHistory?: unknown[];
+      playlists?: unknown[];
+      playlistTracks?: unknown[];
+      addons?: unknown[];
+      appSettings?: unknown[];
+    };
+    return {
+      playbackHistoryCount: parsed.playbackHistory?.length ?? 0,
+      playlistsCount: parsed.playlists?.length ?? 0,
+      playlistTracksCount: parsed.playlistTracks?.length ?? 0,
+      addonsCount: parsed.addons?.length ?? 0,
+      appSettingsCount: parsed.appSettings?.length ?? 0,
+    };
+  }
+  return invoke<BackupImportSummary>('import_backup_data', { jsonStr });
 }
 
 /* ── Tauri Event Listeners ────────────────────────────────────────────────── */

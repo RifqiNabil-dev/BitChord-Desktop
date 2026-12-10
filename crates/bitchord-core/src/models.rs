@@ -867,3 +867,165 @@ pub enum DiscordRpcStatus {
     Disconnected,
     Disabled,
 }
+
+/// Minimum continuous/accumulated listening time (15 seconds) required before a track play
+/// is automatically recorded into `playback_history`.
+pub const MIN_HISTORY_LISTEN_MS: u64 = 15_000;
+
+/// Current version of the structured JSON backup format.
+pub const BACKUP_FORMAT_VERSION: u32 = 1;
+
+/// Single persisted playback history entry in SQLite (`playback_history`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackHistoryEntry {
+    pub id: Option<i64>,
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub thumbnail_url: Option<String>,
+    pub source_name: Option<String>,
+    pub played_at: i64,
+    pub duration_listened_ms: u64,
+}
+
+/// Aggregated top-artist entry for yearly Replay statistics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayArtistStat {
+    pub artist: String,
+    pub play_count: u64,
+    pub minutes_listened: u64,
+    pub total_duration_ms: u64,
+    pub thumbnail_url: Option<String>,
+}
+
+/// Aggregated top-song entry for yearly Replay statistics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaySongStat {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub play_count: u64,
+    pub minutes_listened: u64,
+    pub total_duration_ms: u64,
+}
+
+/// Aggregated top-album entry for yearly Replay statistics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayAlbumStat {
+    pub album: String,
+    pub artist: String,
+    pub thumbnail_url: Option<String>,
+    pub play_count: u64,
+    pub minutes_listened: u64,
+    pub total_duration_ms: u64,
+}
+
+/// Local Replay statistics summary for a calendar year with real-time December season flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayStats {
+    pub year: i32,
+    pub is_december_season: bool,
+    pub has_history: bool,
+    pub total_plays: u64,
+    pub total_minutes_listened: u64,
+    pub total_duration_ms: u64,
+    pub top_artists: Vec<ReplayArtistStat>,
+    pub top_songs: Vec<ReplaySongStat>,
+    pub top_albums: Vec<ReplayAlbumStat>,
+}
+
+/// Playlist row included in a structured BitChord JSON backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPlaylistRecord {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub remote_browse_id: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Playlist track row included in a structured BitChord JSON backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPlaylistTrackRecord {
+    pub playlist_id: String,
+    pub position: i64,
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub thumbnail_url: Option<String>,
+    pub added_at: i64,
+}
+
+/// Add-on row included in a structured BitChord JSON backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupAddonRecord {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub version: String,
+    pub description: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub allow_downloads: bool,
+    pub check_valid_lossless: bool,
+    pub bitchord_auth: bool,
+    pub quality_options_json: String,
+    pub picked_quality: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// App setting key-value row included in a structured BitChord JSON backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupAppSettingRecord {
+    pub key: String,
+    pub value_json: String,
+    pub updated_at: i64,
+}
+
+/// Unified JSON backup payload covering local history, playlists, add-ons, and settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPayload {
+    pub version: u32,
+    pub exported_at: i64,
+    pub app: String,
+    #[serde(default)]
+    pub playback_history: Vec<PlaybackHistoryEntry>,
+    #[serde(default)]
+    pub playlists: Vec<BackupPlaylistRecord>,
+    #[serde(default)]
+    pub playlist_tracks: Vec<BackupPlaylistTrackRecord>,
+    #[serde(default)]
+    pub addons: Vec<BackupAddonRecord>,
+    #[serde(default)]
+    pub app_settings: Vec<BackupAppSettingRecord>,
+}
+
+/// Summary returned after restoring a JSON backup into SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupImportSummary {
+    pub playback_history_count: usize,
+    pub playlists_count: usize,
+    pub playlist_tracks_count: usize,
+    pub addons_count: usize,
+    pub app_settings_count: usize,
+}

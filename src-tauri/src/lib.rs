@@ -409,6 +409,9 @@ pub fn run() {
             commands::get_discord_rpc_settings,
             commands::update_discord_rpc_settings,
             commands::get_discord_rpc_status,
+            commands::get_replay_stats,
+            commands::export_backup_data,
+            commands::import_backup_data,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BitChord Desktop");

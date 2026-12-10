@@ -1,6 +1,8 @@
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -11,14 +13,143 @@ use crate::error::{CoreError, CoreResult};
 use crate::innertube::{extract_sapisid, CatalogItem, InnerTubeAuth, InnerTubeClient};
 use crate::lyrics::{LyricsManager, LyricsQuery};
 use crate::models::{
-    AddonConfig, AddonResolutionMode, AudioFormatInfo, DiscordRpcSettings, DiscordRpcStatus,
-    LyricDocument, PaletteColors, PlaybackState, PlaybackStatus, QueueTier, QueueTimeline,
-    RepeatMode, StoredAuthSession, Track, YouTubeAccountSummary, YouTubeAuthStatus,
+    AddonConfig, AddonResolutionMode, AudioFormatInfo, BackupImportSummary, DiscordRpcSettings,
+    DiscordRpcStatus, LyricDocument, PaletteColors, PlaybackHistoryEntry, PlaybackState,
+    PlaybackStatus, QueueTier, QueueTimeline, RepeatMode, ReplayStats, StoredAuthSession, Track,
+    YouTubeAccountSummary, YouTubeAuthStatus, MIN_HISTORY_LISTEN_MS,
 };
 use crate::palette::extract_palette_from_url;
 use crate::storage::Database;
 
 const YOUTUBE_AUTH_PROVIDER: &str = "youtube_music";
+
+#[derive(Debug, Clone)]
+struct ActiveListenSession {
+    track: Track,
+    source_name: Option<String>,
+    accumulated_ms: u64,
+    playing_since: Option<Instant>,
+    started_at_unix: i64,
+    persisted_row_id: Option<i64>,
+}
+
+impl ActiveListenSession {
+    fn current_listened_ms(&self, now: Instant) -> u64 {
+        let live_ms = self
+            .playing_since
+            .map(|since| now.saturating_duration_since(since).as_millis() as u64)
+            .unwrap_or(0);
+        self.accumulated_ms.saturating_add(live_ms)
+    }
+
+    fn to_history_entry(&self, duration_listened_ms: u64) -> PlaybackHistoryEntry {
+        PlaybackHistoryEntry {
+            id: self.persisted_row_id,
+            video_id: self.track.video_id.clone(),
+            title: self.track.title.clone(),
+            artist: self.track.artist.clone(),
+            album: self.track.album_name.clone(),
+            duration_ms: self.track.duration_ms,
+            thumbnail_url: self.track.thumbnail_url.clone(),
+            source_name: self
+                .source_name
+                .clone()
+                .or_else(|| self.track.playback_source.clone()),
+            played_at: self.started_at_unix,
+            duration_listened_ms,
+        }
+    }
+}
+
+/// Tracks active track listening time and automatically persists plays >= 15 seconds
+/// into SQLite `playback_history`.
+#[derive(Debug, Default)]
+struct PlaybackHistoryTracker {
+    active: Option<ActiveListenSession>,
+}
+
+impl PlaybackHistoryTracker {
+    fn start_session(&mut self, db: &Database, track: Track, source_name: Option<String>) {
+        self.finalize_current(db);
+        if track.video_id.trim().is_empty() {
+            return;
+        }
+        self.active = Some(ActiveListenSession {
+            track,
+            source_name,
+            accumulated_ms: 0,
+            playing_since: Some(Instant::now()),
+            started_at_unix: Utc::now().timestamp(),
+            persisted_row_id: None,
+        });
+    }
+
+    fn pause(&mut self, db: &Database) {
+        let now = Instant::now();
+        if let Some(session) = self.active.as_mut() {
+            if let Some(since) = session.playing_since.take() {
+                session.accumulated_ms = session
+                    .accumulated_ms
+                    .saturating_add(now.saturating_duration_since(since).as_millis() as u64);
+            }
+            Self::persist_session(db, session, session.accumulated_ms, true);
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Some(session) = self.active.as_mut() {
+            if session.playing_since.is_none() {
+                session.playing_since = Some(Instant::now());
+            }
+        }
+    }
+
+    fn checkpoint_if_threshold_reached(&mut self, db: &Database, force_update: bool) {
+        let now = Instant::now();
+        if let Some(session) = self.active.as_mut() {
+            let total_ms = session.current_listened_ms(now);
+            if total_ms >= MIN_HISTORY_LISTEN_MS {
+                Self::persist_session(db, session, total_ms, force_update);
+            }
+        }
+    }
+
+    fn finalize_current(&mut self, db: &Database) {
+        let now = Instant::now();
+        if let Some(mut session) = self.active.take() {
+            let total_ms = session.current_listened_ms(now);
+            Self::persist_session(db, &mut session, total_ms, true);
+        }
+    }
+
+    fn persist_session(
+        db: &Database,
+        session: &mut ActiveListenSession,
+        total_ms: u64,
+        update_existing: bool,
+    ) {
+        if total_ms < MIN_HISTORY_LISTEN_MS {
+            return;
+        }
+        if let Some(row_id) = session.persisted_row_id {
+            if update_existing {
+                if let Err(err) = db.update_playback_history_duration(row_id, total_ms) {
+                    tracing::warn!(%err, row_id, "Failed to update playback_history listened duration");
+                }
+            }
+        } else {
+            let entry = session.to_history_entry(total_ms);
+            match db.record_playback_history(&entry) {
+                Ok(row_id) => {
+                    session.persisted_row_id = Some(row_id);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, video_id = %entry.video_id, "Failed to record playback_history entry");
+                }
+            }
+        }
+    }
+}
 
 /// Push events emitted by `PlayerEngine` for UI / SMTC / CLI subscribers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,7 +195,16 @@ pub struct PlayerEngine {
     pub lyrics: LyricsManager,
     pub discord: Arc<DiscordRpcManager>,
     pub queue: Arc<RwLock<QueueTimeline>>,
+    history_tracker: Arc<Mutex<PlaybackHistoryTracker>>,
     events: broadcast::Sender<EngineEvent>,
+}
+
+impl Drop for PlayerEngine {
+    fn drop(&mut self) {
+        if let Ok(mut tracker) = self.history_tracker.lock() {
+            tracker.finalize_current(&self.db);
+        }
+    }
 }
 
 impl PlayerEngine {
@@ -110,11 +250,17 @@ impl PlayerEngine {
         ));
 
         // Bridge real-time decoder/Dual-Deck transitions to EngineEvent broadcast & QueueTimeline.
+        let history_tracker = Arc::new(Mutex::new(PlaybackHistoryTracker::default()));
         let events_cb = events.clone();
         let queue_cb = Arc::clone(&queue);
         let discord_cb = Arc::clone(&discord);
+        let db_cb = Arc::clone(&db);
+        let history_cb = Arc::clone(&history_tracker);
         audio.set_event_callback(move |ev| match ev {
             AudioPipelineEvent::TrackPromoted { track, format } => {
+                if let Ok(mut tracker) = history_cb.lock() {
+                    tracker.start_session(&db_cb, track.clone(), Some(format.source_name.clone()));
+                }
                 let snapshot = if let Ok(mut q) = queue_cb.write() {
                     let _ = q.advance_next();
                     Some(q.clone())
@@ -139,6 +285,15 @@ impl PlayerEngine {
                 }
             }
             AudioPipelineEvent::TrackReplayed(state) => {
+                if let Some(ref track) = state.current_track {
+                    if let Ok(mut tracker) = history_cb.lock() {
+                        let source_name = state
+                            .audio_format
+                            .as_ref()
+                            .map(|f| f.source_name.clone());
+                        tracker.start_session(&db_cb, track.clone(), source_name);
+                    }
+                }
                 discord_cb.notify_seek(state.clone());
                 let _ = events_cb.send(EngineEvent::Progress {
                     position_ms: 0,
@@ -147,6 +302,9 @@ impl PlayerEngine {
                 let _ = events_cb.send(EngineEvent::StateChanged(state));
             }
             AudioPipelineEvent::TrackEnded(state) => {
+                if let Ok(mut tracker) = history_cb.lock() {
+                    tracker.finalize_current(&db_cb);
+                }
                 discord_cb.update_playback(state.clone());
                 let _ = events_cb.send(EngineEvent::Progress {
                     position_ms: 0,
@@ -155,6 +313,9 @@ impl PlayerEngine {
                 let _ = events_cb.send(EngineEvent::TrackEnded(state));
             }
             AudioPipelineEvent::Error { message, state } => {
+                if let Ok(mut tracker) = history_cb.lock() {
+                    tracker.pause(&db_cb);
+                }
                 tracing::warn!(%message, "Audio pipeline reported playback error");
                 discord_cb.update_playback(state.clone());
                 let _ = events_cb.send(EngineEvent::StateChanged(state));
@@ -170,6 +331,7 @@ impl PlayerEngine {
             lyrics,
             discord,
             queue,
+            history_tracker,
             events,
         })
     }
@@ -179,11 +341,20 @@ impl PlayerEngine {
     }
 
     pub fn playback_state(&self) -> PlaybackState {
-        self.audio.playback_state()
+        let state = self.audio.playback_state();
+        if state.status == PlaybackStatus::Playing {
+            if let Ok(mut tracker) = self.history_tracker.lock() {
+                tracker.checkpoint_if_threshold_reached(&self.db, false);
+            }
+        }
+        state
     }
 
     pub fn play(&self) -> PlaybackState {
         let state = self.audio.play();
+        if let Ok(mut tracker) = self.history_tracker.lock() {
+            tracker.resume();
+        }
         self.discord.notify_seek(state.clone());
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
         state
@@ -191,6 +362,9 @@ impl PlayerEngine {
 
     pub fn pause(&self) -> PlaybackState {
         let state = self.audio.pause();
+        if let Ok(mut tracker) = self.history_tracker.lock() {
+            tracker.pause(&self.db);
+        }
         self.discord.update_playback(state.clone());
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
         state
@@ -198,6 +372,9 @@ impl PlayerEngine {
 
     pub fn stop(&self) -> PlaybackState {
         let state = self.audio.stop();
+        if let Ok(mut tracker) = self.history_tracker.lock() {
+            tracker.finalize_current(&self.db);
+        }
         self.discord.update_playback(state.clone());
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
         state
@@ -206,8 +383,14 @@ impl PlayerEngine {
     pub fn toggle_playback(&self) -> PlaybackState {
         let state = self.audio.toggle_playback();
         if state.status == PlaybackStatus::Playing {
+            if let Ok(mut tracker) = self.history_tracker.lock() {
+                tracker.resume();
+            }
             self.discord.notify_seek(state.clone());
         } else {
+            if let Ok(mut tracker) = self.history_tracker.lock() {
+                tracker.pause(&self.db);
+            }
             self.discord.update_playback(state.clone());
         }
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
@@ -421,6 +604,9 @@ impl PlayerEngine {
         };
 
         let state = self.audio.playback_state();
+        if let Ok(mut tracker) = self.history_tracker.lock() {
+            tracker.start_session(&self.db, track, Some(format_info.source_name.clone()));
+        }
         self.discord.notify_seek(state.clone());
         let _ = self
             .events
@@ -688,6 +874,9 @@ impl PlayerEngine {
         }
 
         let state = self.audio.playback_state();
+        if let Ok(mut tracker) = self.history_tracker.lock() {
+            tracker.start_session(&self.db, track, Some(format_info.source_name.clone()));
+        }
         self.discord.notify_seek(state.clone());
         let _ = self
             .events
@@ -748,6 +937,9 @@ impl PlayerEngine {
         }
 
         let state = self.audio.playback_state();
+        if let Ok(mut tracker) = self.history_tracker.lock() {
+            tracker.start_session(&self.db, track, Some(format_info.source_name.clone()));
+        }
         self.discord.notify_seek(state.clone());
         let _ = self
             .events
@@ -1217,6 +1409,31 @@ impl PlayerEngine {
     pub async fn set_track_liked(&self, video_id: &str, liked: bool) -> CoreResult<()> {
         self.innertube.rate_track(video_id, liked).await
     }
+
+    /// Computes local Replay statistics for `year` (defaults to current local system year).
+    pub fn get_replay_stats(&self, year: Option<i32>) -> CoreResult<ReplayStats> {
+        if let Ok(mut tracker) = self.history_tracker.lock() {
+            tracker.checkpoint_if_threshold_reached(&self.db, true);
+        }
+        self.db.get_replay_stats(year)
+    }
+
+    /// Exports local playback history, playlists, add-ons, and settings as a JSON backup string.
+    pub fn export_backup_json(&self) -> CoreResult<String> {
+        if let Ok(mut tracker) = self.history_tracker.lock() {
+            tracker.checkpoint_if_threshold_reached(&self.db, true);
+        }
+        self.db.export_backup_json()
+    }
+
+    /// Atomically restores local playback history, playlists, add-ons, and settings from JSON.
+    pub fn import_backup_json(&self, json_str: &str) -> CoreResult<BackupImportSummary> {
+        let summary = self.db.import_backup_json(json_str)?;
+        if let Ok(settings) = self.db.get_discord_rpc_settings() {
+            self.discord.update_settings(settings);
+        }
+        Ok(summary)
+    }
 }
 
 #[cfg(test)]
@@ -1297,5 +1514,57 @@ mod tests {
             engine.addon_resolution_mode().unwrap(),
             AddonResolutionMode::ManualOnDemand
         );
+    }
+
+    #[test]
+    fn test_playback_history_tracker_15s_threshold_and_engine_replay() {
+        let engine = PlayerEngine::new_in_memory().unwrap();
+        let track_short = sample_track("short1", "Skipped Track");
+        let track_long = sample_track("long1", "Listened Track");
+
+        // Under 15s -> must NOT be recorded
+        {
+            let mut tracker = engine.history_tracker.lock().unwrap();
+            tracker.active = Some(ActiveListenSession {
+                track: track_short,
+                source_name: Some("YouTube Music".to_string()),
+                accumulated_ms: 14_999,
+                playing_since: None,
+                started_at_unix: Utc::now().timestamp(),
+                persisted_row_id: None,
+            });
+            tracker.finalize_current(&engine.db);
+        }
+        assert_eq!(engine.get_replay_stats(None).unwrap().total_plays, 0);
+
+        // >= 15s -> must be recorded and updated when finalized
+        {
+            let mut tracker = engine.history_tracker.lock().unwrap();
+            tracker.active = Some(ActiveListenSession {
+                track: track_long,
+                source_name: Some("Lossless".to_string()),
+                accumulated_ms: 15_000,
+                playing_since: None,
+                started_at_unix: Utc::now().timestamp(),
+                persisted_row_id: None,
+            });
+            tracker.checkpoint_if_threshold_reached(&engine.db, false);
+            assert!(tracker.active.as_ref().unwrap().persisted_row_id.is_some());
+            // Simulate listening up to 2 minutes total, then finalize
+            tracker.active.as_mut().unwrap().accumulated_ms = 120_000;
+            tracker.finalize_current(&engine.db);
+        }
+
+        let stats = engine.get_replay_stats(None).unwrap();
+        assert_eq!(stats.total_plays, 1);
+        assert_eq!(stats.total_minutes_listened, 2);
+        assert_eq!(stats.top_songs[0].video_id, "long1");
+
+        // Export & re-import via PlayerEngine
+        let backup = engine.export_backup_json().unwrap();
+        let engine2 = PlayerEngine::new_in_memory().unwrap();
+        let summary = engine2.import_backup_json(&backup).unwrap();
+        assert_eq!(summary.playback_history_count, 1);
+        assert_eq!(engine2.get_replay_stats(None).unwrap().total_plays, 1);
     }
 }
