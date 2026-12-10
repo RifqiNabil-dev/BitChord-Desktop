@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Copy, Minus, Square, X } from 'lucide-react';
+import logoImg from '@/assets/logo.png';
 import { useI18n } from '@/lib/i18n';
 import { isTauriRuntime } from '@/lib/tauri';
 
@@ -39,10 +40,13 @@ export function TitleBar() {
     >
       <div
         data-tauri-drag-region
-        className="flex items-center gap-2 text-[12px] font-semibold tracking-tight text-[var(--systemSecondary)]"
+        className="flex items-center"
       >
-        <span className="inline-block h-2 w-2 rounded-full bg-[var(--keyColor)] shadow-[0_0_8px_var(--keyColor)]" />
-        <span data-tauri-drag-region>BitChord</span>
+        <img
+          src={logoImg}
+          alt="BitChord"
+          className="h-[20px] w-auto object-contain select-none pointer-events-none"
+        />
       </div>
 
       <div data-tauri-drag-region className="h-full flex-1" />
