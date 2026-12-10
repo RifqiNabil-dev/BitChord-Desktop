@@ -4,7 +4,7 @@ pub mod opus;
 pub mod output;
 pub mod source;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -136,8 +136,6 @@ pub struct AudioEngine {
     state: Arc<RwLock<PlaybackState>>,
     dsp_settings: Arc<RwLock<DspSettings>>,
     atomics: Arc<RealtimeAudioAtomics>,
-    seek_base_ms: Arc<AtomicU64>,
-    output_sample_rate: Arc<AtomicU64>,
     repeat_one: Arc<AtomicBool>,
     runtime: Mutex<Option<ActiveRuntime>>,
     event_callback: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
@@ -149,8 +147,6 @@ impl AudioEngine {
             state: Arc::new(RwLock::new(PlaybackState::default())),
             dsp_settings: Arc::new(RwLock::new(DspSettings::default())),
             atomics: Arc::new(RealtimeAudioAtomics::new()),
-            seek_base_ms: Arc::new(AtomicU64::new(0)),
-            output_sample_rate: Arc::new(AtomicU64::new(48_000)),
             repeat_one: Arc::new(AtomicBool::new(false)),
             runtime: Mutex::new(None),
             event_callback: Arc::new(RwLock::new(None)),
@@ -210,8 +206,8 @@ impl AudioEngine {
             if let Some(rt) = guard.as_mut() {
                 let new_info = rt.wasapi.set_output_device(normalized.clone())?;
                 rt.device_info = new_info;
-                self.output_sample_rate
-                    .store(new_info.sample_rate as u64, Ordering::Relaxed);
+                self.atomics
+                    .set_active_sample_rate(new_info.sample_rate as u64);
             }
         }
 
@@ -267,13 +263,11 @@ impl AudioEngine {
             },
         )?;
         let device_info = wasapi.info;
-        self.output_sample_rate
-            .store(device_info.sample_rate as u64, Ordering::Relaxed);
+        self.atomics
+            .set_active_sample_rate(device_info.sample_rate as u64);
 
         let state = Arc::clone(&self.state);
         let atomics = Arc::clone(&self.atomics);
-        let seek_base_ms = Arc::clone(&self.seek_base_ms);
-        let output_sample_rate = Arc::clone(&self.output_sample_rate);
         let repeat_one = Arc::clone(&self.repeat_one);
         let event_cb = Arc::clone(&self.event_callback);
 
@@ -286,8 +280,6 @@ impl AudioEngine {
                     device_info,
                     state,
                     atomics,
-                    seek_base_ms,
-                    output_sample_rate,
                     repeat_one,
                     event_cb,
                     initial_dsp_settings,
@@ -484,10 +476,7 @@ impl AudioEngine {
 
     /// Sample-accurate playback position in milliseconds derived from `played_frames`.
     pub fn position_ms(&self) -> u64 {
-        let sr = self.output_sample_rate.load(Ordering::Relaxed).max(1);
-        let frames = self.atomics.played_frames.load(Ordering::Relaxed);
-        let base = self.seek_base_ms.load(Ordering::Relaxed);
-        base.saturating_add((frames.saturating_mul(1000)) / sr)
+        self.atomics.position_ms()
     }
 
     pub fn play(&self) -> PlaybackState {
@@ -511,8 +500,8 @@ impl AudioEngine {
     pub fn stop(&self) -> PlaybackState {
         self.atomics.is_paused.store(true, Ordering::Relaxed);
         self.atomics.flush_requested.store(true, Ordering::Release);
-        self.atomics.played_frames.store(0, Ordering::Relaxed);
-        self.seek_base_ms.store(0, Ordering::Relaxed);
+        let sr = self.atomics.active_sample_rate.load(Ordering::Acquire).max(1);
+        self.atomics.reset_clock(0, sr);
         if let Some(rt) = self.runtime.lock().expect("audio runtime lock poisoned").as_ref() {
             let _ = rt.cmd_tx.send(DecoderCommand::Stop);
         }
@@ -617,8 +606,8 @@ impl AudioEngine {
                     )),
                 }
             } else {
-                self.seek_base_ms.store(clamped_ms, Ordering::Release);
-                self.atomics.played_frames.store(0, Ordering::Release);
+                let sr = self.atomics.active_sample_rate.load(Ordering::Acquire).max(1);
+                self.atomics.reset_clock(clamped_ms, sr);
                 Ok(clamped_ms)
             }
         };
@@ -647,8 +636,8 @@ impl AudioEngine {
         guard.current_track = Some(track);
         guard.audio_format = format;
         guard.status = PlaybackStatus::Buffering;
-        self.atomics.played_frames.store(0, Ordering::Relaxed);
-        self.seek_base_ms.store(0, Ordering::Relaxed);
+        let sr = self.atomics.active_sample_rate.load(Ordering::Acquire).max(1);
+        self.atomics.reset_clock(0, sr);
         guard.clone()
     }
 }
@@ -663,8 +652,8 @@ impl Default for AudioEngine {
 /// and waits briefly for confirmation before setting the sample clock baseline.
 fn flush_ringbuf_and_reset_clock(
     atomics: &RealtimeAudioAtomics,
-    seek_base_ms: &AtomicU64,
     base_ms: u64,
+    sample_rate_hz: u32,
 ) {
     atomics.flush_requested.store(true, Ordering::Release);
     for _ in 0..40 {
@@ -674,8 +663,14 @@ fn flush_ringbuf_and_reset_clock(
         thread::sleep(Duration::from_millis(1));
     }
     atomics.flush_requested.store(false, Ordering::Release);
-    seek_base_ms.store(base_ms, Ordering::Release);
-    atomics.played_frames.store(0, Ordering::Release);
+    atomics.reset_clock(base_ms, sample_rate_hz as u64);
+}
+
+struct PendingTrackPromotion {
+    track: Track,
+    format: AudioFormatInfo,
+    duration_ms: u64,
+    base_ms: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -685,8 +680,6 @@ fn run_dual_deck_decoder_loop(
     mut device: OutputDeviceInfo,
     state: Arc<RwLock<PlaybackState>>,
     atomics: Arc<RealtimeAudioAtomics>,
-    seek_base_ms: Arc<AtomicU64>,
-    output_sample_rate: Arc<AtomicU64>,
     repeat_one: Arc<AtomicBool>,
     event_cb: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
     initial_dsp_settings: DspSettings,
@@ -696,7 +689,10 @@ fn run_dual_deck_decoder_loop(
     let mut dsp = DspChain::from_settings(&initial_dsp_settings, device.sample_rate);
     let mut crossfade_active = false;
     let mut crossfade_progress = 0.0_f32;
+    let mut crossfade_frames_decoded: u64 = 0;
+    let mut total_samples_pushed: u64 = 0;
     let mut pending_first_frame_base_ms: Option<u64> = None;
+    let mut pending_promotion: Option<PendingTrackPromotion> = None;
 
     let block_frames: usize = 1024;
     let mut active_buf: Vec<f32> = Vec::with_capacity(block_frames * device.channels);
@@ -709,7 +705,29 @@ fn run_dual_deck_decoder_loop(
         }
     };
 
+    let commit_promotion = |promo: PendingTrackPromotion| {
+        {
+            let mut st = state.write().expect("playback state lock poisoned");
+            st.current_track = Some(promo.track.clone());
+            st.audio_format = Some(promo.format.clone());
+            st.duration_ms = promo.duration_ms;
+            st.position_ms = 0;
+            st.status = PlaybackStatus::Playing;
+        }
+        emit(AudioPipelineEvent::TrackPromoted {
+            track: promo.track,
+            format: promo.format,
+        });
+    };
+
     loop {
+        // Emit TrackPromoted as soon as the cpal callback crosses the exact sample boundary.
+        if atomics.transition_committed.swap(false, Ordering::AcqRel) {
+            if let Some(promo) = pending_promotion.take() {
+                commit_promotion(promo);
+            }
+        }
+
         // Process all pending control commands without blocking when decoding.
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -722,6 +740,9 @@ fn run_dual_deck_decoder_loop(
                 } => {
                     crossfade_active = false;
                     crossfade_progress = 0.0;
+                    crossfade_frames_decoded = 0;
+                    pending_promotion = None;
+                    atomics.cancel_track_transition();
                     match DecodedDeck::open(&spec, track, rt_handle.as_ref()) {
                         Ok(mut deck) => {
                             let info = deck.format_info.clone();
@@ -730,7 +751,12 @@ fn run_dual_deck_decoder_loop(
                                 Some(target_ms) => deck.seek_ms(target_ms).unwrap_or(0),
                                 None => 0,
                             };
-                            flush_ringbuf_and_reset_clock(&atomics, &seek_base_ms, actual_start_ms);
+                            flush_ringbuf_and_reset_clock(
+                                &atomics,
+                                actual_start_ms,
+                                device.sample_rate,
+                            );
+                            total_samples_pushed = 0;
                             pending_first_frame_base_ms = Some(actual_start_ms);
                             dsp.reset_state();
                             dsp.set_track_loudness_db(deck.loudness_db);
@@ -772,7 +798,10 @@ fn run_dual_deck_decoder_loop(
                             let dur = next_deck.duration_ms().unwrap_or(0);
                             crossfade_active = false;
                             crossfade_progress = 0.0;
-                            flush_ringbuf_and_reset_clock(&atomics, &seek_base_ms, 0);
+                            crossfade_frames_decoded = 0;
+                            pending_promotion = None;
+                            flush_ringbuf_and_reset_clock(&atomics, 0, device.sample_rate);
+                            total_samples_pushed = 0;
                             pending_first_frame_base_ms = Some(0);
                             dsp.reset_state();
                             dsp.set_track_loudness_db(next_deck.loudness_db);
@@ -789,15 +818,24 @@ fn run_dual_deck_decoder_loop(
                     standby_deck = None;
                     crossfade_active = false;
                     crossfade_progress = 0.0;
+                    crossfade_frames_decoded = 0;
                 }
                 DecoderCommand::Seek { position_ms, reply } => {
                     if let Some(deck) = active_deck.as_mut() {
                         crossfade_active = false;
                         crossfade_progress = 0.0;
+                        crossfade_frames_decoded = 0;
+                        pending_promotion = None;
+                        atomics.cancel_track_transition();
                         dsp.reset_state();
                         match deck.seek_ms(position_ms) {
                             Ok(actual_ms) => {
-                                flush_ringbuf_and_reset_clock(&atomics, &seek_base_ms, actual_ms);
+                                flush_ringbuf_and_reset_clock(
+                                    &atomics,
+                                    actual_ms,
+                                    device.sample_rate,
+                                );
+                                total_samples_pushed = 0;
                                 pending_first_frame_base_ms = Some(actual_ms);
                                 let _ = reply.send(Ok(actual_ms));
                             }
@@ -821,13 +859,16 @@ fn run_dual_deck_decoder_loop(
                     producer: new_prod,
                     device: new_dev,
                 } => {
-                    // Preserve sample-accurate playback clock across sample-rate changes.
-                    let old_sr = output_sample_rate.load(Ordering::Relaxed).max(1);
-                    let frames = atomics.played_frames.swap(0, Ordering::AcqRel);
-                    let prev_base = seek_base_ms.load(Ordering::Relaxed);
-                    let elapsed_ms = prev_base.saturating_add((frames.saturating_mul(1000)) / old_sr);
-                    seek_base_ms.store(elapsed_ms, Ordering::Relaxed);
-                    output_sample_rate.store(new_dev.sample_rate as u64, Ordering::Relaxed);
+                    // The previous ringbuf is discarded on device swap; commit any pending promotion
+                    // or preserve the current track's elapsed position under the new sample rate.
+                    if let Some(promo) = pending_promotion.take() {
+                        atomics.reset_clock(promo.base_ms, new_dev.sample_rate as u64);
+                        commit_promotion(promo);
+                    } else {
+                        let elapsed_ms = atomics.position_ms();
+                        atomics.reset_clock(elapsed_ms, new_dev.sample_rate as u64);
+                    }
+                    total_samples_pushed = 0;
                     dsp.set_sample_rate(new_dev.sample_rate);
                     producer = new_prod;
                     device = new_dev;
@@ -837,7 +878,11 @@ fn run_dual_deck_decoder_loop(
                     standby_deck = None;
                     crossfade_active = false;
                     crossfade_progress = 0.0;
+                    crossfade_frames_decoded = 0;
+                    pending_promotion = None;
                     pending_first_frame_base_ms = None;
+                    total_samples_pushed = 0;
+                    atomics.cancel_track_transition();
                     dsp.reset_state();
                     dsp.set_track_loudness_db(None);
                 }
@@ -861,6 +906,9 @@ fn run_dual_deck_decoder_loop(
                         } => {
                             crossfade_active = false;
                             crossfade_progress = 0.0;
+                            crossfade_frames_decoded = 0;
+                            pending_promotion = None;
+                            atomics.cancel_track_transition();
                             match DecodedDeck::open(&spec, track, rt_handle.as_ref()) {
                                 Ok(mut deck) => {
                                     let info = deck.format_info.clone();
@@ -872,9 +920,10 @@ fn run_dual_deck_decoder_loop(
                                         };
                                     flush_ringbuf_and_reset_clock(
                                         &atomics,
-                                        &seek_base_ms,
                                         actual_start_ms,
+                                        device.sample_rate,
                                     );
+                                    total_samples_pushed = 0;
                                     pending_first_frame_base_ms = Some(actual_start_ms);
                                     dsp.reset_state();
                                     dsp.set_track_loudness_db(deck.loudness_db);
@@ -913,7 +962,10 @@ fn run_dual_deck_decoder_loop(
                                     let dur = next_deck.duration_ms().unwrap_or(0);
                                     crossfade_active = false;
                                     crossfade_progress = 0.0;
-                                    flush_ringbuf_and_reset_clock(&atomics, &seek_base_ms, 0);
+                                    crossfade_frames_decoded = 0;
+                                    pending_promotion = None;
+                                    flush_ringbuf_and_reset_clock(&atomics, 0, device.sample_rate);
+                                    total_samples_pushed = 0;
                                     pending_first_frame_base_ms = Some(0);
                                     dsp.reset_state();
                                     dsp.set_track_loudness_db(next_deck.loudness_db);
@@ -939,7 +991,8 @@ fn run_dual_deck_decoder_loop(
                             producer: new_prod,
                             device: new_dev,
                         } => {
-                            output_sample_rate.store(new_dev.sample_rate as u64, Ordering::Relaxed);
+                            atomics.reset_clock(0, new_dev.sample_rate as u64);
+                            total_samples_pushed = 0;
                             dsp.set_sample_rate(new_dev.sample_rate);
                             producer = new_prod;
                             device = new_dev;
@@ -971,11 +1024,16 @@ fn run_dual_deck_decoder_loop(
         let deck = active_deck.as_mut().unwrap();
 
         // Check whether Equal-Power Crossfade should engage with Standby Deck.
-        if !crossfade_active && dsp.crossfade.seconds > 0.05 && standby_deck.is_some() {
+        if !crossfade_active
+            && pending_promotion.is_none()
+            && dsp.crossfade.seconds > 0.05
+            && standby_deck.is_some()
+        {
             if let Some(rem_secs) = deck.remaining_seconds() {
                 if rem_secs <= dsp.crossfade.seconds {
                     crossfade_active = true;
                     crossfade_progress = 0.0;
+                    crossfade_frames_decoded = 0;
                 }
             }
         }
@@ -987,38 +1045,52 @@ fn run_dual_deck_decoder_loop(
             device.channels,
         ) {
             Ok(0) => {
+                // If an earlier track's transition boundary has not yet exited the cpal callback,
+                // wait briefly so its TrackPromoted event commits in order before handling this EOF.
+                if pending_promotion.is_some() {
+                    thread::sleep(Duration::from_millis(4));
+                    continue;
+                }
+
                 // Active deck reached EOF: promote Standby Deck seamlessly (gapless / crossfade end).
                 if let Some(next_deck) = standby_deck.take() {
                     let next_track = next_deck.track.clone();
                     let next_format = next_deck.format_info.clone();
                     let next_dur = next_deck.duration_ms().unwrap_or(0);
+                    let next_base_ms = if crossfade_active && crossfade_frames_decoded > 0 {
+                        crossfade_frames_decoded.saturating_mul(1000)
+                            / (device.sample_rate.max(1) as u64)
+                    } else {
+                        0
+                    };
                     dsp.reset_state();
                     dsp.set_track_loudness_db(next_deck.loudness_db);
                     active_deck = Some(next_deck);
                     crossfade_active = false;
                     crossfade_progress = 0.0;
+                    crossfade_frames_decoded = 0;
+                    pending_first_frame_base_ms = None;
 
-                    atomics.played_frames.store(0, Ordering::Release);
-                    seek_base_ms.store(0, Ordering::Release);
-                    pending_first_frame_base_ms = Some(0);
-                    {
-                        let mut st = state.write().expect("playback state lock poisoned");
-                        st.current_track = Some(next_track.clone());
-                        st.audio_format = Some(next_format.clone());
-                        st.duration_ms = next_dur;
-                        st.position_ms = 0;
-                        st.status = PlaybackStatus::Playing;
-                    }
-                    emit(AudioPipelineEvent::TrackPromoted {
+                    // Arm exact sample-boundary transition on the ring buffer:
+                    // `played_frames` resets to 0 and `active_sample_rate` commits atomically
+                    // inside the `cpal` callback at the exact sample where the new track begins.
+                    atomics.arm_track_transition(
+                        total_samples_pushed,
+                        device.sample_rate as u64,
+                        next_base_ms,
+                    );
+                    pending_promotion = Some(PendingTrackPromotion {
                         track: next_track,
                         format: next_format,
+                        duration_ms: next_dur,
+                        base_ms: next_base_ms,
                     });
                 } else if repeat_one.load(Ordering::Relaxed) {
                     // Wait until the ring buffer drains, then seamlessly loop the current track.
                     if producer.occupied_len() == 0 {
                         if deck.seek_ms(0).is_ok() {
-                            atomics.played_frames.store(0, Ordering::Release);
-                            seek_base_ms.store(0, Ordering::Release);
+                            atomics.reset_clock(0, device.sample_rate as u64);
+                            total_samples_pushed = 0;
                             pending_first_frame_base_ms = Some(0);
                             let st_snapshot = {
                                 let mut st = state.write().expect("playback state lock poisoned");
@@ -1030,9 +1102,10 @@ fn run_dual_deck_decoder_loop(
                         } else {
                             active_deck = None;
                             crossfade_active = false;
+                            crossfade_frames_decoded = 0;
                             atomics.is_paused.store(true, Ordering::Relaxed);
-                            atomics.played_frames.store(0, Ordering::Relaxed);
-                            seek_base_ms.store(0, Ordering::Relaxed);
+                            atomics.reset_clock(0, device.sample_rate as u64);
+                            total_samples_pushed = 0;
                             let st_snapshot = {
                                 let mut st = state.write().expect("playback state lock poisoned");
                                 st.status = PlaybackStatus::Stopped;
@@ -1049,9 +1122,10 @@ fn run_dual_deck_decoder_loop(
                     if producer.occupied_len() == 0 {
                         active_deck = None;
                         crossfade_active = false;
+                        crossfade_frames_decoded = 0;
                         atomics.is_paused.store(true, Ordering::Relaxed);
-                        atomics.played_frames.store(0, Ordering::Relaxed);
-                        seek_base_ms.store(0, Ordering::Relaxed);
+                        atomics.reset_clock(0, device.sample_rate as u64);
+                        total_samples_pushed = 0;
                         let st_snapshot = {
                             let mut st = state.write().expect("playback state lock poisoned");
                             st.status = PlaybackStatus::Stopped;
@@ -1068,12 +1142,16 @@ fn run_dual_deck_decoder_loop(
                 let to_push: &[f32] = if crossfade_active && standby_deck.is_some() {
                     let sb = standby_deck.as_mut().unwrap();
                     let frames_read = active_buf.len() / device.channels.max(1);
-                    let _ = sb.read_adapted_samples(
-                        &mut standby_buf,
-                        frames_read.max(1),
-                        device.sample_rate,
-                        device.channels,
-                    );
+                    let standby_samples_read = sb
+                        .read_adapted_samples(
+                            &mut standby_buf,
+                            frames_read.max(1),
+                            device.sample_rate,
+                            device.channels,
+                        )
+                        .unwrap_or(0);
+                    crossfade_frames_decoded = crossfade_frames_decoded
+                        .saturating_add((standby_samples_read / device.channels.max(1)) as u64);
                     let total_xfade_frames =
                         (dsp.crossfade.seconds * device.sample_rate as f32).max(1.0);
                     let step = 1.0 / total_xfade_frames;
@@ -1093,9 +1171,15 @@ fn run_dual_deck_decoder_loop(
                     let (kept_samples, skipped_frames) =
                         dsp.process_buffer_in_place(&mut active_buf, device.channels);
                     if skipped_frames > 0 {
-                        atomics
-                            .played_frames
-                            .fetch_add(skipped_frames, Ordering::Relaxed);
+                        if pending_promotion.is_some() {
+                            let skipped_ms = skipped_frames.saturating_mul(1000)
+                                / (device.sample_rate.max(1) as u64);
+                            atomics
+                                .pending_base_ms
+                                .fetch_add(skipped_ms, Ordering::AcqRel);
+                        } else {
+                            atomics.add_skipped_frames(skipped_frames);
+                        }
                     }
                     if kept_samples == 0 {
                         continue;
@@ -1103,12 +1187,13 @@ fn run_dual_deck_decoder_loop(
                     &active_buf[..kept_samples]
                 };
 
-                // Reset sample-accurate clock right when the first real PCM frame of a new track
-                // or post-seek position (after Opus pre-skip / HTTP buffering) enters the ringbuf.
+                // Reset sample-accurate clock right when the first real PCM frame of a freshly
+                // flushed track or seek position (after Opus pre-skip / HTTP buffering) enters
+                // the empty ringbuf.
                 if !to_push.is_empty() {
                     if let Some(base_ms) = pending_first_frame_base_ms.take() {
-                        seek_base_ms.store(base_ms, Ordering::Release);
-                        atomics.played_frames.store(0, Ordering::Release);
+                        atomics.reset_clock(base_ms, device.sample_rate as u64);
+                        total_samples_pushed = 0;
                     }
                 }
 
@@ -1127,18 +1212,18 @@ fn run_dual_deck_decoder_loop(
                         thread::sleep(Duration::from_millis(2));
                     }
                 }
+                total_samples_pushed = total_samples_pushed.saturating_add(pushed as u64);
             }
             Err(e) => {
-                let played = atomics.played_frames.load(Ordering::Relaxed);
-                let sr = output_sample_rate.load(Ordering::Relaxed).max(1);
-                let base = seek_base_ms.load(Ordering::Relaxed);
-                let last_pos_ms = base.saturating_add(played.saturating_mul(1000) / sr);
+                let last_pos_ms = atomics.position_ms();
 
                 active_deck = None;
                 crossfade_active = false;
+                crossfade_frames_decoded = 0;
+                pending_promotion = None;
                 atomics.is_paused.store(true, Ordering::Relaxed);
-                atomics.played_frames.store(0, Ordering::Relaxed);
-                seek_base_ms.store(last_pos_ms, Ordering::Relaxed);
+                atomics.reset_clock(last_pos_ms, device.sample_rate as u64);
+                total_samples_pushed = 0;
                 let st_snapshot = {
                     let mut st = state.write().expect("playback state lock poisoned");
                     st.status = PlaybackStatus::Stopped;

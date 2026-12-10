@@ -108,21 +108,39 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
     computeSyncState(lines, isSynced, isWordSynced, status, getLivePositionMs()),
   );
 
-  // On mount or track change: reset manual scroll state and immediately fetch authoritative
-  // positionMs from the Rust backend so mid-song opens snap to the exact active line.
+  // On mount or track change: reset manual scroll state, scroll back to top (`scrollTop = 0`),
+  // and fetch authoritative positionMs from the Rust backend so mid-song opens snap accurately.
   useEffect(() => {
     setIsUserScrolling(false);
+    setSyncState(INITIAL_SYNC);
     hasInitialScrolledRef.current = false;
     if (resumeTimerRef.current !== null) {
       window.clearTimeout(resumeTimerRef.current);
       resumeTimerRef.current = null;
     }
 
+    let scrollResetTimer: number | null = null;
+    if (containerRef.current) {
+      isAutoScrollingRef.current = true;
+      containerRef.current.scrollTop = 0;
+      scrollResetTimer = window.setTimeout(() => {
+        isAutoScrollingRef.current = false;
+      }, 80);
+    }
+
     let cancelled = false;
+    const expectedVideoId = track?.videoId;
     const initialPosMs = getLivePositionMs();
     getPlaybackState()
       .then((fresh) => {
         if (cancelled) return;
+        if (
+          expectedVideoId &&
+          fresh.currentTrack?.videoId &&
+          fresh.currentTrack.videoId !== expectedVideoId
+        ) {
+          return;
+        }
         if (Math.abs(fresh.positionMs - initialPosMs) > 1500) {
           hasInitialScrolledRef.current = false;
         }
@@ -134,12 +152,23 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
 
     return () => {
       cancelled = true;
+      if (scrollResetTimer !== null) {
+        window.clearTimeout(scrollResetTimer);
+      }
     };
   }, [track?.videoId]);
 
-  // Reset initial-scroll flag whenever a new lyric document loads.
-  useEffect(() => {
+  // Reset initial-scroll flag and scroll container to top whenever a new lyric document loads.
+  useLayoutEffect(() => {
     hasInitialScrolledRef.current = false;
+    if (containerRef.current) {
+      isAutoScrollingRef.current = true;
+      containerRef.current.scrollTop = 0;
+      const clear = window.setTimeout(() => {
+        isAutoScrollingRef.current = false;
+      }, 80);
+      return () => window.clearTimeout(clear);
+    }
   }, [doc]);
 
   // Only update React state when activeLineIndex, activeWordIndex, or interlude changes.

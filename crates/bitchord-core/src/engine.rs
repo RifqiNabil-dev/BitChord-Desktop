@@ -483,11 +483,12 @@ impl PlayerEngine {
                 } else {
                     (None, false)
                 };
+                let promoted_duration_ms = track.duration_ms.unwrap_or(0);
                 let promoted_state = PlaybackState {
                     status: PlaybackStatus::Playing,
                     current_track: Some(track.clone()),
                     position_ms: 0,
-                    duration_ms: track.duration_ms.unwrap_or(0),
+                    duration_ms: promoted_duration_ms,
                     volume: 1.0,
                     muted: false,
                     crossfade_seconds: 0.0,
@@ -495,6 +496,10 @@ impl PlayerEngine {
                 };
                 discord_cb.update_playback(promoted_state);
                 let _ = events_cb.send(EngineEvent::TrackChanged(Some(track)));
+                let _ = events_cb.send(EngineEvent::Progress {
+                    position_ms: 0,
+                    duration_ms: promoted_duration_ms,
+                });
                 let _ = events_cb.send(EngineEvent::AudioFormatChanged(Some(format)));
                 if let Some(q) = snapshot {
                     let _ = events_cb.send(EngineEvent::QueueChanged(q));
@@ -960,7 +965,8 @@ impl PlayerEngine {
         if let Ok(Some(format_info)) =
             run_blocking_audio(|| self.audio.promote_standby_if_matches(&track.video_id))
         {
-            let state = self.audio.playback_state();
+            let mut state = self.audio.playback_state();
+            state.position_ms = 0;
             if let Ok(mut tracker) = self.history_tracker.lock() {
                 tracker.start_session(
                     &self.db,
@@ -974,7 +980,7 @@ impl PlayerEngine {
                 .events
                 .send(EngineEvent::AudioFormatChanged(Some(format_info.clone())));
             let _ = self.events.send(EngineEvent::Progress {
-                position_ms: state.position_ms,
+                position_ms: 0,
                 duration_ms: state.duration_ms,
             });
             let _ = self.events.send(EngineEvent::StateChanged(state));

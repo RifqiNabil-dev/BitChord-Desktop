@@ -100,6 +100,27 @@ enum OutputControlCommand {
     Shutdown,
 }
 
+/// Bit layout for lock-free packed `(active_sample_rate_hz, played_frames)` in a single `AtomicU64`.
+/// - Upper 20 bits: `active_sample_rate_hz` (up to 1,048,575 Hz, covering 44.1kHz–768kHz PCM/DSD).
+/// - Lower 44 bits: `played_frames` (up to ~1.45 years of continuous playback at 384 kHz).
+const CLOCK_FRAME_BITS: u32 = 44;
+const CLOCK_FRAME_MASK: u64 = (1u64 << CLOCK_FRAME_BITS) - 1;
+const CLOCK_MAX_SAMPLE_RATE: u64 = (1u64 << (64 - CLOCK_FRAME_BITS)) - 1;
+const DEFAULT_SAMPLE_RATE_HZ: u64 = 48_000;
+
+#[inline]
+fn pack_clock(sample_rate_hz: u64, played_frames: u64) -> u64 {
+    let sr = sample_rate_hz.clamp(1, CLOCK_MAX_SAMPLE_RATE);
+    (sr << CLOCK_FRAME_BITS) | (played_frames & CLOCK_FRAME_MASK)
+}
+
+#[inline]
+fn unpack_clock(packed: u64) -> (u64, u64) {
+    let sr = (packed >> CLOCK_FRAME_BITS).max(1);
+    let frames = packed & CLOCK_FRAME_MASK;
+    (sr, frames)
+}
+
 /// Shared lock-free atomics read directly inside the real-time `cpal` audio callback.
 ///
 /// # Real-Time Safety Contract
@@ -107,6 +128,24 @@ enum OutputControlCommand {
 /// NEVER locks a mutex, and NEVER performs I/O.
 pub struct RealtimeAudioAtomics {
     pub played_frames: AtomicU64,
+    /// Authoritative output sample rate (Hz) paired with `played_frames`.
+    pub active_sample_rate: AtomicU64,
+    /// Baseline track position in milliseconds (e.g. after seek or crossfade handoff).
+    pub seek_base_ms: AtomicU64,
+    /// Single-word packed `(active_sample_rate, played_frames)` so readers never observe
+    /// a torn sample rate / frame count pair across track or device transitions.
+    clock_packed: AtomicU64,
+    /// Monotonic count of interleaved samples popped by the `cpal` callback since last flush.
+    pub consumed_samples: AtomicU64,
+    /// Exact interleaved sample index in the ring buffer where the next track's first sample
+    /// begins (`u64::MAX` when no automatic transition is armed).
+    pub transition_boundary_sample: AtomicU64,
+    /// Sample rate (Hz) committed atomically with `played_frames = 0` at `transition_boundary_sample`.
+    pub pending_sample_rate: AtomicU64,
+    /// Baseline position (ms) committed at `transition_boundary_sample` (`0` for gapless).
+    pub pending_base_ms: AtomicU64,
+    /// Raised to `true` by the `cpal` callback the instant `transition_boundary_sample` is crossed.
+    pub transition_committed: AtomicBool,
     pub is_paused: AtomicBool,
     pub is_muted: AtomicBool,
     pub flush_requested: AtomicBool,
@@ -118,11 +157,147 @@ impl RealtimeAudioAtomics {
     pub fn new() -> Self {
         Self {
             played_frames: AtomicU64::new(0),
+            active_sample_rate: AtomicU64::new(DEFAULT_SAMPLE_RATE_HZ),
+            seek_base_ms: AtomicU64::new(0),
+            clock_packed: AtomicU64::new(pack_clock(DEFAULT_SAMPLE_RATE_HZ, 0)),
+            consumed_samples: AtomicU64::new(0),
+            transition_boundary_sample: AtomicU64::new(u64::MAX),
+            pending_sample_rate: AtomicU64::new(DEFAULT_SAMPLE_RATE_HZ),
+            pending_base_ms: AtomicU64::new(0),
+            transition_committed: AtomicBool::new(false),
             is_paused: AtomicBool::new(true),
             is_muted: AtomicBool::new(false),
             flush_requested: AtomicBool::new(false),
             device_invalidated: AtomicBool::new(false),
             volume_bits: AtomicU32::new(1.0_f32.to_bits()),
+        }
+    }
+
+    /// Reads `(active_sample_rate_hz, played_frames)` atomically in a single load.
+    #[inline]
+    pub fn read_clock(&self) -> (u64, u64) {
+        unpack_clock(self.clock_packed.load(Ordering::Acquire))
+    }
+
+    /// Computes sample-accurate playback position in milliseconds from the packed atomic clock.
+    #[inline]
+    pub fn position_ms(&self) -> u64 {
+        let (sr, frames) = self.read_clock();
+        let base = self.seek_base_ms.load(Ordering::Acquire);
+        base.saturating_add((frames.saturating_mul(1000)) / sr)
+    }
+
+    /// Resets `played_frames = 0`, `seek_base_ms = base_ms`, and `active_sample_rate` atomically,
+    /// clearing any armed track transition boundary.
+    #[inline]
+    pub fn reset_clock(&self, base_ms: u64, sample_rate_hz: u64) {
+        let sr = sample_rate_hz.clamp(1, CLOCK_MAX_SAMPLE_RATE);
+        self.transition_boundary_sample
+            .store(u64::MAX, Ordering::Release);
+        self.transition_committed.store(false, Ordering::Release);
+        self.consumed_samples.store(0, Ordering::Release);
+        self.seek_base_ms.store(base_ms, Ordering::Release);
+        self.active_sample_rate.store(sr, Ordering::Release);
+        self.played_frames.store(0, Ordering::Release);
+        self.clock_packed
+            .store(pack_clock(sr, 0), Ordering::Release);
+    }
+
+    /// Updates `active_sample_rate` while preserving the current `played_frames`.
+    #[inline]
+    pub fn set_active_sample_rate(&self, sample_rate_hz: u64) {
+        let sr = sample_rate_hz.clamp(1, CLOCK_MAX_SAMPLE_RATE);
+        let frames = self.played_frames.load(Ordering::Acquire);
+        self.active_sample_rate.store(sr, Ordering::Release);
+        self.clock_packed
+            .store(pack_clock(sr, frames), Ordering::Release);
+    }
+
+    /// Advances `played_frames` for frames intentionally skipped by DSP (e.g. Skip Silence).
+    #[inline]
+    pub fn add_skipped_frames(&self, frames: u64) {
+        if frames == 0 {
+            return;
+        }
+        let new_played = self.played_frames.fetch_add(frames, Ordering::AcqRel) + frames;
+        let sr = self.active_sample_rate.load(Ordering::Acquire).max(1);
+        self.clock_packed
+            .store(pack_clock(sr, new_played), Ordering::Release);
+    }
+
+    /// Arms a precise sample-boundary transition on the ring buffer.
+    /// The `cpal` callback will reset `played_frames` and commit `next_sample_rate_hz`
+    /// atomically at the exact callback where sample `boundary_sample` exits the ring buffer.
+    #[inline]
+    pub fn arm_track_transition(
+        &self,
+        boundary_sample: u64,
+        next_sample_rate_hz: u64,
+        next_base_ms: u64,
+    ) {
+        let sr = next_sample_rate_hz.clamp(1, CLOCK_MAX_SAMPLE_RATE);
+        self.pending_sample_rate.store(sr, Ordering::Release);
+        self.pending_base_ms.store(next_base_ms, Ordering::Release);
+        self.transition_committed.store(false, Ordering::Release);
+        self.transition_boundary_sample
+            .store(boundary_sample, Ordering::Release);
+    }
+
+    /// Cancels any armed track transition (used on manual seek, stop, or explicit track load).
+    #[inline]
+    pub fn cancel_track_transition(&self) {
+        self.transition_boundary_sample
+            .store(u64::MAX, Ordering::Release);
+        self.transition_committed.store(false, Ordering::Release);
+    }
+
+    /// Resets consumer-side ring buffer counters during a real-time `cpal` flush.
+    #[inline]
+    fn handle_flush_in_callback(&self) {
+        self.consumed_samples.store(0, Ordering::Release);
+        self.transition_boundary_sample
+            .store(u64::MAX, Ordering::Release);
+        self.transition_committed.store(false, Ordering::Release);
+        let sr = self.active_sample_rate.load(Ordering::Relaxed).max(1);
+        self.played_frames.store(0, Ordering::Release);
+        self.clock_packed
+            .store(pack_clock(sr, 0), Ordering::Release);
+    }
+
+    /// Advances the real-time sample clock by `popped_samples` consumed inside the `cpal` callback,
+    /// atomically committing any armed track transition at the exact `transition_boundary_sample`.
+    #[inline]
+    pub fn advance_consumed_samples(&self, popped_samples: usize, channels: usize) {
+        if popped_samples == 0 {
+            return;
+        }
+        let ch = channels.max(1) as u64;
+        let popped_u64 = popped_samples as u64;
+        let new_consumed = self
+            .consumed_samples
+            .fetch_add(popped_u64, Ordering::AcqRel)
+            + popped_u64;
+        let boundary = self.transition_boundary_sample.load(Ordering::Acquire);
+        if boundary != u64::MAX && new_consumed >= boundary {
+            let overflow_frames = new_consumed.saturating_sub(boundary) / ch;
+            let next_sr = self.pending_sample_rate.load(Ordering::Acquire).max(1);
+            let next_base_ms = self.pending_base_ms.load(Ordering::Acquire);
+            self.seek_base_ms.store(next_base_ms, Ordering::Release);
+            self.active_sample_rate.store(next_sr, Ordering::Release);
+            self.played_frames.store(overflow_frames, Ordering::Release);
+            self.clock_packed
+                .store(pack_clock(next_sr, overflow_frames), Ordering::Release);
+            self.transition_boundary_sample
+                .store(u64::MAX, Ordering::Release);
+            self.transition_committed.store(true, Ordering::Release);
+        } else {
+            let frames = popped_u64 / ch;
+            if frames > 0 {
+                let new_played = self.played_frames.fetch_add(frames, Ordering::Relaxed) + frames;
+                let sr = self.active_sample_rate.load(Ordering::Relaxed).max(1);
+                self.clock_packed
+                    .store(pack_clock(sr, new_played), Ordering::Release);
+            }
         }
     }
 
@@ -486,7 +661,7 @@ fn build_cpal_stream(
                 // 100% Real-Time Safe: zero allocs, zero mutex locks, zero I/O.
                 if atomics.flush_requested.swap(false, Ordering::AcqRel) {
                     consumer.clear();
-                    atomics.played_frames.store(0, Ordering::Release);
+                    atomics.handle_flush_in_callback();
                     data.fill(0.0);
                     return;
                 }
@@ -499,8 +674,7 @@ fn build_cpal_stream(
                     data[popped..].fill(0.0);
                 }
                 if popped > 0 {
-                    let frames = (popped / channels) as u64;
-                    atomics.played_frames.fetch_add(frames, Ordering::Relaxed);
+                    atomics.advance_consumed_samples(popped, channels);
                 }
                 if atomics.is_muted.load(Ordering::Relaxed) {
                     data.fill(0.0);
@@ -521,7 +695,7 @@ fn build_cpal_stream(
             move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                 if atomics.flush_requested.swap(false, Ordering::AcqRel) {
                     consumer.clear();
-                    atomics.played_frames.store(0, Ordering::Release);
+                    atomics.handle_flush_in_callback();
                     data.fill(0);
                     return;
                 }
@@ -542,8 +716,7 @@ fn build_cpal_stream(
                     }
                 }
                 if popped_samples > 0 {
-                    let frames = (popped_samples / channels) as u64;
-                    atomics.played_frames.fetch_add(frames, Ordering::Relaxed);
+                    atomics.advance_consumed_samples(popped_samples, channels);
                 }
             },
             err_fn,
@@ -554,7 +727,7 @@ fn build_cpal_stream(
             move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
                 if atomics.flush_requested.swap(false, Ordering::AcqRel) {
                     consumer.clear();
-                    atomics.played_frames.store(0, Ordering::Release);
+                    atomics.handle_flush_in_callback();
                     data.fill(u16::MAX / 2);
                     return;
                 }
@@ -575,8 +748,7 @@ fn build_cpal_stream(
                     }
                 }
                 if popped_samples > 0 {
-                    let frames = (popped_samples / channels) as u64;
-                    atomics.played_frames.fetch_add(frames, Ordering::Relaxed);
+                    atomics.advance_consumed_samples(popped_samples, channels);
                 }
             },
             err_fn,
@@ -598,4 +770,86 @@ fn build_cpal_stream(
         },
         device_name,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transition_boundary_waits_for_old_ringbuf_samples_and_switches_sample_rate_atomically() {
+        let atomics = RealtimeAudioAtomics::new();
+        let channels = 2usize;
+
+        // Track 1: 44.1 kHz, user seeked to 120_000 ms, 1 second (44_100 frames = 88_200 samples) pushed.
+        atomics.reset_clock(120_000, 44_100);
+        // cpal has consumed 0.5s (22_050 frames = 44_100 samples); 0.5s still buffered in ringbuf.
+        atomics.advance_consumed_samples(44_100, channels);
+        assert_eq!(atomics.position_ms(), 120_500);
+        assert_eq!(atomics.read_clock(), (44_100, 22_050));
+
+        // Track 1 hits EOF at total_samples_pushed = 88_200. Track 2 is 48 kHz, gapless (base_ms = 0).
+        atomics.arm_track_transition(88_200, 48_000, 0);
+
+        // Next callback pops 22_050 samples (0.25s) — still Track 1!
+        atomics.advance_consumed_samples(22_050, channels);
+        assert!(!atomics.transition_committed.load(Ordering::Acquire));
+        assert_eq!(atomics.read_clock().0, 44_100);
+        assert_eq!(atomics.position_ms(), 120_750);
+
+        // Next callback pops 24_000 samples: 22_050 remaining of Track 1 + 1_950 samples (975 frames) of Track 2!
+        // Note: 22_050 + 1_950 = 24_000 samples.
+        atomics.advance_consumed_samples(24_000, channels);
+        assert!(atomics.transition_committed.swap(false, Ordering::AcqRel));
+        assert_eq!(atomics.read_clock(), (48_000, 975));
+        assert_eq!(atomics.seek_base_ms.load(Ordering::Acquire), 0);
+        // 975 frames @ 48_000 Hz = 20 ms
+        assert_eq!(atomics.position_ms(), (975 * 1000) / 48_000);
+
+        // Subsequent 48_000 frames (96_000 samples) of Track 2 advance at 48 kHz (+1000 ms).
+        atomics.advance_consumed_samples(96_000, channels);
+        assert_eq!(atomics.read_clock(), (48_000, 48_975));
+        assert_eq!(atomics.position_ms(), (48_975 * 1000) / 48_000);
+    }
+
+    #[test]
+    fn multi_track_gapless_chain_has_zero_cumulative_drift() {
+        let atomics = RealtimeAudioAtomics::new();
+        let channels = 2usize;
+        let sr = 48_000u64;
+        atomics.reset_clock(0, sr);
+
+        let mut total_pushed_samples: u64 = 0;
+
+        // Simulate 4 consecutive gapless tracks, each 10 seconds long, with ~1.5s ringbuf lead.
+        for track_idx in 0..4u64 {
+            let track_frames = sr * 10;
+            let track_samples = track_frames * channels as u64;
+            total_pushed_samples += track_samples;
+
+            // Consume up to 1.5s before the end of this track.
+            let target_consumed = total_pushed_samples - (sr * 3 / 2) * channels as u64;
+            let already = atomics.consumed_samples.load(Ordering::Acquire);
+            if target_consumed > already {
+                atomics.advance_consumed_samples((target_consumed - already) as usize, channels);
+            }
+
+            // EOF reached on decoder thread while 1.5s remains in ringbuf.
+            atomics.arm_track_transition(total_pushed_samples, sr, 0);
+
+            // Drain the remaining 1.5s of this track + 0.5s (24_000 frames) of the next track.
+            atomics.advance_consumed_samples((sr * 2 * channels as u64) as usize, channels);
+
+            assert!(
+                atomics.transition_committed.swap(false, Ordering::AcqRel),
+                "track {track_idx} transition should have committed"
+            );
+            assert_eq!(
+                atomics.position_ms(),
+                500,
+                "track {} clock drifted from exact 500ms",
+                track_idx + 1
+            );
+        }
+    }
 }
