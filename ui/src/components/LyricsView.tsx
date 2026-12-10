@@ -82,11 +82,24 @@ function computeSyncState(
 }
 
 export const LyricsView = memo(function LyricsView({ variant = 'panel' }: LyricsViewProps) {
-  const track = usePlayerStore((s) => s.playback.currentTrack);
+  const trackId = usePlayerStore((s) => s.playback.currentTrack?.videoId ?? null);
+  const trackTitle = usePlayerStore((s) => s.playback.currentTrack?.title ?? '');
+  const trackArtist = usePlayerStore((s) => s.playback.currentTrack?.artist ?? '');
+  const trackAlbum = usePlayerStore((s) => s.playback.currentTrack?.albumName ?? null);
+  const trackDurationMs = usePlayerStore((s) => s.playback.currentTrack?.durationMs ?? null);
   const status = usePlayerStore((s) => s.playback.status);
   const seek = usePlayerStore((s) => s.seek);
+  const isLyricsOpen = usePlayerStore((s) =>
+    variant === 'fullscreen' ? s.nowPlayingOpen : s.sidePanel === 'lyrics',
+  );
 
-  const { data: doc, isLoading } = useTrackLyricsQuery(track);
+  const { data: doc, isLoading } = useTrackLyricsQuery(
+    trackId,
+    trackTitle,
+    trackArtist,
+    trackAlbum,
+    trackDurationMs,
+  );
   const { data: prefs } = useUiContentPreferencesQuery();
   const { t } = useI18n();
   const blurUnfocusedLyrics = prefs?.blurUnfocusedLyrics ?? true;
@@ -108,9 +121,11 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
     computeSyncState(lines, isSynced, isWordSynced, status, getLivePositionMs()),
   );
 
-  // On mount or track change: reset manual scroll state, scroll back to top (`scrollTop = 0`),
+  // On mount, open, or track change: reset manual scroll state, scroll back to top (`scrollTop = 0`),
   // and fetch authoritative positionMs from the Rust backend so mid-song opens snap accurately.
   useEffect(() => {
+    if (!isLyricsOpen) return;
+
     setIsUserScrolling(false);
     setSyncState(INITIAL_SYNC);
     hasInitialScrolledRef.current = false;
@@ -128,8 +143,16 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
       }, 80);
     }
 
+    if (!trackId) {
+      return () => {
+        if (scrollResetTimer !== null) {
+          window.clearTimeout(scrollResetTimer);
+        }
+      };
+    }
+
     let cancelled = false;
-    const expectedVideoId = track?.videoId;
+    const expectedVideoId = trackId;
     const initialPosMs = getLivePositionMs();
     getPlaybackState()
       .then((fresh) => {
@@ -156,7 +179,7 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
         window.clearTimeout(scrollResetTimer);
       }
     };
-  }, [track?.videoId]);
+  }, [trackId, isLyricsOpen]);
 
   // Reset initial-scroll flag and scroll container to top whenever a new lyric document loads.
   useLayoutEffect(() => {
@@ -296,7 +319,7 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
     };
   }, []);
 
-  if (!track) {
+  if (!trackId) {
     return (
       <div className="flex h-full flex-col items-center justify-center px-6 text-center text-[var(--systemTertiary)]">
         <Mic2 className="mb-3 h-8 w-8 opacity-50" />
@@ -341,10 +364,14 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
       <div
         ref={containerRef}
         onScroll={handleManualScroll}
-        className={`lyrics-fade-mask no-scrollbar flex-1 overflow-y-auto ${
+        className={`lyrics-fade-mask no-scrollbar flex-1 overflow-y-auto will-change-transform ${
           isFullscreen ? 'px-6 py-[22vh]' : 'px-4 py-14'
         }`}
-        style={{ fontFamily: 'var(--font-lyrics)' }}
+        style={{
+          fontFamily: 'var(--font-lyrics)',
+          willChange: 'transform',
+          transform: 'translateZ(0)',
+        }}
       >
         <div className={isFullscreen ? 'space-y-6' : 'space-y-4'}>
           {lines.map((line, idx) => {

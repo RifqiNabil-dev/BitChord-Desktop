@@ -103,6 +103,15 @@ fn spawn_event_bridge(
                             }),
                         );
                     }
+                    EngineEvent::VolumeChanged { volume, muted } => {
+                        let _ = app_for_events.emit(
+                            "player://volume-changed",
+                            serde_json::json!({
+                                "volume": volume,
+                                "muted": muted,
+                            }),
+                        );
+                    }
                     EngineEvent::AudioFormatChanged(payload) => {
                         let _ = app_for_events.emit("player://audio-format-changed", payload);
                     }

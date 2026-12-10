@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   Disc3,
@@ -162,6 +162,41 @@ function AmbientMeshBackdrop({
   );
 }
 
+const NowPlayingVolumeControl = memo(function NowPlayingVolumeControl() {
+  const { t } = useI18n();
+  const volume = usePlayerStore((s) => s.volume);
+  const muted = usePlayerStore((s) => s.muted);
+  const changeVolume = usePlayerStore((s) => s.changeVolume);
+  const toggleMute = usePlayerStore((s) => s.toggleMute);
+
+  return (
+    <div className="mt-5 flex w-full max-w-[315px] items-center gap-3">
+      <button
+        type="button"
+        onClick={toggleMute}
+        aria-label={muted ? t('playerUnmute') : t('playerMute')}
+        className="text-white/70 hover:text-white"
+      >
+        {muted || volume === 0 ? (
+          <VolumeX className="h-4 w-4" />
+        ) : (
+          <Volume2 className="h-4 w-4" />
+        )}
+      </button>
+      <input
+        type="range"
+        min={0}
+        max={1}
+        step={0.01}
+        value={muted ? 0 : volume}
+        onChange={(e) => changeVolume(parseFloat(e.target.value))}
+        aria-label={t('playerVolume')}
+        className="h-1 flex-1 cursor-pointer accent-white"
+      />
+    </div>
+  );
+});
+
 export function NowPlayingView() {
   const { t } = useI18n();
   const nowPlayingOpen = usePlayerStore((s) => s.nowPlayingOpen);
@@ -176,8 +211,6 @@ export function NowPlayingView() {
   const nextTrack = usePlayerStore((s) => s.nextTrack);
   const previousTrack = usePlayerStore((s) => s.previousTrack);
   const seek = usePlayerStore((s) => s.seek);
-  const changeVolume = usePlayerStore((s) => s.changeVolume);
-  const toggleMute = usePlayerStore((s) => s.toggleMute);
   const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
   const toggleQueueShuffle = usePlayerStore((s) => s.toggleQueueShuffle);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
@@ -441,31 +474,8 @@ export function NowPlayingView() {
             </button>
           </div>
 
-          {/* Volume Bar */}
-          <div className="mt-5 flex w-full max-w-[315px] items-center gap-3">
-            <button
-              type="button"
-              onClick={toggleMute}
-              aria-label={playback.muted ? t('playerUnmute') : t('playerMute')}
-              className="text-white/70 hover:text-white"
-            >
-              {playback.muted || playback.volume === 0 ? (
-                <VolumeX className="h-4 w-4" />
-              ) : (
-                <Volume2 className="h-4 w-4" />
-              )}
-            </button>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
-              value={playback.muted ? 0 : playback.volume}
-              onChange={(e) => changeVolume(parseFloat(e.target.value))}
-              aria-label={t('playerVolume')}
-              className="h-1 flex-1 cursor-pointer accent-white"
-            />
-          </div>
+          {/* Volume Bar (isolated Zustand selector so dragging never re-renders NowPlayingView/LyricsView) */}
+          <NowPlayingVolumeControl />
         </div>
 
         {/* Right Column: Karaoke Lyrics or 3-Tier Queue */}

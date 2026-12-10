@@ -343,6 +343,7 @@ pub enum EngineEvent {
     TrackChanged(Option<Track>),
     TrackEnded(PlaybackState),
     Progress { position_ms: u64, duration_ms: u64 },
+    VolumeChanged { volume: f32, muted: bool },
     AudioFormatChanged(Option<AudioFormatInfo>),
     PaletteChanged(Option<PaletteColors>),
     QueueChanged(QueueTimeline),
@@ -695,13 +696,19 @@ impl PlayerEngine {
 
     pub fn set_volume(&self, volume: f32) -> PlaybackState {
         let state = self.audio.set_volume(volume);
-        let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
+        let _ = self.events.send(EngineEvent::VolumeChanged {
+            volume: state.volume,
+            muted: state.muted,
+        });
         state
     }
 
     pub fn set_muted(&self, muted: bool) -> PlaybackState {
         let state = self.audio.set_muted(muted);
-        let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
+        let _ = self.events.send(EngineEvent::VolumeChanged {
+            volume: state.volume,
+            muted: state.muted,
+        });
         state
     }
 

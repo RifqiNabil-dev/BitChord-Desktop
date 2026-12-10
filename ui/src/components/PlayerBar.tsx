@@ -49,6 +49,8 @@ const actionBtn =
 export function PlayerBar() {
   const { t } = useI18n();
   const playback = usePlayerStore((s) => s.playback);
+  const volume = usePlayerStore((s) => s.volume);
+  const muted = usePlayerStore((s) => s.muted);
   const queue = usePlayerStore((s) => s.queue);
   const isShuffled = usePlayerStore((s) => s.isShuffled);
   const sidePanel = usePlayerStore((s) => s.sidePanel);
@@ -97,7 +99,7 @@ export function PlayerBar() {
   const isPlaying = playback.status === 'playing';
   const isLoading = playback.status === 'buffering';
   const durationMs = playback.durationMs || track?.durationMs || 0;
-  const volumeLevel = playback.muted ? 0 : playback.volume;
+  const volumeLevel = muted ? 0 : volume;
   const qualityBadge = formatAudioBadge(playback.audioFormat);
   const isLossless = Boolean(playback.audioFormat?.isLossless);
   const isHiRes = Boolean(playback.audioFormat?.isHiRes);
@@ -209,7 +211,7 @@ export function PlayerBar() {
       e.preventDefault();
       openVolume();
       const step = e.deltaY < 0 ? 0.05 : -0.05;
-      const current = usePlayerStore.getState().playback.volume;
+      const current = usePlayerStore.getState().volume;
       usePlayerStore.getState().changeVolume(Math.min(1, Math.max(0, current + step)));
     };
     el.addEventListener('wheel', onWheel, { passive: false });
@@ -608,8 +610,8 @@ export function PlayerBar() {
                 onClick={toggleMute}
                 onPointerEnter={openVolume}
                 onFocus={openVolume}
-                aria-label={playback.muted ? t('playerUnmute') : t('playerMute')}
-                aria-pressed={playback.muted}
+                aria-label={muted ? t('playerUnmute') : t('playerMute')}
+                aria-pressed={muted}
                 className={actionBtn}
               >
                 <VolumeIcon level={volumeLevel} size={20} />

@@ -169,6 +169,11 @@ export interface ProgressPayload {
   durationMs: number;
 }
 
+export interface VolumePayload {
+  volume: number;
+  muted: boolean;
+}
+
 export interface PlayVideoIdResponse {
   track: Track;
   audioFormat: AudioFormatInfo;
@@ -1340,6 +1345,13 @@ export async function listenProgress(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<ProgressPayload>('player://progress', (e) => handler(e.payload));
+}
+
+export async function listenVolumeChanged(
+  handler: (payload: VolumePayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<VolumePayload>('player://volume-changed', (e) => handler(e.payload));
 }
 
 export async function listenAudioFormatChanged(

@@ -36,6 +36,7 @@ import {
   listenProgress,
   listenQueueChanged,
   listenTrackChanged,
+  listenVolumeChanged,
   listenYouTubeAuthChanged,
 } from '@/lib/tauri';
 import { applyThemeToDocument, usePlayerStore, type NavSection } from '@/stores/usePlayerStore';
@@ -115,6 +116,9 @@ export function App() {
       listenTrackChanged((track) => usePlayerStore.getState().applyTrackChanged(track)),
       listenProgress(({ positionMs, durationMs }) =>
         usePlayerStore.getState().applyProgress(positionMs, durationMs),
+      ),
+      listenVolumeChanged(({ volume, muted }) =>
+        usePlayerStore.getState().applyVolumeChanged(volume, muted),
       ),
       listenAudioFormatChanged((fmt) => usePlayerStore.getState().applyAudioFormatChanged(fmt)),
       listenPaletteChanged((pal) => usePlayerStore.getState().applyPaletteChanged(pal)),
@@ -247,10 +251,10 @@ export function App() {
         store.previousTrack();
       } else if (e.ctrlKey && e.key === 'ArrowUp') {
         e.preventDefault();
-        store.changeVolume(Math.min(1, store.playback.volume + 0.05));
+        store.changeVolume(Math.min(1, store.volume + 0.05));
       } else if (e.ctrlKey && e.key === 'ArrowDown') {
         e.preventDefault();
-        store.changeVolume(Math.max(0, store.playback.volume - 0.05));
+        store.changeVolume(Math.max(0, store.volume - 0.05));
       }
     };
 

@@ -537,17 +537,24 @@ impl AudioEngine {
 
     pub fn set_volume(&self, volume: f32) -> PlaybackState {
         let clamped = volume.clamp(0.0, 1.0);
+        let muted = clamped == 0.0;
         self.atomics.set_volume(clamped);
-        let mut guard = self.state.write().expect("playback state lock poisoned");
-        guard.volume = clamped;
-        guard.clone()
+        self.atomics.is_muted.store(muted, Ordering::Relaxed);
+        {
+            let mut guard = self.state.write().expect("playback state lock poisoned");
+            guard.volume = clamped;
+            guard.muted = muted;
+        }
+        self.playback_state()
     }
 
     pub fn set_muted(&self, muted: bool) -> PlaybackState {
         self.atomics.is_muted.store(muted, Ordering::Relaxed);
-        let mut guard = self.state.write().expect("playback state lock poisoned");
-        guard.muted = muted;
-        guard.clone()
+        {
+            let mut guard = self.state.write().expect("playback state lock poisoned");
+            guard.muted = muted;
+        }
+        self.playback_state()
     }
 
     pub fn set_crossfade_seconds(&self, seconds: f32) -> PlaybackState {

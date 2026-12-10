@@ -226,9 +226,52 @@ export function getLiveDurationMs(): number {
   return playbackClock.durationMs;
 }
 
+const VOLUME_IPC_THROTTLE_MS = 45;
+let pendingVolumeValue: number | null = null;
+let volumeThrottleTimer: number | null = null;
+let lastVolumeDispatchAt = 0;
+
+function flushVolumeIpc(value: number): void {
+  lastVolumeDispatchAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  void setVolume(value).catch(() => {
+    // Non-fatal in non-Tauri browser preview.
+  });
+}
+
+function scheduleVolumeIpc(value: number): void {
+  pendingVolumeValue = value;
+  if (typeof window === 'undefined') {
+    pendingVolumeValue = null;
+    flushVolumeIpc(value);
+    return;
+  }
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const elapsed = now - lastVolumeDispatchAt;
+
+  if (elapsed >= VOLUME_IPC_THROTTLE_MS && volumeThrottleTimer === null) {
+    pendingVolumeValue = null;
+    flushVolumeIpc(value);
+    return;
+  }
+
+  if (volumeThrottleTimer === null) {
+    const delay = Math.max(0, VOLUME_IPC_THROTTLE_MS - elapsed);
+    volumeThrottleTimer = window.setTimeout(() => {
+      volumeThrottleTimer = null;
+      if (pendingVolumeValue !== null) {
+        const nextVal = pendingVolumeValue;
+        pendingVolumeValue = null;
+        flushVolumeIpc(nextVal);
+      }
+    }, delay);
+  }
+}
+
 interface PlayerStore {
   /* Playback & Queue */
   playback: PlaybackState;
+  volume: number;
+  muted: boolean;
   queue: QueueTimeline;
   isShuffled: boolean;
   palette: PaletteColors | null;
@@ -262,6 +305,7 @@ interface PlayerStore {
   applyStateChanged: (next: PlaybackState) => void;
   applyTrackChanged: (track: Track | null) => void;
   applyProgress: (positionMs: number, durationMs: number) => void;
+  applyVolumeChanged: (volume: number, muted: boolean) => void;
   applyAudioFormatChanged: (format: AudioFormatInfo | null) => void;
   applyPaletteChanged: (palette: PaletteColors | null) => void;
   applyQueueChanged: (queue: QueueTimeline) => void;
@@ -358,6 +402,8 @@ export function applyThemeToDocument(theme: ThemeMode): void {
 
 export const usePlayerStore = create<PlayerStore>((set, get) => ({
   playback: INITIAL_PLAYBACK,
+  volume: INITIAL_PLAYBACK.volume,
+  muted: INITIAL_PLAYBACK.muted,
   queue: INITIAL_QUEUE,
   isShuffled: false,
   palette: null,
@@ -395,7 +441,13 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
       playbackClock.status = playback.status;
       playbackClock.isScrubbing = false;
       syncClockInterpolation();
-      set({ playback, queue, isShuffled: Boolean(queue.shuffleEnabled) });
+      set({
+        playback,
+        volume: playback.volume,
+        muted: playback.muted,
+        queue,
+        isShuffled: Boolean(queue.shuffleEnabled),
+      });
       notifyClockListeners();
       if (playback.currentTrack?.thumbnailUrl) {
         extractTrackPalette(playback.currentTrack.thumbnailUrl)
@@ -422,6 +474,8 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     syncClockInterpolation();
     set((state) => ({
       playback: next,
+      volume: next.volume,
+      muted: next.muted,
       isScrubbing: stopped ? false : state.isScrubbing,
     }));
     notifyClockListeners();
@@ -502,6 +556,15 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
         },
       }));
     }
+  },
+
+  applyVolumeChanged: (volume, muted) => {
+    // Ignore stale in-flight backend echoes while a throttled drag is still pending.
+    if (volumeThrottleTimer !== null || pendingVolumeValue !== null) return;
+    const clamped = Math.min(1, Math.max(0, volume));
+    const current = get();
+    if (current.volume === clamped && current.muted === muted) return;
+    set({ volume: clamped, muted });
   },
 
   applyAudioFormatChanged: (format) => {
@@ -835,16 +898,18 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
   changeVolume: async (volume) => {
     const clamped = Math.min(1, Math.max(0, volume));
-    set((state) => ({ playback: { ...state.playback, volume: clamped, muted: clamped === 0 } }));
-    const next = await setVolume(clamped);
-    get().applyStateChanged(next);
+    set({ volume: clamped, muted: clamped === 0 });
+    scheduleVolumeIpc(clamped);
   },
 
   toggleMute: async () => {
-    const muted = !get().playback.muted;
-    set((state) => ({ playback: { ...state.playback, muted } }));
-    const next = await setMuted(muted);
-    get().applyStateChanged(next);
+    const nextMuted = !get().muted;
+    set({ muted: nextMuted });
+    try {
+      await setMuted(nextMuted);
+    } catch {
+      // Non-fatal in non-Tauri browser preview.
+    }
   },
 
   changeCrossfade: async (seconds) => {

@@ -167,23 +167,29 @@ export function useArtistDetailQuery(browseId: string | null) {
   });
 }
 
-export function useTrackLyricsQuery(track: Track | null) {
+export function useTrackLyricsQuery(
+  videoId: string | null | undefined,
+  title: string,
+  artist: string,
+  album?: string | null,
+  trackDurationMs?: number | null,
+) {
   const playbackDurationMs = usePlayerStore((s) => s.playback.durationMs);
   const effectiveDurationMs =
-    (playbackDurationMs > 0 ? playbackDurationMs : null) ?? track?.durationMs ?? null;
+    (playbackDurationMs > 0 ? playbackDurationMs : null) ?? trackDurationMs ?? null;
   const durationSecs = effectiveDurationMs ? Math.round(effectiveDurationMs / 1000) : 0;
 
   return useQuery({
-    queryKey: ['lyrics', track?.videoId, track?.title, track?.artist, durationSecs],
+    queryKey: ['lyrics', videoId ?? null, title, artist, durationSecs],
     queryFn: () =>
       fetchLyrics({
-        title: track!.title,
-        artist: track!.artist,
-        album: track!.albumName,
+        title,
+        artist,
+        album: album ?? null,
         durationMs: effectiveDurationMs,
-        videoId: track!.videoId,
+        videoId: videoId ?? null,
       }),
-    enabled: Boolean(track && track.title.trim().length > 0),
+    enabled: Boolean(videoId && title.trim().length > 0),
     staleTime: 10 * 60_000,
     retry: 1,
   });
