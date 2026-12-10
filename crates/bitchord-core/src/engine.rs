@@ -2166,7 +2166,10 @@ mod tests {
         let st = engine.set_volume(0.65);
         assert!((st.volume - 0.65).abs() < 1e-6);
         let ev = rx.try_recv().unwrap();
-        assert!(matches!(ev, EngineEvent::StateChanged(_)));
+        assert!(matches!(
+            ev,
+            EngineEvent::VolumeChanged { volume, muted: false } if (volume - 0.65).abs() < 1e-6
+        ));
     }
 
     #[test]

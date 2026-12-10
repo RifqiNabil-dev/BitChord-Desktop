@@ -227,6 +227,30 @@ fn has_explicit_badge(renderer: &Value) -> Option<bool> {
     None
 }
 
+fn is_non_atv_video_type(video_type: Option<&str>) -> bool {
+    video_type
+        .map(str::trim)
+        .is_some_and(|vt| !vt.is_empty() && vt != "MUSIC_VIDEO_TYPE_ATV")
+}
+
+fn has_widescreen_thumbnail(node: &Value) -> bool {
+    let Some(thumbs) = node
+        .get("musicThumbnailRenderer")
+        .and_then(|r| r.get("thumbnail"))
+        .and_then(|t| t.get("thumbnails"))
+        .or_else(|| node.get("thumbnails"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+
+    thumbs.iter().any(|t| {
+        let width = t.get("width").and_then(Value::as_u64).unwrap_or(0);
+        let height = t.get("height").and_then(Value::as_u64).unwrap_or(0);
+        width > 0 && height > 0 && width > height.saturating_add(4)
+    })
+}
+
 /// Parses a `musicResponsiveListItemRenderer` (used in Search, Home shelves, Playlists).
 pub fn parse_responsive_list_item(item: &Value) -> Option<Track> {
     let video_id = item
@@ -333,8 +357,13 @@ pub fn parse_responsive_list_item(item: &Value) -> Option<Track> {
         .or_else(|| {
             item.pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
         })
+        .or_else(|| {
+            item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+        })
         .and_then(Value::as_str);
-    if matches!(video_type, Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC")) {
+    if is_non_atv_video_type(video_type)
+        || item.get("thumbnail").is_some_and(has_widescreen_thumbnail)
+    {
         is_video = true;
     }
 
@@ -424,19 +453,21 @@ pub fn parse_two_row_item(item: &Value) -> Option<Track> {
             item.pointer("/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
         })
         .and_then(Value::as_str);
-    let is_video = matches!(
-        video_type,
-        Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC")
-    ) || item
-        .pointer("/subtitle/runs")
-        .and_then(Value::as_array)
-        .is_some_and(|runs| {
-            runs.iter().any(|r| {
-                r.get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("Video"))
-            })
-        });
+    let is_video = is_non_atv_video_type(video_type)
+        || item
+            .get("thumbnailRenderer")
+            .is_some_and(has_widescreen_thumbnail)
+        || item.get("thumbnail").is_some_and(has_widescreen_thumbnail)
+        || item
+            .pointer("/subtitle/runs")
+            .and_then(Value::as_array)
+            .is_some_and(|runs| {
+                runs.iter().any(|r| {
+                    r.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("Video"))
+                })
+            });
 
     let thumbnail_url = item
         .get("thumbnailRenderer")
@@ -2645,5 +2676,123 @@ mod tests {
         assert_eq!(next_feed.shelves[0].items[0].kind, CatalogItemKind::Playlist);
         assert_eq!(next_feed.shelves[0].items[0].id, "VLPL_featured_1");
         assert_eq!(next_feed.shelves[0].items[0].title, "Indie Essentials");
+    }
+
+    #[test]
+    fn test_detects_privately_owned_and_widescreen_video_as_non_atv() {
+        let responsive_item = json!({
+            "playlistItemData": { "videoId": "vid_priv_1" },
+            "thumbnail": {
+                "musicThumbnailRenderer": {
+                    "thumbnail": {
+                        "thumbnails": [
+                            { "url": "https://i.ytimg.com/vi/vid_priv_1/hqdefault.jpg", "width": 226, "height": 127 }
+                        ]
+                    }
+                }
+            },
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [{
+                                "text": "Midnight City (Official)",
+                                "navigationEndpoint": {
+                                    "watchEndpoint": {
+                                        "videoId": "vid_priv_1",
+                                        "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": {
+                                                "musicVideoType": "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK"
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [
+                                { "text": "M83" },
+                                { "text": " • " },
+                                { "text": "4:03" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+
+        let track = parse_responsive_list_item(&responsive_item).expect("track should parse");
+        assert_eq!(track.video_id, "vid_priv_1");
+        assert!(track.is_video);
+
+        // Also verify a two-row item with widescreen thumbnail (226x127) and no "Video" text.
+        let two_row_item = json!({
+            "title": { "runs": [{ "text": "Midnight City (Live)" }] },
+            "subtitle": { "runs": [{ "text": "M83" }] },
+            "thumbnailRenderer": {
+                "musicThumbnailRenderer": {
+                    "thumbnail": {
+                        "thumbnails": [
+                            { "url": "https://i.ytimg.com/vi/vid_wide_2/hqdefault.jpg", "width": 226, "height": 127 }
+                        ]
+                    }
+                }
+            },
+            "navigationEndpoint": {
+                "watchEndpoint": {
+                    "videoId": "vid_wide_2",
+                    "watchEndpointMusicSupportedConfigs": {
+                        "watchEndpointMusicConfig": {
+                            "musicVideoType": "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK"
+                        }
+                    }
+                }
+            }
+        });
+
+        let two_row_track = parse_two_row_item(&two_row_item).expect("two-row track should parse");
+        assert_eq!(two_row_track.video_id, "vid_wide_2");
+        assert!(two_row_track.is_video);
+
+        // Ensure standard 1:1 ATV track remains is_video == false.
+        let atv_item = json!({
+            "playlistItemData": { "videoId": "atv_square_1" },
+            "thumbnail": {
+                "musicThumbnailRenderer": {
+                    "thumbnail": {
+                        "thumbnails": [
+                            { "url": "https://lh3.googleusercontent.com/cover", "width": 226, "height": 226 }
+                        ]
+                    }
+                }
+            },
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [{
+                                "text": "Midnight City",
+                                "navigationEndpoint": {
+                                    "watchEndpoint": {
+                                        "videoId": "atv_square_1",
+                                        "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": {
+                                                "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            ]
+        });
+        let atv_track = parse_responsive_list_item(&atv_item).expect("atv track should parse");
+        assert!(!atv_track.is_video);
     }
 }

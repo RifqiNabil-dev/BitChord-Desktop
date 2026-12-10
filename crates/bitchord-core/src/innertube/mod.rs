@@ -709,7 +709,8 @@ impl InnerTubeClient {
             return Ok(None);
         }
 
-        let candidates = self.search(&query, SearchFilter::Songs).await?;
+        let mut candidates = self.search(&query, SearchFilter::Songs).await?;
+        candidates.sort_by_key(|c| u8::from(c.album_id.is_none() && c.album_name.is_none()));
         let target_title_tokens: Vec<String> = clean_title
             .to_lowercase()
             .split(|c: char| !c.is_alphanumeric())

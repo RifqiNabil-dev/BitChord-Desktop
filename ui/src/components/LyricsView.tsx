@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Mic2, Sparkles } from 'lucide-react';
+import { Mic2, Minus, Plus, Sparkles } from 'lucide-react';
 import { useTrackLyricsQuery, useUiContentPreferencesQuery } from '@/hooks/useMusicQueries';
 import { useI18n } from '@/lib/i18n';
 import { getPlaybackState, type LyricLine, type PlaybackState } from '@/lib/tauri';
@@ -16,6 +16,69 @@ interface LyricsViewProps {
 
 const DISTANCE_OPACITY = [1.0, 0.72, 0.56, 0.44, 0.34];
 const DISTANCE_BLUR_PX = [0, 1.1, 2.0, 2.8, 3.4];
+
+const LYRICS_OFFSETS_STORAGE_KEY = 'bitchord-lyrics-offsets-v1';
+const LYRICS_OFFSET_STEP_MS = 500;
+const LYRICS_OFFSET_MIN_MS = -30_000;
+const LYRICS_OFFSET_MAX_MS = 30_000;
+const LYRICS_OFFSETS_MAX_ENTRIES = 200;
+
+function clampOffsetMs(ms: number): number {
+  if (!Number.isFinite(ms)) return 0;
+  return Math.max(LYRICS_OFFSET_MIN_MS, Math.min(LYRICS_OFFSET_MAX_MS, Math.round(ms)));
+}
+
+function readLyricsOffsets(): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(LYRICS_OFFSETS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, number> = {};
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        result[key] = clampOffsetMs(val);
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function loadLyricsOffsetMs(videoId: string | null): number {
+  if (!videoId) return 0;
+  const map = readLyricsOffsets();
+  return map[videoId] ?? 0;
+}
+
+function saveLyricsOffsetMs(videoId: string, offsetMs: number): void {
+  try {
+    const map = readLyricsOffsets();
+    const clamped = clampOffsetMs(offsetMs);
+    delete map[videoId];
+    if (clamped !== 0) {
+      map[videoId] = clamped;
+    }
+    const keys = Object.keys(map);
+    if (keys.length > LYRICS_OFFSETS_MAX_ENTRIES) {
+      const excess = keys.length - LYRICS_OFFSETS_MAX_ENTRIES;
+      for (let i = 0; i < excess; i++) {
+        delete map[keys[i]];
+      }
+    }
+    window.localStorage.setItem(LYRICS_OFFSETS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota or private mode errors.
+  }
+}
+
+function formatOffsetSeconds(offsetMs: number): string {
+  const secs = offsetMs / 1000;
+  if (offsetMs > 0) return `+${secs.toFixed(1)}s`;
+  if (offsetMs < 0) return `${secs.toFixed(1)}s`;
+  return '0.0s';
+}
 
 function findActiveLineIndex(lines: LyricLine[], positionMs: number): number {
   let active = -1;
@@ -114,11 +177,35 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
   const isWordSynced = doc?.syncType === 'wordSynced';
   const isSynced = isWordSynced || doc?.syncType === 'lineSynced';
 
+  // Per-track lyrics sync offset (persisted in localStorage).
+  const [offsetState, setOffsetState] = useState<{ trackId: string | null; ms: number }>(() => ({
+    trackId,
+    ms: loadLyricsOffsetMs(trackId),
+  }));
+  const offsetMs = offsetState.trackId === trackId ? offsetState.ms : loadLyricsOffsetMs(trackId);
+
+  useEffect(() => {
+    setOffsetState({ trackId, ms: loadLyricsOffsetMs(trackId) });
+  }, [trackId]);
+
+  const updateOffsetMs = (nextMs: number) => {
+    if (!trackId) return;
+    const clamped = clampOffsetMs(nextMs);
+    setOffsetState({ trackId, ms: clamped });
+    saveLyricsOffsetMs(trackId, clamped);
+  };
+
   // Always start with manual scroll pause disabled when LyricsView mounts/opens.
   const [isUserScrolling, setIsUserScrolling] = useState(false);
   // Synchronously compute active line index on initial render from current positionMs.
   const [syncState, setSyncState] = useState<LyricSyncState>(() =>
-    computeSyncState(lines, isSynced, isWordSynced, status, getLivePositionMs()),
+    computeSyncState(
+      lines,
+      isSynced,
+      isWordSynced,
+      status,
+      Math.max(0, getLivePositionMs() + offsetMs),
+    ),
   );
 
   // On mount, open, or track change: reset manual scroll state, scroll back to top (`scrollTop = 0`),
@@ -206,7 +293,13 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
     }
 
     const evaluate = () => {
-      const next = computeSyncState(lines, isSynced, isWordSynced, status, getLivePositionMs());
+      const next = computeSyncState(
+        lines,
+        isSynced,
+        isWordSynced,
+        status,
+        Math.max(0, getLivePositionMs() + offsetMs),
+      );
       setSyncState((prev) => {
         if (
           prev.activeLineIndex === next.activeLineIndex &&
@@ -255,12 +348,18 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
       unsubscribe();
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isSynced, isWordSynced, lines, status]);
+  }, [isSynced, isWordSynced, lines, status, offsetMs]);
 
   // Synchronous active state on the very first render after lyrics load (before effect runs).
   const effectiveSync =
     isSynced && lines.length > 0 && syncState.activeLineIndex === -1 && !hasInitialScrolledRef.current
-      ? computeSyncState(lines, isSynced, isWordSynced, status, getLivePositionMs())
+      ? computeSyncState(
+          lines,
+          isSynced,
+          isWordSynced,
+          status,
+          Math.max(0, getLivePositionMs() + offsetMs),
+        )
       : syncState;
   const { activeLineIndex, activeWordIndex, showInterlude } = effectiveSync;
 
@@ -409,7 +508,7 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
                   onClick={() => {
                     if (line.startMs != null) {
                       setIsUserScrolling(false);
-                      seek(line.startMs);
+                      seek(Math.max(0, line.startMs - offsetMs));
                     }
                   }}
                   className={`block w-full leading-[1.22] font-bold tracking-[-0.015em] transition-[opacity,transform,filter] duration-250 ${
@@ -462,8 +561,44 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
         </div>
       </div>
 
-      {/* Provider Pill: semi-transparent without backdrop-filter */}
+      {/* Sync Offset & Provider Pills: semi-transparent without backdrop-filter */}
       <div className="pointer-events-none absolute right-3 bottom-3 flex items-center gap-1.5">
+        {isSynced && (
+          <div
+            className="pointer-events-auto inline-flex items-center rounded-full border border-white/15 bg-black/55 p-0.5 text-[10px] font-semibold text-white/85"
+            title="Lyrics sync offset"
+          >
+            <button
+              type="button"
+              onClick={() => updateOffsetMs(offsetMs - LYRICS_OFFSET_STEP_MS)}
+              disabled={offsetMs <= LYRICS_OFFSET_MIN_MS}
+              aria-label="Delay lyrics by 0.5 seconds"
+              className="flex h-5 w-5 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/15 hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
+            >
+              <Minus className="h-2.5 w-2.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => updateOffsetMs(0)}
+              title="Reset lyrics sync offset"
+              aria-label={`Lyrics sync offset ${formatOffsetSeconds(offsetMs)}, click to reset`}
+              className={`min-w-[38px] px-1 text-center font-mono text-[10px] tabular-nums transition-colors hover:text-white ${
+                offsetMs !== 0 ? 'text-[var(--keyColor)]' : 'text-white/80'
+              }`}
+            >
+              {formatOffsetSeconds(offsetMs)}
+            </button>
+            <button
+              type="button"
+              onClick={() => updateOffsetMs(offsetMs + LYRICS_OFFSET_STEP_MS)}
+              disabled={offsetMs >= LYRICS_OFFSET_MAX_MS}
+              aria-label="Advance lyrics by 0.5 seconds"
+              className="flex h-5 w-5 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/15 hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
+            >
+              <Plus className="h-2.5 w-2.5" />
+            </button>
+          </div>
+        )}
         <span className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/50 px-2.5 py-1 text-[10px] font-semibold text-white/85">
           <Sparkles className="h-3 w-3 text-[var(--keyColor)]" />
           <span>{doc.provider}</span>
