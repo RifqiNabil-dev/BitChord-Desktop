@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -25,6 +27,182 @@ use crate::palette::extract_palette_from_url;
 use crate::storage::Database;
 
 const YOUTUBE_AUTH_PROVIDER: &str = "youtube_music";
+const AUTOPLAY_MIN_UPCOMING: usize = 3;
+const MAX_SESSION_HISTORY_IDS: usize = 200;
+
+/// Filters YouTube Music radio candidates so the current track, existing queue items
+/// (`UserQueue` / `Context` / existing `Autoplay`), and recently played session tracks
+/// are never duplicated in the `Autoplay` tier.
+fn filter_autoplay_candidates(
+    candidates: Vec<Track>,
+    current_video_id: &str,
+    existing_queue_ids: &HashSet<String>,
+    played_session_ids: &HashSet<String>,
+) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    let trimmed_cur = current_video_id.trim();
+    if !trimmed_cur.is_empty() {
+        seen.insert(trimmed_cur.to_string());
+    }
+    let mut filtered = Vec::new();
+    for mut track in candidates {
+        let vid = track.video_id.trim();
+        if vid.is_empty()
+            || is_local_track_id(vid)
+            || existing_queue_ids.contains(vid)
+            || played_session_ids.contains(vid)
+            || !seen.insert(vid.to_string())
+        {
+            continue;
+        }
+        track.queue_tier = QueueTier::Autoplay;
+        track.queue_entry_id = None;
+        track.playback_source = None;
+        filtered.push(track);
+    }
+    filtered
+}
+
+fn record_session_video_id(played: &Mutex<HashSet<String>>, video_id: &str) {
+    let vid = video_id.trim();
+    if vid.is_empty() || is_local_track_id(vid) {
+        return;
+    }
+    if let Ok(mut set) = played.lock() {
+        if set.len() >= MAX_SESSION_HISTORY_IDS {
+            set.clear();
+        }
+        set.insert(vid.to_string());
+    }
+}
+
+fn track_entry_key(track: &Track) -> String {
+    track
+        .queue_entry_id
+        .clone()
+        .unwrap_or_else(|| track.video_id.clone())
+}
+
+/// Runs a blocking audio-thread channel wait without starving the Tokio multi-threaded worker pool.
+fn run_blocking_audio<F, T>(f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
+struct InFlightKeyGuard {
+    slot: Arc<Mutex<Option<String>>>,
+    expected: String,
+}
+
+impl Drop for InFlightKeyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            if guard.as_deref() == Some(self.expected.as_str()) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+/// Fetches YouTube Music radio (`RDAMVM<video_id>`) asynchronously and updates the
+/// `Autoplay` tier of `QueueTimeline`, emitting `EngineEvent::QueueChanged`.
+async fn fetch_and_apply_autoplay(
+    innertube: InnerTubeClient,
+    queue: Arc<RwLock<QueueTimeline>>,
+    played_session_ids: Arc<Mutex<HashSet<String>>>,
+    autoplay_fetch_gen: Arc<AtomicU64>,
+    events: broadcast::Sender<EngineEvent>,
+    force_replace: bool,
+) -> CoreResult<QueueTimeline> {
+    let (seed_video_id, should_fetch) = {
+        let q = queue.read().expect("queue lock poisoned");
+        if !q.autoplay_enabled {
+            return Ok(q.clone());
+        }
+        let seed = q
+            .current_track()
+            .map(|t| t.video_id.trim().to_string())
+            .filter(|id| !id.is_empty() && !is_local_track_id(id));
+        let need = force_replace || q.upcoming_autoplay_count() < AUTOPLAY_MIN_UPCOMING;
+        (seed, need)
+    };
+
+    let Some(seed_video_id) = seed_video_id else {
+        return Ok(queue.read().expect("queue lock poisoned").clone());
+    };
+    if !should_fetch {
+        return Ok(queue.read().expect("queue lock poisoned").clone());
+    }
+
+    let gen = autoplay_fetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let watch_queue = innertube.next(&seed_video_id).await?;
+
+    // Discard stale responses if another refresh started or playback moved on.
+    if autoplay_fetch_gen.load(Ordering::Acquire) != gen {
+        return Ok(queue.read().expect("queue lock poisoned").clone());
+    }
+
+    let played_snapshot = played_session_ids
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+
+    let (changed, snapshot) = {
+        let mut q = queue.write().expect("queue lock poisoned");
+        if !q.autoplay_enabled {
+            return Ok(q.clone());
+        }
+        let active_matches = q
+            .current_track()
+            .is_some_and(|t| t.video_id.trim() == seed_video_id);
+        if !active_matches {
+            return Ok(q.clone());
+        }
+
+        let existing_ids: HashSet<String> = if force_replace {
+            // When replacing upcoming autoplay, exclude current track, history, UserQueue, and Context.
+            let start = q.current_index.map(|i| i + 1).unwrap_or(0);
+            q.tracks
+                .iter()
+                .enumerate()
+                .filter(|(idx, t)| *idx < start || t.queue_tier != QueueTier::Autoplay)
+                .map(|(_, t)| t.video_id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect()
+        } else {
+            q.existing_video_ids()
+        };
+
+        let candidates = filter_autoplay_candidates(
+            watch_queue.tracks,
+            &seed_video_id,
+            &existing_ids,
+            &played_snapshot,
+        );
+
+        if force_replace {
+            q.replace_upcoming_autoplay(candidates);
+            (true, q.clone())
+        } else if !candidates.is_empty() {
+            q.append_autoplay(candidates);
+            (true, q.clone())
+        } else {
+            (false, q.clone())
+        }
+    };
+
+    if changed {
+        let _ = events.send(EngineEvent::QueueChanged(snapshot.clone()));
+    }
+    Ok(snapshot)
+}
 
 #[derive(Debug, Clone)]
 struct ActiveListenSession {
@@ -200,6 +378,12 @@ pub struct PlayerEngine {
     pub discord: Arc<DiscordRpcManager>,
     pub queue: Arc<RwLock<QueueTimeline>>,
     history_tracker: Arc<Mutex<PlaybackHistoryTracker>>,
+    played_session_ids: Arc<Mutex<HashSet<String>>>,
+    autoplay_fetch_gen: Arc<AtomicU64>,
+    play_request_gen: Arc<AtomicU64>,
+    prebuffered_entry_key: Arc<Mutex<Option<String>>>,
+    prebuffer_in_flight_key: Arc<Mutex<Option<String>>>,
+    runtime_handle: Arc<RwLock<Option<tokio::runtime::Handle>>>,
     events: broadcast::Sender<EngineEvent>,
 }
 
@@ -245,7 +429,17 @@ impl PlayerEngine {
             audio.update_dsp_settings(saved_dsp);
         }
         let lyrics = LyricsManager::with_context(Arc::clone(&db), innertube.clone());
-        let queue = Arc::new(RwLock::new(QueueTimeline::new()));
+        let initial_autoplay_enabled = db.get_autoplay_enabled().unwrap_or(true);
+        let mut initial_queue = QueueTimeline::new();
+        initial_queue.autoplay_enabled = initial_autoplay_enabled;
+        let queue = Arc::new(RwLock::new(initial_queue));
+        let played_session_ids = Arc::new(Mutex::new(HashSet::new()));
+        let autoplay_fetch_gen = Arc::new(AtomicU64::new(0));
+        let play_request_gen = Arc::new(AtomicU64::new(0));
+        let prebuffered_entry_key = Arc::new(Mutex::new(None));
+        let prebuffer_in_flight_key = Arc::new(Mutex::new(None));
+        let runtime_handle: Arc<RwLock<Option<tokio::runtime::Handle>>> =
+            Arc::new(RwLock::new(None));
         let (events, _) = broadcast::channel(64);
 
         let initial_discord_settings = db.get_discord_rpc_settings().unwrap_or_default();
@@ -264,16 +458,27 @@ impl PlayerEngine {
         let discord_cb = Arc::clone(&discord);
         let db_cb = Arc::clone(&db);
         let history_cb = Arc::clone(&history_tracker);
+        let played_cb = Arc::clone(&played_session_ids);
+        let autoplay_gen_cb = Arc::clone(&autoplay_fetch_gen);
+        let prebuf_key_cb = Arc::clone(&prebuffered_entry_key);
+        let rt_cb = Arc::clone(&runtime_handle);
+        let innertube_cb = innertube.clone();
         audio.set_event_callback(move |ev| match ev {
             AudioPipelineEvent::TrackPromoted { track, format } => {
+                if let Ok(mut key) = prebuf_key_cb.lock() {
+                    *key = None;
+                }
+                record_session_video_id(&played_cb, &track.video_id);
                 if let Ok(mut tracker) = history_cb.lock() {
                     tracker.start_session(&db_cb, track.clone(), Some(format.source_name.clone()));
                 }
-                let snapshot = if let Ok(mut q) = queue_cb.write() {
+                let (snapshot, needs_autoplay_topup) = if let Ok(mut q) = queue_cb.write() {
                     let _ = q.advance_next();
-                    Some(q.clone())
+                    let need = q.autoplay_enabled
+                        && q.upcoming_autoplay_count() < AUTOPLAY_MIN_UPCOMING;
+                    (Some(q.clone()), need)
                 } else {
-                    None
+                    (None, false)
                 };
                 let promoted_state = PlaybackState {
                     status: PlaybackStatus::Playing,
@@ -290,6 +495,26 @@ impl PlayerEngine {
                 let _ = events_cb.send(EngineEvent::AudioFormatChanged(Some(format)));
                 if let Some(q) = snapshot {
                     let _ = events_cb.send(EngineEvent::QueueChanged(q));
+                }
+                if needs_autoplay_topup {
+                    if let Ok(guard) = rt_cb.read() {
+                        if let Some(handle) = guard.as_ref() {
+                            let it = innertube_cb.clone();
+                            let q_arc = Arc::clone(&queue_cb);
+                            let p_arc = Arc::clone(&played_cb);
+                            let g_arc = Arc::clone(&autoplay_gen_cb);
+                            let ev_tx = events_cb.clone();
+                            handle.spawn(async move {
+                                if let Err(err) = fetch_and_apply_autoplay(
+                                    it, q_arc, p_arc, g_arc, ev_tx, false,
+                                )
+                                .await
+                                {
+                                    tracing::debug!(%err, "Background AutoPlay radio top-up failed");
+                                }
+                            });
+                        }
+                    }
                 }
             }
             AudioPipelineEvent::TrackReplayed(state) => {
@@ -310,6 +535,9 @@ impl PlayerEngine {
                 let _ = events_cb.send(EngineEvent::StateChanged(state));
             }
             AudioPipelineEvent::TrackEnded(state) => {
+                if let Ok(mut key) = prebuf_key_cb.lock() {
+                    *key = None;
+                }
                 if let Ok(mut tracker) = history_cb.lock() {
                     tracker.finalize_current(&db_cb);
                 }
@@ -341,6 +569,12 @@ impl PlayerEngine {
             discord,
             queue,
             history_tracker,
+            played_session_ids,
+            autoplay_fetch_gen,
+            play_request_gen,
+            prebuffered_entry_key,
+            prebuffer_in_flight_key,
+            runtime_handle,
             events,
         })
     }
@@ -380,6 +614,9 @@ impl PlayerEngine {
     }
 
     pub fn stop(&self) -> PlaybackState {
+        if let Ok(mut key) = self.prebuffered_entry_key.lock() {
+            *key = None;
+        }
         let state = self.audio.stop();
         if let Ok(mut tracker) = self.history_tracker.lock() {
             tracker.finalize_current(&self.db);
@@ -512,6 +749,81 @@ impl PlayerEngine {
             .clone()
     }
 
+    /// Returns whether YouTube Music AutoPlay radio is currently enabled.
+    pub fn get_autoplay_enabled(&self) -> bool {
+        self.queue
+            .read()
+            .expect("queue lock poisoned")
+            .autoplay_enabled
+    }
+
+    /// Enables or disables AutoPlay, persists the choice to SQLite `app_settings`,
+    /// emits `EngineEvent::QueueChanged`, and populates/clears the `Autoplay` tier.
+    pub async fn set_autoplay_enabled(&self, enabled: bool) -> CoreResult<QueueTimeline> {
+        self.db.set_autoplay_enabled(enabled)?;
+        let snapshot = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            q.set_autoplay_enabled(enabled);
+            q.clone()
+        };
+        if !enabled {
+            self.autoplay_fetch_gen.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut key) = self.prebuffered_entry_key.lock() {
+                *key = None;
+            }
+            self.audio.clear_standby();
+        }
+        let _ = self.events.send(EngineEvent::QueueChanged(snapshot.clone()));
+
+        if enabled {
+            match self.refresh_autoplay_queue().await {
+                Ok(updated) => return Ok(updated),
+                Err(err) => {
+                    tracing::warn!(%err, "Failed to populate AutoPlay queue immediately after enabling");
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// Refreshes the `Autoplay` tier from YouTube Music Radio (`RDAMVM<current_video_id>`),
+    /// filtering duplicates against the active track, queue tiers, and session history.
+    pub async fn refresh_autoplay_queue(&self) -> CoreResult<QueueTimeline> {
+        fetch_and_apply_autoplay(
+            self.innertube.clone(),
+            Arc::clone(&self.queue),
+            Arc::clone(&self.played_session_ids),
+            Arc::clone(&self.autoplay_fetch_gen),
+            self.events.clone(),
+            true,
+        )
+        .await
+    }
+
+    fn spawn_background_autoplay(&self, force_replace: bool) {
+        let handle = tokio::runtime::Handle::try_current().ok().or_else(|| {
+            self.runtime_handle
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+        });
+        let Some(handle) = handle else {
+            return;
+        };
+        let it = self.innertube.clone();
+        let q_arc = Arc::clone(&self.queue);
+        let p_arc = Arc::clone(&self.played_session_ids);
+        let g_arc = Arc::clone(&self.autoplay_fetch_gen);
+        let ev_tx = self.events.clone();
+        handle.spawn(async move {
+            if let Err(err) =
+                fetch_and_apply_autoplay(it, q_arc, p_arc, g_arc, ev_tx, force_replace).await
+            {
+                tracing::debug!(%err, "Background AutoPlay radio fetch failed");
+            }
+        });
+    }
+
     pub fn play_next(&self, track: Track) -> QueueTimeline {
         let snapshot = {
             let mut q = self.queue.write().expect("queue lock poisoned");
@@ -592,7 +904,49 @@ impl PlayerEngine {
         &self,
         mut track: Track,
         output_supports_lossless: bool,
+        force_refresh_autoplay: bool,
     ) -> CoreResult<AudioFormatInfo> {
+        let req_gen = self.play_request_gen.fetch_add(1, Ordering::AcqRel) + 1;
+
+        // Capture the active Tokio runtime handle so decoder-thread callbacks
+        // (gapless TrackPromoted) can spawn async AutoPlay top-ups.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Ok(mut slot) = self.runtime_handle.write() {
+                *slot = Some(handle);
+            }
+        }
+        if let Ok(mut key) = self.prebuffered_entry_key.lock() {
+            *key = None;
+        }
+        record_session_video_id(&self.played_session_ids, &track.video_id);
+        self.spawn_background_autoplay(force_refresh_autoplay);
+
+        // Fast path: if the Standby Deck already pre-buffered this exact track, promote it
+        // immediately (<1ms) without re-querying add-ons or InnerTube.
+        if let Ok(Some(format_info)) =
+            run_blocking_audio(|| self.audio.promote_standby_if_matches(&track.video_id))
+        {
+            let state = self.audio.playback_state();
+            if let Ok(mut tracker) = self.history_tracker.lock() {
+                tracker.start_session(
+                    &self.db,
+                    track.clone(),
+                    Some(format_info.source_name.clone()),
+                );
+            }
+            self.discord.notify_seek(state.clone());
+            let _ = self.events.send(EngineEvent::TrackChanged(Some(track)));
+            let _ = self
+                .events
+                .send(EngineEvent::AudioFormatChanged(Some(format_info.clone())));
+            let _ = self.events.send(EngineEvent::Progress {
+                position_ms: state.position_ms,
+                duration_ms: state.duration_ms,
+            });
+            let _ = self.events.send(EngineEvent::StateChanged(state));
+            return Ok(format_info);
+        }
+
         // Broadcast Buffering + TrackChanged immediately so UI shows the buffer spinner
         // during Next/Previous/Queue/Auto-advance stream resolution.
         let mut buffering_state = self.audio.playback_state();
@@ -616,6 +970,22 @@ impl PlayerEngine {
                 .unwrap_or(false)
         {
             if let Ok(Some(atv_track)) = self.innertube.resolve_official_audio_track(&track).await {
+                if self.play_request_gen.load(Ordering::Acquire) != req_gen {
+                    return Ok(self
+                        .audio
+                        .playback_state()
+                        .audio_format
+                        .unwrap_or(AudioFormatInfo {
+                            codec: "unknown".to_string(),
+                            sample_rate_hz: None,
+                            bit_depth: None,
+                            bitrate_kbps: None,
+                            channels: None,
+                            source_name: "Superseded".to_string(),
+                            is_lossless: false,
+                            is_hi_res: false,
+                        }));
+                }
                 tracing::info!(
                     original_video_id = %track.video_id,
                     atv_video_id = %atv_track.video_id,
@@ -645,33 +1015,71 @@ impl PlayerEngine {
             }
         }
 
+        if self.play_request_gen.load(Ordering::Acquire) != req_gen {
+            return Ok(self
+                .audio
+                .playback_state()
+                .audio_format
+                .unwrap_or(AudioFormatInfo {
+                    codec: "unknown".to_string(),
+                    sample_rate_hz: None,
+                    bit_depth: None,
+                    bitrate_kbps: None,
+                    channels: None,
+                    source_name: "Superseded".to_string(),
+                    is_lossless: false,
+                    is_hi_res: false,
+                }));
+        }
+
         let spec = match self
             .resolve_audio_source_spec(&track, output_supports_lossless, false)
             .await
         {
             Ok(spec) => spec,
             Err(err) => {
-                let mut failed_state = self.audio.playback_state();
-                if failed_state.status == PlaybackStatus::Buffering {
-                    failed_state.status = PlaybackStatus::Paused;
+                if self.play_request_gen.load(Ordering::Acquire) == req_gen {
+                    let mut failed_state = self.audio.playback_state();
+                    if failed_state.status == PlaybackStatus::Buffering {
+                        failed_state.status = PlaybackStatus::Paused;
+                    }
+                    let _ = self.events.send(EngineEvent::StateChanged(failed_state));
                 }
-                let _ = self.events.send(EngineEvent::StateChanged(failed_state));
                 return Err(err);
             }
         };
 
+        if self.play_request_gen.load(Ordering::Acquire) != req_gen {
+            return Ok(self
+                .audio
+                .playback_state()
+                .audio_format
+                .unwrap_or(AudioFormatInfo {
+                    codec: "unknown".to_string(),
+                    sample_rate_hz: None,
+                    bit_depth: None,
+                    bitrate_kbps: None,
+                    channels: None,
+                    source_name: "Superseded".to_string(),
+                    is_lossless: false,
+                    is_hi_res: false,
+                }));
+        }
+
         let rt_handle = tokio::runtime::Handle::current();
-        let format_info = match self
-            .audio
-            .load_and_play(spec, track.clone(), Some(rt_handle))
-        {
+        let format_info = match run_blocking_audio(|| {
+            self.audio
+                .load_and_play(spec, track.clone(), Some(rt_handle))
+        }) {
             Ok(info) => info,
             Err(err) => {
-                let mut failed_state = self.audio.playback_state();
-                if failed_state.status == PlaybackStatus::Buffering {
-                    failed_state.status = PlaybackStatus::Paused;
+                if self.play_request_gen.load(Ordering::Acquire) == req_gen {
+                    let mut failed_state = self.audio.playback_state();
+                    if failed_state.status == PlaybackStatus::Buffering {
+                        failed_state.status = PlaybackStatus::Paused;
+                    }
+                    let _ = self.events.send(EngineEvent::StateChanged(failed_state));
                 }
-                let _ = self.events.send(EngineEvent::StateChanged(failed_state));
                 return Err(err);
             }
         };
@@ -705,7 +1113,8 @@ impl PlayerEngine {
             q.clone()
         };
         let _ = self.events.send(EngineEvent::QueueChanged(snapshot));
-        self.play_resolved_track(track, output_supports_lossless).await
+        self.play_resolved_track(track, output_supports_lossless, true)
+            .await
     }
 
     /// Starts playback of an ordered context (Album, Artist Top Songs, Playlist), optionally shuffled.
@@ -741,7 +1150,7 @@ impl PlayerEngine {
             return Ok(None);
         };
         let fmt = self
-            .play_resolved_track(first, output_supports_lossless)
+            .play_resolved_track(first, output_supports_lossless, true)
             .await?;
         Ok(Some(fmt))
     }
@@ -759,7 +1168,7 @@ impl PlayerEngine {
         let _ = self.events.send(EngineEvent::QueueChanged(snapshot));
         match next {
             Some(track) => Ok(Some(
-                self.play_resolved_track(track, output_supports_lossless)
+                self.play_resolved_track(track, output_supports_lossless, false)
                     .await?,
             )),
             None => Ok(None),
@@ -779,7 +1188,7 @@ impl PlayerEngine {
         let _ = self.events.send(EngineEvent::QueueChanged(snapshot));
         match prev {
             Some(track) => Ok(Some(
-                self.play_resolved_track(track, output_supports_lossless)
+                self.play_resolved_track(track, output_supports_lossless, false)
                     .await?,
             )),
             None => Ok(None),
@@ -792,15 +1201,19 @@ impl PlayerEngine {
         index: usize,
         output_supports_lossless: bool,
     ) -> CoreResult<Option<AudioFormatInfo>> {
-        let (target, snapshot) = {
+        let (target, was_autoplay, snapshot) = {
             let mut q = self.queue.write().expect("queue lock poisoned");
+            let was_autoplay = q
+                .tracks
+                .get(index)
+                .is_some_and(|t| t.queue_tier == QueueTier::Autoplay);
             let target = q.jump_to(index).cloned();
-            (target, q.clone())
+            (target, was_autoplay, q.clone())
         };
         let _ = self.events.send(EngineEvent::QueueChanged(snapshot));
         match target {
             Some(track) => Ok(Some(
-                self.play_resolved_track(track, output_supports_lossless)
+                self.play_resolved_track(track, output_supports_lossless, was_autoplay)
                     .await?,
             )),
             None => Ok(None),
@@ -841,18 +1254,67 @@ impl PlayerEngine {
         &self,
         output_supports_lossless: bool,
     ) -> CoreResult<Option<AudioFormatInfo>> {
-        let next_track = {
+        let (next_track, is_repeat_one) = {
             let q = self.queue.read().expect("queue lock poisoned");
-            q.peek_next().cloned()
+            (q.peek_next().cloned(), q.repeat_mode == RepeatMode::One)
         };
+        if is_repeat_one {
+            if let Ok(mut key) = self.prebuffered_entry_key.lock() {
+                *key = None;
+            }
+            self.audio.clear_standby();
+            return Ok(None);
+        }
         let Some(track) = next_track else {
+            if let Ok(mut key) = self.prebuffered_entry_key.lock() {
+                *key = None;
+            }
+            self.audio.clear_standby();
             return Ok(None);
         };
+        let entry_key = track_entry_key(&track);
+        if let Ok(key) = self.prebuffered_entry_key.lock() {
+            if key.as_deref() == Some(entry_key.as_str()) {
+                return Ok(None);
+            }
+        }
+        {
+            let mut in_flight = self
+                .prebuffer_in_flight_key
+                .lock()
+                .expect("prebuffer_in_flight_key lock poisoned");
+            if in_flight.as_deref() == Some(entry_key.as_str()) {
+                return Ok(None);
+            }
+            *in_flight = Some(entry_key.clone());
+        }
+        let _in_flight_guard = InFlightKeyGuard {
+            slot: Arc::clone(&self.prebuffer_in_flight_key),
+            expected: entry_key.clone(),
+        };
+
         let spec = self
             .resolve_audio_source_spec(&track, output_supports_lossless, false)
             .await?;
+
+        // Re-verify the target is still next in queue after async stream resolution.
+        let still_next = {
+            let q = self.queue.read().expect("queue lock poisoned");
+            q.repeat_mode != RepeatMode::One
+                && q.peek_next()
+                    .is_some_and(|t| track_entry_key(t) == entry_key)
+        };
+        if !still_next {
+            return Ok(None);
+        }
+
         let rt_handle = tokio::runtime::Handle::current();
-        let format = self.audio.prebuffer_standby(spec, track, Some(rt_handle))?;
+        let format = run_blocking_audio(|| {
+            self.audio.prebuffer_standby(spec, track, Some(rt_handle))
+        })?;
+        if let Ok(mut key) = self.prebuffered_entry_key.lock() {
+            *key = Some(entry_key);
+        }
         Ok(Some(format))
     }
 
@@ -1594,6 +2056,14 @@ impl PlayerEngine {
                 .set_output_device(dsp_settings.output_device_name.clone());
             self.audio.update_dsp_settings(dsp_settings);
         }
+        if let Ok(autoplay_enabled) = self.db.get_autoplay_enabled() {
+            let snapshot = {
+                let mut q = self.queue.write().expect("queue lock poisoned");
+                q.set_autoplay_enabled(autoplay_enabled);
+                q.clone()
+            };
+            let _ = self.events.send(EngineEvent::QueueChanged(snapshot));
+        }
         Ok(summary)
     }
 }
@@ -1774,5 +2244,73 @@ mod tests {
         let reset_dev = engine.set_audio_output_device(None).unwrap();
         assert_eq!(reset_dev, None);
         assert_eq!(engine.get_dsp_settings().unwrap().output_device_name, None);
+    }
+
+    #[tokio::test]
+    async fn test_autoplay_persistence_and_queue_transitions() {
+        let engine = PlayerEngine::new_in_memory().unwrap();
+        assert!(engine.get_autoplay_enabled());
+        assert!(engine.db.get_autoplay_enabled().unwrap());
+
+        // Seed queue with 1 Context track + 2 Autoplay tracks.
+        {
+            let mut q = engine.queue.write().unwrap();
+            q.start_one_off(sample_track("seed1", "Seed Song"), Some("Search"));
+            q.append_autoplay(vec![
+                sample_track("radio1", "Radio One"),
+                sample_track("radio2", "Radio Two"),
+            ]);
+        }
+        let snap = engine.queue_snapshot();
+        assert_eq!(snap.playing_from.as_deref(), Some("Search"));
+        assert_eq!(snap.upcoming_autoplay_count(), 2);
+        assert_eq!(snap.peek_next().map(|t| t.video_id.as_str()), Some("radio1"));
+
+        // Turning AutoPlay off persists to SQLite, clears upcoming autoplay, and emits QueueChanged.
+        let mut rx = engine.subscribe();
+        let disabled_snap = engine.set_autoplay_enabled(false).await.unwrap();
+        assert!(!disabled_snap.autoplay_enabled);
+        assert!(!engine.get_autoplay_enabled());
+        assert!(!engine.db.get_autoplay_enabled().unwrap());
+        assert_eq!(disabled_snap.upcoming_autoplay_count(), 0);
+        assert!(disabled_snap.peek_next().is_none());
+        let ev = rx.try_recv().unwrap();
+        assert!(matches!(ev, EngineEvent::QueueChanged(q) if !q.autoplay_enabled));
+
+        // Even if an Autoplay track were present while disabled, peek_next / advance_next stop cleanly.
+        let mut q = QueueTimeline::new();
+        q.start_one_off(sample_track("seed1", "Seed Song"), None);
+        q.append_autoplay(vec![sample_track("radio1", "Radio One")]);
+        assert_eq!(q.playing_from.as_deref(), Some("Seed Song"));
+        q.autoplay_enabled = false;
+        assert!(q.peek_next().is_none());
+        assert!(q.advance_next().is_none());
+
+        // Re-enabling allows seamless advance into Autoplay tier.
+        q.autoplay_enabled = true;
+        assert_eq!(q.peek_next().map(|t| t.video_id.as_str()), Some("radio1"));
+        assert_eq!(q.advance_next().map(|t| t.video_id.as_str()), Some("radio1"));
+    }
+
+    #[test]
+    fn test_filter_autoplay_candidates_deduplicates() {
+        let existing: HashSet<String> = ["uq1".to_string(), "ctx1".to_string()].into_iter().collect();
+        let played: HashSet<String> = ["old1".to_string()].into_iter().collect();
+
+        let candidates = vec![
+            sample_track("cur1", "Current"),
+            sample_track("uq1", "In UserQueue"),
+            sample_track("ctx1", "In Context"),
+            sample_track("old1", "Recently Played"),
+            sample_track("new1", "Fresh 1"),
+            sample_track("new1", "Fresh 1 Duplicate"),
+            sample_track("local:track:abc", "Local Track"),
+            sample_track("new2", "Fresh 2"),
+        ];
+
+        let filtered = filter_autoplay_candidates(candidates, "cur1", &existing, &played);
+        let ids: Vec<&str> = filtered.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["new1", "new2"]);
+        assert!(filtered.iter().all(|t| t.queue_tier == QueueTier::Autoplay));
     }
 }

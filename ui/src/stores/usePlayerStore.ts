@@ -12,8 +12,10 @@ import {
   playNextTrack,
   playPreviousTrack,
   playTrack,
+  refreshAutoplayQueue,
   removeQueueItem,
   seekTo,
+  setAutoplayEnabled,
   setCrossfadeSeconds,
   setMuted,
   setRepeatMode,
@@ -240,6 +242,8 @@ interface PlayerStore {
   clearManualQueue: () => Promise<void>;
   cycleRepeat: () => Promise<void>;
   toggleQueueShuffle: () => Promise<void>;
+  setAutoplay: (enabled: boolean) => Promise<void>;
+  refreshAutoplay: () => Promise<void>;
 }
 
 const INITIAL_PLAYBACK: PlaybackState = {
@@ -258,6 +262,8 @@ const INITIAL_QUEUE: QueueTimeline = {
   currentIndex: null,
   repeatMode: 'off',
   shuffleEnabled: false,
+  autoplayEnabled: true,
+  playingFrom: null,
 };
 
 function readInitialTheme(): ThemeMode {
@@ -724,7 +730,13 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
       if (queue.repeatMode === 'one') {
         preview = queue.tracks[queue.currentIndex] ?? null;
       } else if (queue.currentIndex + 1 < queue.tracks.length) {
-        preview = queue.tracks[queue.currentIndex + 1] ?? null;
+        const candidate = queue.tracks[queue.currentIndex + 1] ?? null;
+        if (
+          candidate &&
+          (candidate.queueTier !== 'AUTOPLAY' || queue.autoplayEnabled)
+        ) {
+          preview = candidate;
+        }
       } else if (queue.repeatMode === 'all') {
         preview =
           queue.tracks.find((t) => t.queueTier !== 'USER_QUEUE') ?? queue.tracks[0] ?? null;
@@ -762,6 +774,9 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
             audioFormat: format,
           },
         }));
+      } else {
+        const latest = await getPlaybackState();
+        get().applyStateChanged(latest);
       }
     } catch (err) {
       const message =
@@ -825,6 +840,9 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
             audioFormat: format,
           },
         }));
+      } else {
+        const latest = await getPlaybackState();
+        get().applyStateChanged(latest);
       }
     } catch (err) {
       const message =
@@ -867,6 +885,9 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
             audioFormat: format,
           },
         }));
+      } else {
+        const latest = await getPlaybackState();
+        get().applyStateChanged(latest);
       }
     } catch (err) {
       const message =
@@ -910,5 +931,40 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   toggleQueueShuffle: async () => {
     const q = await toggleShuffle();
     set({ queue: q });
+  },
+
+  setAutoplay: async (enabled) => {
+    set((state) => ({
+      queue: {
+        ...state.queue,
+        autoplayEnabled: enabled,
+        tracks: enabled
+          ? state.queue.tracks
+          : state.queue.tracks.filter(
+              (t, idx) => idx <= (state.queue.currentIndex ?? -1) || t.queueTier !== 'AUTOPLAY',
+            ),
+      },
+    }));
+    try {
+      const q = await setAutoplayEnabled(enabled);
+      set({ queue: q });
+    } catch {
+      // Revert to backend truth on error
+      try {
+        const q = await getQueue();
+        set({ queue: q });
+      } catch {
+        // Ignore in preview mode
+      }
+    }
+  },
+
+  refreshAutoplay: async () => {
+    try {
+      const q = await refreshAutoplayQueue();
+      set({ queue: q });
+    } catch {
+      // Non-fatal
+    }
   },
 }));

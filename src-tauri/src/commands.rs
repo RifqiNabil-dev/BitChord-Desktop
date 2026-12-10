@@ -338,6 +338,29 @@ pub fn toggle_shuffle(state: State<'_, AppState>) -> QueueTimeline {
 }
 
 #[tauri::command]
+pub async fn set_autoplay_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<QueueTimeline, IpcError> {
+    state
+        .engine
+        .set_autoplay_enabled(enabled)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn refresh_autoplay_queue(
+    state: State<'_, AppState>,
+) -> Result<QueueTimeline, IpcError> {
+    state
+        .engine
+        .refresh_autoplay_queue()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn play_next_track(
     state: State<'_, AppState>,
 ) -> Result<Option<AudioFormatInfo>, IpcError> {

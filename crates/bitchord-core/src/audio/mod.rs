@@ -94,6 +94,11 @@ enum DecoderCommand {
         rt_handle: Option<tokio::runtime::Handle>,
         reply: Sender<CoreResult<AudioFormatInfo>>,
     },
+    PromoteStandbyIfMatches {
+        video_id: String,
+        reply: Sender<Option<(Track, AudioFormatInfo, u64)>>,
+    },
+    ClearStandby,
     Seek {
         position_ms: u64,
         reply: Sender<CoreResult<u64>>,
@@ -386,6 +391,57 @@ impl AudioEngine {
         })?
     }
 
+    /// Clears any pre-buffered Standby Deck (e.g. when the next track in Up Next changes or AutoPlay is turned off).
+    pub fn clear_standby(&self) {
+        if let Ok(guard) = self.runtime.lock() {
+            if let Some(rt) = guard.as_ref() {
+                let _ = rt.cmd_tx.send(DecoderCommand::ClearStandby);
+            }
+        }
+    }
+
+    /// Instantly promotes the pre-buffered Standby Deck to Active Deck if its `video_id` matches,
+    /// avoiding redundant network resolution and decoding when skipping to the pre-buffered next track.
+    pub fn promote_standby_if_matches(&self, video_id: &str) -> CoreResult<Option<AudioFormatInfo>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let guard = self.runtime.lock().expect("audio runtime lock poisoned");
+            let Some(rt) = guard.as_ref() else {
+                return Ok(None);
+            };
+            if rt
+                .cmd_tx
+                .send(DecoderCommand::PromoteStandbyIfMatches {
+                    video_id: video_id.to_string(),
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return Ok(None);
+            }
+        }
+
+        let Some((promoted_track, format_info, duration_ms)) = reply_rx.recv().ok().flatten() else {
+            return Ok(None);
+        };
+
+        self.atomics.flush_requested.store(true, Ordering::Release);
+        self.atomics.played_frames.store(0, Ordering::Relaxed);
+        self.seek_base_ms.store(0, Ordering::Relaxed);
+        {
+            let mut st = self.state.write().expect("playback state lock poisoned");
+            st.current_track = Some(promoted_track);
+            st.audio_format = Some(format_info.clone());
+            st.position_ms = 0;
+            if duration_ms > 0 {
+                st.duration_ms = duration_ms;
+            }
+            st.status = PlaybackStatus::Playing;
+        }
+        self.atomics.is_paused.store(false, Ordering::Relaxed);
+        Ok(Some(format_info))
+    }
+
     /// Returns a live snapshot of `PlaybackState` with sample-accurate `position_ms`.
     pub fn playback_state(&self) -> PlaybackState {
         let mut st = self
@@ -644,6 +700,33 @@ fn run_dual_deck_decoder_loop(
                         let _ = reply.send(Err(e));
                     }
                 },
+                DecoderCommand::PromoteStandbyIfMatches { video_id, reply } => {
+                    let matches = standby_deck
+                        .as_ref()
+                        .is_some_and(|d| d.track.video_id == video_id);
+                    if matches {
+                        if let Some(next_deck) = standby_deck.take() {
+                            let track = next_deck.track.clone();
+                            let info = next_deck.format_info.clone();
+                            let dur = next_deck.duration_ms().unwrap_or(0);
+                            crossfade_active = false;
+                            crossfade_progress = 0.0;
+                            dsp.reset_state();
+                            dsp.set_track_loudness_db(next_deck.loudness_db);
+                            active_deck = Some(next_deck);
+                            let _ = reply.send(Some((track, info, dur)));
+                        } else {
+                            let _ = reply.send(None);
+                        }
+                    } else {
+                        let _ = reply.send(None);
+                    }
+                }
+                DecoderCommand::ClearStandby => {
+                    standby_deck = None;
+                    crossfade_active = false;
+                    crossfade_progress = 0.0;
+                }
                 DecoderCommand::Seek { position_ms, reply } => {
                     if let Some(deck) = active_deck.as_mut() {
                         crossfade_active = false;
@@ -733,6 +816,31 @@ fn run_dual_deck_decoder_loop(
                                 let _ = reply.send(Err(e));
                             }
                         },
+                        DecoderCommand::PromoteStandbyIfMatches { video_id, reply } => {
+                            let matches = standby_deck
+                                .as_ref()
+                                .is_some_and(|d| d.track.video_id == video_id);
+                            if matches {
+                                if let Some(next_deck) = standby_deck.take() {
+                                    let track = next_deck.track.clone();
+                                    let info = next_deck.format_info.clone();
+                                    let dur = next_deck.duration_ms().unwrap_or(0);
+                                    crossfade_active = false;
+                                    crossfade_progress = 0.0;
+                                    dsp.reset_state();
+                                    dsp.set_track_loudness_db(next_deck.loudness_db);
+                                    active_deck = Some(next_deck);
+                                    let _ = reply.send(Some((track, info, dur)));
+                                } else {
+                                    let _ = reply.send(None);
+                                }
+                            } else {
+                                let _ = reply.send(None);
+                            }
+                        }
+                        DecoderCommand::ClearStandby => {
+                            standby_deck = None;
+                        }
                         DecoderCommand::SetCrossfade(secs) => {
                             dsp.crossfade = CrossfadeConfig::new(secs);
                         }

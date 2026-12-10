@@ -39,11 +39,20 @@ fn spawn_event_bridge(
             match rx.recv().await {
                 Ok(event) => match event {
                     EngineEvent::StateChanged(payload) => {
+                        let is_playing = payload.status == PlaybackStatus::Playing;
                         #[cfg(target_os = "windows")]
                         if let Some(ref ctrl) = smtc_controller {
                             ctrl.update_status(payload.status);
                         }
                         let _ = app_for_events.emit("player://state-changed", payload);
+                        if is_playing {
+                            let eng = Arc::clone(&engine_for_events);
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(err) = eng.prebuffer_next_in_queue(true).await {
+                                    tracing::debug!(%err, "Background Standby Deck pre-buffer skipped");
+                                }
+                            });
+                        }
                     }
                     EngineEvent::TrackChanged(payload) => {
                         #[cfg(target_os = "windows")]
@@ -101,7 +110,18 @@ fn spawn_event_bridge(
                         let _ = app_for_events.emit("player://palette-changed", payload);
                     }
                     EngineEvent::QueueChanged(payload) => {
-                        let _ = app_for_events.emit("player://queue-changed", payload);
+                        let _ = app_for_events.emit("player://queue-changed", &payload);
+                        // Keep the Standby Deck pre-buffered with the next track (including AutoPlay)
+                        // for gapless / crossfaded transitions whenever playback is active.
+                        let status = engine_for_events.playback_state().status;
+                        if matches!(status, PlaybackStatus::Playing | PlaybackStatus::Paused) {
+                            let eng = Arc::clone(&engine_for_events);
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(err) = eng.prebuffer_next_in_queue(true).await {
+                                    tracing::debug!(%err, "Background Standby Deck pre-buffer skipped");
+                                }
+                            });
+                        }
                     }
                     EngineEvent::YouTubeAuthChanged(payload) => {
                         let _ = app_for_events.emit("auth://youtube-changed", payload);
@@ -409,6 +429,8 @@ pub fn run() {
             commands::clear_user_queue,
             commands::set_repeat_mode,
             commands::toggle_shuffle,
+            commands::set_autoplay_enabled,
+            commands::refresh_autoplay_queue,
             commands::play_next_track,
             commands::play_previous_track,
             commands::jump_to_queue_index,

@@ -26,6 +26,7 @@ pub const SETTING_AUDIO_OUTPUT_DEVICE: &str = "audio_output_device";
 pub const SETTING_LOCAL_FILTER_NON_MUSIC: &str = "local_filter_non_music";
 pub const SETTING_UI_CONTENT_PREFERENCES: &str = "ui_content_preferences";
 pub const SETTING_LYRICS_SOURCES_CONFIG: &str = "lyrics_sources_config";
+pub const SETTING_AUTOPLAY_ENABLED: &str = "autoplay_enabled";
 
 /// Thread-safe SQLite persistence layer backed by `rusqlite` (`bundled`).
 pub struct Database {
@@ -566,6 +567,25 @@ impl Database {
             ))
         })?;
         self.set_setting(SETTING_ADDON_RESOLUTION_MODE, &json)
+    }
+
+    /// Reads persisted `autoplay_enabled` from `app_settings` (defaults to `true`).
+    pub fn get_autoplay_enabled(&self) -> CoreResult<bool> {
+        let Some(raw) = self.get_setting(SETTING_AUTOPLAY_ENABLED)? else {
+            return Ok(true);
+        };
+        Ok(serde_json::from_str::<bool>(&raw).unwrap_or(true))
+    }
+
+    /// Persists `autoplay_enabled` to `app_settings` and returns the saved value.
+    pub fn set_autoplay_enabled(&self, enabled: bool) -> CoreResult<bool> {
+        let json = serde_json::to_string(&enabled).map_err(|e| {
+            crate::error::CoreError::InvalidInput(format!(
+                "Failed to serialize autoplay_enabled: {e}"
+            ))
+        })?;
+        self.set_setting(SETTING_AUTOPLAY_ENABLED, &json)?;
+        Ok(enabled)
     }
 
     /// Reads persisted `DiscordRpcSettings` from `app_settings` with safe defaults.

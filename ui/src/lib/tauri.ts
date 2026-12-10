@@ -55,6 +55,8 @@ export interface QueueTimeline {
   currentIndex: number | null;
   repeatMode: RepeatMode;
   shuffleEnabled: boolean;
+  autoplayEnabled: boolean;
+  playingFrom: string | null;
 }
 
 export type CatalogItemKind = 'song' | 'album' | 'artist' | 'playlist';
@@ -770,7 +772,14 @@ export async function setCrossfadeSeconds(seconds: number): Promise<PlaybackStat
 
 export async function getQueue(): Promise<QueueTimeline> {
   if (!isTauriRuntime()) {
-    return { tracks: [], currentIndex: null, repeatMode: 'off', shuffleEnabled: false };
+    return {
+      tracks: [],
+      currentIndex: null,
+      repeatMode: 'off',
+      shuffleEnabled: false,
+      autoplayEnabled: true,
+      playingFrom: null,
+    };
   }
   return invoke<QueueTimeline>('get_queue');
 }
@@ -803,6 +812,19 @@ export async function setRepeatMode(mode: RepeatMode): Promise<QueueTimeline> {
 export async function toggleShuffle(): Promise<QueueTimeline> {
   if (!isTauriRuntime()) return getQueue();
   return invoke<QueueTimeline>('toggle_shuffle');
+}
+
+export async function setAutoplayEnabled(enabled: boolean): Promise<QueueTimeline> {
+  if (!isTauriRuntime()) {
+    const q = await getQueue();
+    return { ...q, autoplayEnabled: enabled };
+  }
+  return invoke<QueueTimeline>('set_autoplay_enabled', { enabled });
+}
+
+export async function refreshAutoplayQueue(): Promise<QueueTimeline> {
+  if (!isTauriRuntime()) return getQueue();
+  return invoke<QueueTimeline>('refresh_autoplay_queue');
 }
 
 export async function playNextTrack(): Promise<AudioFormatInfo | null> {

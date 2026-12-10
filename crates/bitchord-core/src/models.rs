@@ -28,19 +28,59 @@ pub enum RepeatMode {
     One,
 }
 
+fn default_autoplay_enabled() -> bool {
+    true
+}
+
 /// Three-tier playback queue (`UserQueue`, `Context`, `Autoplay`) preserving BitChord invariants.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueTimeline {
     pub tracks: Vec<Track>,
     pub current_index: Option<usize>,
     pub repeat_mode: RepeatMode,
     pub shuffle_enabled: bool,
+    #[serde(default = "default_autoplay_enabled")]
+    pub autoplay_enabled: bool,
+    #[serde(default)]
+    pub playing_from: Option<String>,
+}
+
+impl Default for QueueTimeline {
+    fn default() -> Self {
+        Self {
+            tracks: Vec::new(),
+            current_index: None,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            autoplay_enabled: true,
+            playing_from: None,
+        }
+    }
 }
 
 impl QueueTimeline {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Recomputes `playing_from` from the currently playing track's context label,
+    /// falling back to album name or track title.
+    pub fn sync_playing_from(&mut self) {
+        self.playing_from = self.current_track().map(|t| {
+            t.playback_source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    t.album_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(t.title.as_str())
+                .to_string()
+        });
     }
 
     /// Assigns an immutable `queue_entry_id` (UUID v4) once when entering the queue.
@@ -77,6 +117,7 @@ impl QueueTimeline {
         if context_tracks.is_empty() {
             self.tracks.clear();
             self.current_index = None;
+            self.sync_playing_from();
             return;
         }
         let preserved = self.upcoming_user_queue();
@@ -98,6 +139,7 @@ impl QueueTimeline {
 
         self.tracks = timeline;
         self.current_index = Some(safe_idx);
+        self.sync_playing_from();
     }
 
     /// Starts a one-off track: `[Tapped (Context)] + [Preserved USER_QUEUE]`.
@@ -112,6 +154,7 @@ impl QueueTimeline {
         timeline.extend(preserved);
         self.tracks = timeline;
         self.current_index = Some(0);
+        self.sync_playing_from();
     }
 
     /// Inserts a track at the head of `UserQueue` (immediately after `current_index`).
@@ -150,6 +193,58 @@ impl QueueTimeline {
         }
     }
 
+    /// Enables or disables AutoPlay. When disabled, removes upcoming `Autoplay` entries.
+    pub fn set_autoplay_enabled(&mut self, enabled: bool) {
+        self.autoplay_enabled = enabled;
+        if !enabled {
+            self.clear_upcoming_autoplay();
+        }
+    }
+
+    /// Returns the number of upcoming `Autoplay` tracks after `current_index`.
+    pub fn upcoming_autoplay_count(&self) -> usize {
+        let start = self.current_index.map(|i| i + 1).unwrap_or(0);
+        if start >= self.tracks.len() {
+            return 0;
+        }
+        self.tracks[start..]
+            .iter()
+            .filter(|t| t.queue_tier == QueueTier::Autoplay)
+            .count()
+    }
+
+    /// Removes all upcoming `Autoplay` items (entries after `current_index`).
+    pub fn clear_upcoming_autoplay(&mut self) -> usize {
+        let start = self.current_index.map(|i| i + 1).unwrap_or(0);
+        if start >= self.tracks.len() {
+            return 0;
+        }
+        let before = self.tracks.len();
+        let mut idx = 0usize;
+        self.tracks.retain(|t| {
+            let keep = idx < start || t.queue_tier != QueueTier::Autoplay;
+            idx += 1;
+            keep
+        });
+        before - self.tracks.len()
+    }
+
+    /// Replaces upcoming `Autoplay` items with `tracks`.
+    pub fn replace_upcoming_autoplay(&mut self, tracks: Vec<Track>) {
+        self.clear_upcoming_autoplay();
+        self.append_autoplay(tracks);
+    }
+
+    /// Returns the set of all non-empty `video_id`s currently present in the queue
+    /// (current track, `UserQueue`, `Context`, and `Autoplay`).
+    pub fn existing_video_ids(&self) -> std::collections::HashSet<String> {
+        self.tracks
+            .iter()
+            .map(|t| t.video_id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect()
+    }
+
     pub fn current_track(&self) -> Option<&Track> {
         self.current_index.and_then(|i| self.tracks.get(i))
     }
@@ -159,16 +254,31 @@ impl QueueTimeline {
         let idx = self.current_index?;
         match self.repeat_mode {
             RepeatMode::One => self.tracks.get(idx),
-            RepeatMode::Off => self.tracks.get(idx + 1),
-            RepeatMode::All => {
-                if idx + 1 < self.tracks.len() {
-                    self.tracks.get(idx + 1)
+            RepeatMode::Off => {
+                let next = self.tracks.get(idx + 1)?;
+                if next.queue_tier == QueueTier::Autoplay && !self.autoplay_enabled {
+                    None
                 } else {
-                    self.tracks
-                        .iter()
-                        .find(|t| t.queue_tier != QueueTier::UserQueue)
-                        .or_else(|| self.tracks.first())
+                    Some(next)
                 }
+            }
+            RepeatMode::All => {
+                if let Some(next) = self.tracks.get(idx + 1) {
+                    if next.queue_tier != QueueTier::Autoplay {
+                        return Some(next);
+                    }
+                }
+                self.tracks
+                    .iter()
+                    .find(|t| {
+                        t.queue_tier != QueueTier::UserQueue && t.queue_tier != QueueTier::Autoplay
+                    })
+                    .or_else(|| {
+                        self.tracks
+                            .iter()
+                            .find(|t| t.queue_tier != QueueTier::UserQueue)
+                    })
+                    .or_else(|| self.tracks.first())
             }
         }
     }
@@ -179,25 +289,34 @@ impl QueueTimeline {
         match self.repeat_mode {
             RepeatMode::One => self.tracks.get(idx),
             RepeatMode::Off => {
-                if idx + 1 < self.tracks.len() {
+                if let Some(next) = self.tracks.get(idx + 1) {
+                    if next.queue_tier == QueueTier::Autoplay && !self.autoplay_enabled {
+                        return None;
+                    }
                     self.current_index = Some(idx + 1);
+                    self.sync_playing_from();
                     self.tracks.get(idx + 1)
                 } else {
                     None
                 }
             }
             RepeatMode::All => {
-                if idx + 1 < self.tracks.len() {
+                if idx + 1 < self.tracks.len()
+                    && self.tracks[idx + 1].queue_tier != QueueTier::Autoplay
+                {
                     self.current_index = Some(idx + 1);
+                    self.sync_playing_from();
                     self.tracks.get(idx + 1)
                 } else {
                     // Prune played USER_QUEUE entries when looping under Repeat All.
                     self.tracks.retain(|t| t.queue_tier != QueueTier::UserQueue);
                     if self.tracks.is_empty() {
                         self.current_index = None;
+                        self.sync_playing_from();
                         None
                     } else {
                         self.current_index = Some(0);
+                        self.sync_playing_from();
                         self.tracks.first()
                     }
                 }
@@ -209,10 +328,12 @@ impl QueueTimeline {
         let idx = self.current_index?;
         if idx > 0 {
             self.current_index = Some(idx - 1);
+            self.sync_playing_from();
             self.tracks.get(idx - 1)
         } else if self.repeat_mode == RepeatMode::All && !self.tracks.is_empty() {
             let last = self.tracks.len() - 1;
             self.current_index = Some(last);
+            self.sync_playing_from();
             self.tracks.get(last)
         } else {
             self.tracks.get(0)
@@ -227,6 +348,7 @@ impl QueueTimeline {
         }
         if target_index <= cur {
             self.current_index = Some(target_index);
+            self.sync_playing_from();
             return self.tracks.get(target_index);
         }
 
@@ -301,6 +423,7 @@ impl QueueTimeline {
                 self.current_index = Some(new_target);
             }
         }
+        self.sync_playing_from();
         self.current_index.and_then(|i| self.tracks.get(i))
     }
 
@@ -325,6 +448,7 @@ impl QueueTimeline {
                 self.current_index = Some(self.tracks.len() - 1);
             }
         }
+        self.sync_playing_from();
         true
     }
 
