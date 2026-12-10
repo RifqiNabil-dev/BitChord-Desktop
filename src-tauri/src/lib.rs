@@ -416,6 +416,15 @@ pub fn run() {
             commands::get_replay_stats,
             commands::export_backup_data,
             commands::import_backup_data,
+            commands::list_local_folders,
+            commands::add_local_folder,
+            commands::remove_local_folder,
+            commands::configure_network_share,
+            commands::scan_local_library,
+            commands::get_local_tracks,
+            commands::get_local_library_settings,
+            commands::set_local_filter_non_music,
+            commands::pick_local_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BitChord Desktop");

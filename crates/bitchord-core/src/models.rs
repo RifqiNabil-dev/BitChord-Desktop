@@ -1147,3 +1147,148 @@ impl DspSettings {
         }
     }
 }
+
+/// Default minimum track duration (30 seconds) used when `filter_non_music_audio` is enabled.
+pub const NON_MUSIC_FILTER_MIN_DURATION_MS: u64 = 30_000;
+
+/// Supported source kinds for the local and network music library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalSourceKind {
+    #[default]
+    Local,
+    Smb,
+    WebDav,
+}
+
+impl LocalSourceKind {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Smb => "smb",
+            Self::WebDav => "webdav",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "smb" => Self::Smb,
+            "webdav" => Self::WebDav,
+            _ => Self::Local,
+        }
+    }
+
+    pub fn display_source_name(self) -> &'static str {
+        match self {
+            Self::Local => "Local Music",
+            Self::Smb => "SMB Network",
+            Self::WebDav => "WebDAV",
+        }
+    }
+}
+
+/// Configured local folder or network share (SMB / WebDAV) persisted in SQLite (`local_folders`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFolder {
+    pub id: String,
+    pub kind: LocalSourceKind,
+    pub name: String,
+    pub path: String,
+    pub username: Option<String>,
+    /// Stored for WebDAV/SMB authentication; omitted when serializing to frontend if desired,
+    /// or indicated via `has_password`.
+    #[serde(skip_serializing)]
+    pub password: Option<String>,
+    pub has_password: bool,
+    pub enabled: bool,
+    pub last_scanned_at: Option<i64>,
+    pub track_count: usize,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Request payload to configure an SMB or WebDAV network share.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkShareConfig {
+    pub kind: LocalSourceKind,
+    pub name: Option<String>,
+    pub path: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+/// Indexed audio track from a local folder, SMB share, or WebDAV server (`local_tracks`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTrack {
+    pub id: String,
+    pub folder_id: String,
+    pub source_kind: LocalSourceKind,
+    pub file_path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub track_number: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub codec: Option<String>,
+    pub sample_rate_hz: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
+    pub bitrate_kbps: Option<u32>,
+    pub file_size: Option<u64>,
+    pub modified_at: Option<i64>,
+    pub artwork_data_url: Option<String>,
+    pub indexed_at: i64,
+}
+
+impl LocalTrack {
+    /// Converts an indexed local/network track into a playable `Track` for `PlayerEngine` and UI.
+    pub fn to_playable_track(&self) -> Track {
+        Track {
+            video_id: self.id.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            artists: vec![ArtistRef {
+                name: self.artist.clone(),
+                browse_id: None,
+            }],
+            album_id: None,
+            album_name: self.album.clone(),
+            duration_ms: self.duration_ms,
+            thumbnail_url: self.artwork_data_url.clone(),
+            is_video: false,
+            is_explicit: None,
+            queue_tier: QueueTier::Context,
+            queue_entry_id: None,
+            playback_source: Some(self.source_kind.display_source_name().to_string()),
+        }
+    }
+}
+
+/// Local library preferences persisted in SQLite `app_settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalLibrarySettings {
+    /// When true (default), hides audio clips shorter than 30 seconds from the music library.
+    pub filter_non_music_audio: bool,
+}
+
+impl Default for LocalLibrarySettings {
+    fn default() -> Self {
+        Self {
+            filter_non_music_audio: true,
+        }
+    }
+}
+
+/// Summary returned after scanning local folders and network shares.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalScanSummary {
+    pub folders_scanned: usize,
+    pub tracks_indexed: usize,
+    pub tracks_filtered_out: usize,
+    pub errors: Vec<String>,
+}

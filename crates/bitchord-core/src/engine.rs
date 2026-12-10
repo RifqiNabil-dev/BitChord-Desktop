@@ -11,10 +11,12 @@ use crate::audio::{AudioEngine, AudioPipelineEvent, AudioSourceSpec};
 use crate::discord::DiscordRpcManager;
 use crate::error::{CoreError, CoreResult};
 use crate::innertube::{extract_sapisid, CatalogItem, InnerTubeAuth, InnerTubeClient};
+use crate::local_library::{is_local_track_id, LocalLibraryManager};
 use crate::lyrics::{LyricsManager, LyricsQuery};
 use crate::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, AudioOutputDevice, BackupImportSummary,
-    DiscordRpcSettings, DiscordRpcStatus, DspSettings, LyricDocument, PaletteColors,
+    DiscordRpcSettings, DiscordRpcStatus, DspSettings, LocalFolder, LocalLibrarySettings,
+    LocalScanSummary, LocalTrack, LyricDocument, NetworkShareConfig, PaletteColors,
     PlaybackHistoryEntry, PlaybackState, PlaybackStatus, QueueTier, QueueTimeline, RepeatMode,
     ReplayStats, StoredAuthSession, Track, YouTubeAccountSummary, YouTubeAuthStatus,
     MIN_HISTORY_LISTEN_MS,
@@ -191,6 +193,7 @@ pub struct PlayerEngine {
     pub db: Arc<Database>,
     pub innertube: InnerTubeClient,
     pub addons: AddonManager,
+    pub local_library: LocalLibraryManager,
     pub source_resolver: SourceResolver,
     pub audio: AudioEngine,
     pub lyrics: LyricsManager,
@@ -235,6 +238,7 @@ impl PlayerEngine {
             }
         }
         let addons = AddonManager::new(Arc::clone(&db));
+        let local_library = LocalLibraryManager::new(Arc::clone(&db))?;
         let source_resolver = SourceResolver::new(Arc::clone(&db), innertube.clone())?;
         let audio = AudioEngine::new();
         if let Ok(saved_dsp) = db.get_dsp_settings() {
@@ -330,6 +334,7 @@ impl PlayerEngine {
             db,
             innertube,
             addons,
+            local_library,
             source_resolver,
             audio,
             lyrics,
@@ -602,7 +607,10 @@ impl PlayerEngine {
 
         // Ensure duration_ms is populated before add-on resolution so TrackMatcher's strict ±4s
         // duration gate always rejects sped-up / slowed / extended takes from add-ons.
-        if track.duration_ms.is_none() && !track.video_id.trim().is_empty() {
+        if !is_local_track_id(&track.video_id)
+            && track.duration_ms.is_none()
+            && !track.video_id.trim().is_empty()
+        {
             if let Ok(watch_q) = self.innertube.next(&track.video_id).await {
                 if let Some(first) = watch_q.tracks.into_iter().next() {
                     if first.duration_ms.is_some() {
@@ -1001,6 +1009,12 @@ impl PlayerEngine {
         output_supports_lossless: bool,
         force_addon_lookup: bool,
     ) -> CoreResult<AudioSourceSpec> {
+        // Local folders, SMB network shares, and WebDAV tracks bypass add-ons & InnerTube
+        // and stream directly through Symphonia + WASAPI with native format telemetry.
+        if is_local_track_id(&track.video_id) {
+            return self.local_library.resolve_audio_source(&track.video_id);
+        }
+
         let mode = self.addon_resolution_mode().unwrap_or_default();
         let resolved = if force_addon_lookup || mode == AddonResolutionMode::BeforePlay {
             if let Some(addon_source) = self
@@ -1125,6 +1139,50 @@ impl PlayerEngine {
 
     pub fn remove_addon(&self, addon_id: &str) -> CoreResult<bool> {
         self.addons.remove(addon_id)
+    }
+
+    // ── Local Music & Network Sources (SMB / WebDAV) ──────────────────────
+
+    pub fn list_local_folders(&self) -> CoreResult<Vec<LocalFolder>> {
+        self.local_library.list_folders()
+    }
+
+    pub fn add_local_folder(
+        &self,
+        path: &str,
+        name: Option<&str>,
+    ) -> CoreResult<LocalFolder> {
+        self.local_library.add_local_folder(path, name)
+    }
+
+    pub fn remove_local_folder(&self, folder_id: &str) -> CoreResult<bool> {
+        self.local_library.remove_folder(folder_id)
+    }
+
+    pub fn configure_network_share(&self, config: NetworkShareConfig) -> CoreResult<LocalFolder> {
+        self.local_library.configure_network_share(config)
+    }
+
+    pub async fn scan_local_library(
+        &self,
+        folder_id: Option<&str>,
+    ) -> CoreResult<LocalScanSummary> {
+        self.local_library.scan_library(folder_id).await
+    }
+
+    pub fn get_local_tracks(
+        &self,
+        filter_non_music: Option<bool>,
+    ) -> CoreResult<Vec<LocalTrack>> {
+        self.local_library.get_tracks(filter_non_music)
+    }
+
+    pub fn get_local_library_settings(&self) -> CoreResult<LocalLibrarySettings> {
+        self.local_library.get_settings()
+    }
+
+    pub fn set_local_filter_non_music(&self, enabled: bool) -> CoreResult<LocalLibrarySettings> {
+        self.local_library.set_filter_non_music(enabled)
     }
 
     /// Resolves a track across enabled add-ons with automatic fallback to YouTube Music.

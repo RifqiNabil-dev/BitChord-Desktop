@@ -8,12 +8,13 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::{
     AddonCapabilityFlags, AddonConfig, AddonResolutionMode, BackupAddonRecord,
     BackupAppSettingRecord, BackupImportSummary, BackupPayload, BackupPlaylistRecord,
-    BackupPlaylistTrackRecord, DiscordRpcSettings, DspSettings, LyricDocument, LyricSyncType,
-    PlaybackHistoryEntry, ReplayAlbumStat, ReplayArtistStat, ReplaySongStat, ReplayStats,
-    StoredAuthSession, BACKUP_FORMAT_VERSION,
+    BackupPlaylistTrackRecord, DiscordRpcSettings, DspSettings, LocalFolder, LocalLibrarySettings,
+    LocalSourceKind, LocalTrack, LyricDocument, LyricSyncType, PlaybackHistoryEntry,
+    ReplayAlbumStat, ReplayArtistStat, ReplaySongStat, ReplayStats, StoredAuthSession,
+    BACKUP_FORMAT_VERSION, NON_MUSIC_FILTER_MIN_DURATION_MS,
 };
 
-const CURRENT_SCHEMA_VERSION: i32 = 4;
+const CURRENT_SCHEMA_VERSION: i32 = 5;
 pub const SETTING_ADDON_RESOLUTION_MODE: &str = "addon_resolution_mode";
 pub const SETTING_DISCORD_RPC_ENABLED: &str = "discord_rpc_enabled";
 pub const SETTING_DISCORD_SHOW_LOSSLESS_BADGE: &str = "discord_show_lossless_badge";
@@ -21,6 +22,7 @@ pub const SETTING_DISCORD_CLEAR_ON_PAUSE: &str = "discord_clear_on_pause";
 pub const SETTING_DISCORD_CLIENT_ID: &str = "discord_client_id";
 pub const SETTING_AUDIO_DSP_SETTINGS: &str = "audio_dsp_settings";
 pub const SETTING_AUDIO_OUTPUT_DEVICE: &str = "audio_output_device";
+pub const SETTING_LOCAL_FILTER_NON_MUSIC: &str = "local_filter_non_music";
 
 /// Thread-safe SQLite persistence layer backed by `rusqlite` (`bundled`).
 pub struct Database {
@@ -242,7 +244,7 @@ impl Database {
                 "#,
             )?;
         }
-        if version < CURRENT_SCHEMA_VERSION {
+        if version < 4 {
             // Safe v3 -> v4 migration adding `duration_listened_ms` to `playback_history`
             // for accurate local Replay statistics.
             let has_duration_listened: bool = conn
@@ -257,6 +259,53 @@ impl Database {
                 )?;
             }
             conn.execute_batch("PRAGMA user_version = 4;")?;
+        }
+        if version < CURRENT_SCHEMA_VERSION {
+            // Safe v4 -> v5 migration adding local music & SMB/WebDAV network share index tables.
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS local_folders (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL DEFAULT 'local',
+                    name TEXT NOT NULL,
+                    path TEXT NOT NULL UNIQUE,
+                    username TEXT,
+                    password TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_scanned_at INTEGER,
+                    track_count INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS local_tracks (
+                    id TEXT PRIMARY KEY,
+                    folder_id TEXT NOT NULL REFERENCES local_folders(id) ON DELETE CASCADE,
+                    source_kind TEXT NOT NULL DEFAULT 'local',
+                    file_path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    album TEXT,
+                    track_number INTEGER,
+                    duration_ms INTEGER,
+                    codec TEXT,
+                    sample_rate_hz INTEGER,
+                    bit_depth INTEGER,
+                    channels INTEGER,
+                    bitrate_kbps INTEGER,
+                    file_size INTEGER,
+                    modified_at INTEGER,
+                    artwork_data_url TEXT,
+                    indexed_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_local_tracks_folder
+                    ON local_tracks(folder_id);
+                CREATE INDEX IF NOT EXISTS idx_local_tracks_artist_album
+                    ON local_tracks(artist, album, track_number, title);
+
+                PRAGMA user_version = 5;
+                "#,
+            )?;
         }
         Ok(())
     }
@@ -1404,6 +1453,266 @@ impl Database {
             app_settings_count: payload.app_settings.len(),
         })
     }
+
+    fn map_local_folder_row(row: &Row<'_>) -> rusqlite::Result<LocalFolder> {
+        let kind_str: String = row.get(1)?;
+        let password: Option<String> = row.get(5)?;
+        let has_password = password.as_deref().is_some_and(|p| !p.is_empty());
+        Ok(LocalFolder {
+            id: row.get(0)?,
+            kind: LocalSourceKind::from_db_str(&kind_str),
+            name: row.get(2)?,
+            path: row.get(3)?,
+            username: row.get(4)?,
+            password,
+            has_password,
+            enabled: row.get::<_, i64>(6)? != 0,
+            last_scanned_at: row.get(7)?,
+            track_count: row.get::<_, i64>(8)?.max(0) as usize,
+            created_at: row.get(9)?,
+            updated_at: row.get(10)?,
+        })
+    }
+
+    fn map_local_track_row(row: &Row<'_>) -> rusqlite::Result<LocalTrack> {
+        let kind_str: String = row.get(2)?;
+        Ok(LocalTrack {
+            id: row.get(0)?,
+            folder_id: row.get(1)?,
+            source_kind: LocalSourceKind::from_db_str(&kind_str),
+            file_path: row.get(3)?,
+            title: row.get(4)?,
+            artist: row.get(5)?,
+            album: row.get(6)?,
+            track_number: row.get::<_, Option<i64>>(7)?.and_then(|v| u32::try_from(v).ok()),
+            duration_ms: row.get::<_, Option<i64>>(8)?.and_then(|v| u64::try_from(v).ok()),
+            codec: row.get(9)?,
+            sample_rate_hz: row.get::<_, Option<i64>>(10)?.and_then(|v| u32::try_from(v).ok()),
+            bit_depth: row.get::<_, Option<i64>>(11)?.and_then(|v| u8::try_from(v).ok()),
+            channels: row.get::<_, Option<i64>>(12)?.and_then(|v| u8::try_from(v).ok()),
+            bitrate_kbps: row.get::<_, Option<i64>>(13)?.and_then(|v| u32::try_from(v).ok()),
+            file_size: row.get::<_, Option<i64>>(14)?.and_then(|v| u64::try_from(v).ok()),
+            modified_at: row.get(15)?,
+            artwork_data_url: row.get(16)?,
+            indexed_at: row.get(17)?,
+        })
+    }
+
+    /// Lists all configured local folders and SMB/WebDAV network shares.
+    pub fn list_local_folders(&self) -> CoreResult<Vec<LocalFolder>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, kind, name, path, username, password, enabled,
+                   last_scanned_at, track_count, created_at, updated_at
+            FROM local_folders
+            ORDER BY created_at ASC, name ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], Self::map_local_folder_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Fetches a single local folder or network share by ID.
+    pub fn get_local_folder(&self, folder_id: &str) -> CoreResult<Option<LocalFolder>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT id, kind, name, path, username, password, enabled,
+                       last_scanned_at, track_count, created_at, updated_at
+                FROM local_folders
+                WHERE id = ?1
+                "#,
+                params![folder_id],
+                Self::map_local_folder_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Inserts or updates a local folder or network share by normalized `path`.
+    pub fn upsert_local_folder(&self, folder: &LocalFolder) -> CoreResult<LocalFolder> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO local_folders (
+                id, kind, name, path, username, password, enabled,
+                last_scanned_at, track_count, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(path) DO UPDATE SET
+                kind = excluded.kind,
+                name = excluded.name,
+                username = excluded.username,
+                password = COALESCE(excluded.password, local_folders.password),
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                folder.id,
+                folder.kind.as_db_str(),
+                folder.name,
+                folder.path,
+                folder.username,
+                folder.password,
+                i64::from(folder.enabled),
+                folder.last_scanned_at,
+                folder.track_count as i64,
+                if folder.created_at > 0 { folder.created_at } else { now },
+                now,
+            ],
+        )?;
+        let saved = conn.query_row(
+            r#"
+            SELECT id, kind, name, path, username, password, enabled,
+                   last_scanned_at, track_count, created_at, updated_at
+            FROM local_folders
+            WHERE path = ?1
+            "#,
+            params![folder.path],
+            Self::map_local_folder_row,
+        )?;
+        Ok(saved)
+    }
+
+    /// Removes a local folder or network share (and cascades deletion of its indexed tracks).
+    pub fn remove_local_folder(&self, folder_id: &str) -> CoreResult<bool> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let deleted = conn.execute("DELETE FROM local_folders WHERE id = ?1", params![folder_id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Atomically replaces all indexed tracks belonging to `folder_id` and updates folder metadata.
+    pub fn replace_folder_tracks(
+        &self,
+        folder_id: &str,
+        tracks: &[LocalTrack],
+        scanned_at: i64,
+    ) -> CoreResult<usize> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM local_tracks WHERE folder_id = ?1", params![folder_id])?;
+        {
+            let mut stmt = tx.prepare(
+                r#"
+                INSERT OR REPLACE INTO local_tracks (
+                    id, folder_id, source_kind, file_path, title, artist, album,
+                    track_number, duration_ms, codec, sample_rate_hz, bit_depth,
+                    channels, bitrate_kbps, file_size, modified_at, artwork_data_url, indexed_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                "#,
+            )?;
+            for t in tracks {
+                stmt.execute(params![
+                    t.id,
+                    folder_id,
+                    t.source_kind.as_db_str(),
+                    t.file_path,
+                    t.title,
+                    t.artist,
+                    t.album,
+                    t.track_number.map(i64::from),
+                    t.duration_ms.map(|v| v as i64),
+                    t.codec,
+                    t.sample_rate_hz.map(i64::from),
+                    t.bit_depth.map(i64::from),
+                    t.channels.map(i64::from),
+                    t.bitrate_kbps.map(i64::from),
+                    t.file_size.map(|v| v as i64),
+                    t.modified_at,
+                    t.artwork_data_url,
+                    t.indexed_at,
+                ])?;
+            }
+        }
+        tx.execute(
+            "UPDATE local_folders SET last_scanned_at = ?1, track_count = ?2, updated_at = ?1 WHERE id = ?3",
+            params![scanned_at, tracks.len() as i64, folder_id],
+        )?;
+        tx.commit()?;
+        Ok(tracks.len())
+    }
+
+    /// Lists indexed local and network tracks. When `filter_non_music` is `true`,
+    /// hides audio clips with a known duration shorter than 30 seconds.
+    pub fn list_local_tracks(&self, filter_non_music: bool) -> CoreResult<Vec<LocalTrack>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let sql = if filter_non_music {
+            r#"
+            SELECT id, folder_id, source_kind, file_path, title, artist, album,
+                   track_number, duration_ms, codec, sample_rate_hz, bit_depth,
+                   channels, bitrate_kbps, file_size, modified_at, artwork_data_url, indexed_at
+            FROM local_tracks
+            WHERE duration_ms IS NULL OR duration_ms >= ?1
+            ORDER BY lower(artist) ASC, lower(COALESCE(album, '')) ASC,
+                     COALESCE(track_number, 999999) ASC, lower(title) ASC
+            "#
+        } else {
+            r#"
+            SELECT id, folder_id, source_kind, file_path, title, artist, album,
+                   track_number, duration_ms, codec, sample_rate_hz, bit_depth,
+                   channels, bitrate_kbps, file_size, modified_at, artwork_data_url, indexed_at
+            FROM local_tracks
+            ORDER BY lower(artist) ASC, lower(COALESCE(album, '')) ASC,
+                     COALESCE(track_number, 999999) ASC, lower(title) ASC
+            "#
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = if filter_non_music {
+            stmt.query_map(
+                params![NON_MUSIC_FILTER_MIN_DURATION_MS as i64],
+                Self::map_local_track_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], Self::map_local_track_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(rows)
+    }
+
+    /// Fetches a single indexed local/network track by its `local:...` ID.
+    pub fn get_local_track(&self, track_id: &str) -> CoreResult<Option<LocalTrack>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT id, folder_id, source_kind, file_path, title, artist, album,
+                       track_number, duration_ms, codec, sample_rate_hz, bit_depth,
+                       channels, bitrate_kbps, file_size, modified_at, artwork_data_url, indexed_at
+                FROM local_tracks
+                WHERE id = ?1
+                "#,
+                params![track_id],
+                Self::map_local_track_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Reads persisted `LocalLibrarySettings` (defaults to `filter_non_music_audio = true`).
+    pub fn get_local_library_settings(&self) -> CoreResult<LocalLibrarySettings> {
+        let defaults = LocalLibrarySettings::default();
+        let filter_non_music_audio = self
+            .get_setting(SETTING_LOCAL_FILTER_NON_MUSIC)?
+            .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
+            .unwrap_or(defaults.filter_non_music_audio);
+        Ok(LocalLibrarySettings {
+            filter_non_music_audio,
+        })
+    }
+
+    /// Persists the `filter_non_music_audio` toggle in `app_settings`.
+    pub fn set_local_filter_non_music(&self, enabled: bool) -> CoreResult<LocalLibrarySettings> {
+        self.set_setting(
+            SETTING_LOCAL_FILTER_NON_MUSIC,
+            if enabled { "true" } else { "false" },
+        )?;
+        Ok(LocalLibrarySettings {
+            filter_non_music_audio: enabled,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1447,6 +1756,8 @@ mod tests {
             "lyrics_cache",
             "app_settings",
             "auth_sessions",
+            "local_folders",
+            "local_tracks",
         ];
         {
             let conn = db.conn.lock().unwrap();

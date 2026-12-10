@@ -8,6 +8,7 @@ pub mod discord;
 pub mod engine;
 pub mod error;
 pub mod innertube;
+pub mod local_library;
 pub mod lyrics;
 pub mod models;
 pub mod palette;

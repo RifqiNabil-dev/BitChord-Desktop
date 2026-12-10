@@ -218,7 +218,16 @@ export function StatsForNerdsPopover() {
               </div>
             </dl>
 
-            {playback.currentTrack && (
+            {playback.currentTrack && playback.currentTrack.videoId.startsWith('local:') && (
+              <div className="flex items-center justify-between rounded-[10px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-3 py-2 text-[11px]">
+                <span className="font-semibold text-[var(--systemPrimary)]">
+                  Native Local / Network Stream
+                </span>
+                <span className="text-[var(--systemSecondary)]">{fmt.sourceName}</span>
+              </div>
+            )}
+
+            {playback.currentTrack && !playback.currentTrack.videoId.startsWith('local:') && (
               <div className="space-y-2 border-t border-[var(--labelDivider)] pt-2.5">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="font-semibold text-[var(--systemSecondary)]">

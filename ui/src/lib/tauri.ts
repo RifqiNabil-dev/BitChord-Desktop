@@ -178,6 +178,91 @@ export interface AudioOutputDevice {
   channels: number | null;
 }
 
+export type LocalSourceKind = 'local' | 'smb' | 'webDav';
+
+export interface LocalFolder {
+  id: string;
+  kind: LocalSourceKind;
+  name: string;
+  path: string;
+  username: string | null;
+  hasPassword: boolean;
+  enabled: boolean;
+  lastScannedAt: number | null;
+  trackCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NetworkShareConfig {
+  kind: LocalSourceKind;
+  name?: string | null;
+  path: string;
+  username?: string | null;
+  password?: string | null;
+}
+
+export interface LocalTrack {
+  id: string;
+  folderId: string;
+  sourceKind: LocalSourceKind;
+  filePath: string;
+  title: string;
+  artist: string;
+  album: string | null;
+  trackNumber: number | null;
+  durationMs: number | null;
+  codec: string | null;
+  sampleRateHz: number | null;
+  bitDepth: number | null;
+  channels: number | null;
+  bitrateKbps: number | null;
+  fileSize: number | null;
+  modifiedAt: number | null;
+  artworkDataUrl: string | null;
+  indexedAt: number;
+}
+
+export interface LocalLibrarySettings {
+  filterNonMusicAudio: boolean;
+}
+
+export interface LocalScanSummary {
+  foldersScanned: number;
+  tracksIndexed: number;
+  tracksFilteredOut: number;
+  errors: string[];
+}
+
+export function localSourceLabel(kind: LocalSourceKind): string {
+  switch (kind) {
+    case 'smb':
+      return 'SMB Network';
+    case 'webDav':
+      return 'WebDAV';
+    default:
+      return 'Local Music';
+  }
+}
+
+export function localTrackToTrack(t: LocalTrack): Track {
+  return {
+    videoId: t.id,
+    title: t.title,
+    artist: t.artist,
+    artists: [{ name: t.artist, browseId: null }],
+    albumId: null,
+    albumName: t.album,
+    durationMs: t.durationMs,
+    thumbnailUrl: t.artworkDataUrl,
+    isVideo: false,
+    isExplicit: null,
+    queueTier: 'CONTEXT',
+    queueEntryId: null,
+    playbackSource: localSourceLabel(t.sourceKind),
+  };
+}
+
 export type EqPreset = 'flat' | 'bassBoost' | 'vocal' | 'treble' | 'custom';
 
 export const EQ_BAND_LABELS = ['60Hz', '150Hz', '400Hz', '1kHz', '2.4kHz', '6kHz', '15kHz'] as const;
@@ -989,6 +1074,111 @@ export async function updateDspSettings(settings: DspSettings): Promise<DspSetti
     return { ...browserPreviewDspSettings, eqBandsDb: [...browserPreviewDspSettings.eqBandsDb] };
   }
   return invoke<DspSettings>('update_dsp_settings', { settings });
+}
+
+/* ── Local Music & Network Sources (SMB / WebDAV) ─────────────────────────── */
+
+let previewLocalFolders: LocalFolder[] = [];
+let previewLocalFilterNonMusic = true;
+
+export async function listLocalFolders(): Promise<LocalFolder[]> {
+  if (!isTauriRuntime()) return [...previewLocalFolders];
+  return invoke<LocalFolder[]>('list_local_folders');
+}
+
+export async function addLocalFolder(path: string, name?: string | null): Promise<LocalFolder> {
+  if (!isTauriRuntime()) {
+    const trimmed = path.trim();
+    const now = Math.floor(Date.now() / 1000);
+    const kind: LocalSourceKind =
+      trimmed.startsWith('\\\\') || trimmed.toLowerCase().startsWith('smb://') ? 'smb' : 'local';
+    const folder: LocalFolder = {
+      id: `preview_${now}`,
+      kind,
+      name: name?.trim() || trimmed.split(/[\\/]/).filter(Boolean).pop() || trimmed,
+      path: trimmed,
+      username: null,
+      hasPassword: false,
+      enabled: true,
+      lastScannedAt: null,
+      trackCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    previewLocalFolders = [...previewLocalFolders.filter((f) => f.path !== trimmed), folder];
+    return folder;
+  }
+  return invoke<LocalFolder>('add_local_folder', { path, name: name ?? null });
+}
+
+export async function removeLocalFolder(folderId: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const before = previewLocalFolders.length;
+    previewLocalFolders = previewLocalFolders.filter((f) => f.id !== folderId);
+    return previewLocalFolders.length < before;
+  }
+  return invoke<boolean>('remove_local_folder', { folderId });
+}
+
+export async function configureNetworkShare(config: NetworkShareConfig): Promise<LocalFolder> {
+  if (!isTauriRuntime()) {
+    const now = Math.floor(Date.now() / 1000);
+    const folder: LocalFolder = {
+      id: `preview_net_${now}`,
+      kind: config.kind,
+      name: config.name?.trim() || config.path.trim(),
+      path: config.path.trim(),
+      username: config.username?.trim() || null,
+      hasPassword: Boolean(config.password && config.password.length > 0),
+      enabled: true,
+      lastScannedAt: null,
+      trackCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    previewLocalFolders = [...previewLocalFolders.filter((f) => f.path !== folder.path), folder];
+    return folder;
+  }
+  return invoke<LocalFolder>('configure_network_share', { config });
+}
+
+export async function scanLocalLibrary(folderId?: string | null): Promise<LocalScanSummary> {
+  if (!isTauriRuntime()) {
+    return {
+      foldersScanned: previewLocalFolders.length,
+      tracksIndexed: 0,
+      tracksFilteredOut: 0,
+      errors: [],
+    };
+  }
+  return invoke<LocalScanSummary>('scan_local_library', { folderId: folderId ?? null });
+}
+
+export async function getLocalTracks(filterNonMusic?: boolean | null): Promise<LocalTrack[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LocalTrack[]>('get_local_tracks', {
+    filterNonMusic: filterNonMusic ?? null,
+  });
+}
+
+export async function getLocalLibrarySettings(): Promise<LocalLibrarySettings> {
+  if (!isTauriRuntime()) {
+    return { filterNonMusicAudio: previewLocalFilterNonMusic };
+  }
+  return invoke<LocalLibrarySettings>('get_local_library_settings');
+}
+
+export async function setLocalFilterNonMusic(enabled: boolean): Promise<LocalLibrarySettings> {
+  if (!isTauriRuntime()) {
+    previewLocalFilterNonMusic = enabled;
+    return { filterNonMusicAudio: enabled };
+  }
+  return invoke<LocalLibrarySettings>('set_local_filter_non_music', { enabled });
+}
+
+export async function pickLocalFolder(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>('pick_local_folder');
 }
 
 /* ── Tauri Event Listeners ────────────────────────────────────────────────── */

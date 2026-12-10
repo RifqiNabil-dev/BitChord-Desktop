@@ -5,7 +5,12 @@ import {
   ChevronDown,
   Database,
   Download,
+  Filter,
+  FolderOpen,
+  FolderPlus,
   Gamepad2,
+  Globe,
+  HardDrive,
   Loader2,
   LogIn,
   LogOut,
@@ -14,10 +19,12 @@ import {
   Puzzle,
   RefreshCw,
   RotateCcw,
+  Server,
   Sliders,
   Sparkles,
   Speaker,
   Sun,
+  Trash2,
   Upload,
   User,
   UserPlus,
@@ -32,6 +39,9 @@ import {
   useDspSettingsQuery,
   useExportBackupMutation,
   useImportBackupMutation,
+  useLocalFoldersQuery,
+  useLocalLibraryMutations,
+  useLocalLibrarySettingsQuery,
   useReplayStatsQuery,
   useSetAddonResolutionModeMutation,
   useSetAudioOutputDeviceMutation,
@@ -47,10 +57,13 @@ import {
   EQ_BAND_LABELS,
   EQ_PRESET_GAINS,
   extractErrorMessage,
+  pickLocalFolder,
   type AddonResolutionMode,
   type DiscordRpcSettings,
   type DspSettings,
   type EqPreset,
+  type LocalScanSummary,
+  type LocalSourceKind,
 } from '@/lib/tauri';
 import { usePlayerStore, type ThemeMode } from '@/stores/usePlayerStore';
 
@@ -115,12 +128,26 @@ export function SettingsView() {
   const updateDspMutation = useUpdateDspSettingsMutation();
   const currentYear = new Date().getFullYear();
   const { data: replayStats } = useReplayStatsQuery(currentYear, true);
+  const { data: localFolders = [] } = useLocalFoldersQuery();
+  const { data: localLibSettings } = useLocalLibrarySettingsQuery();
+  const localLibMutations = useLocalLibraryMutations();
   const exportBackupMutation = useExportBackupMutation();
   const importBackupMutation = useImportBackupMutation();
   const importFileInputRef = useRef<HTMLInputElement>(null);
   const [backupNotice, setBackupNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(
     null,
   );
+  const [localFolderPathDraft, setLocalFolderPathDraft] = useState('');
+  const [isPickingFolder, setIsPickingFolder] = useState(false);
+  const [networkKind, setNetworkKind] = useState<Exclude<LocalSourceKind, 'local'>>('smb');
+  const [networkPathDraft, setNetworkPathDraft] = useState('');
+  const [networkNameDraft, setNetworkNameDraft] = useState('');
+  const [networkUserDraft, setNetworkUserDraft] = useState('');
+  const [networkPassDraft, setNetworkPassDraft] = useState('');
+  const [localNotice, setLocalNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(
+    null,
+  );
+  const [lastScanSummary, setLastScanSummary] = useState<LocalScanSummary | null>(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [clientIdDraft, setClientIdDraft] = useState('');
   const signedIn = Boolean(authStatus?.signedIn);
@@ -249,6 +276,105 @@ export function SettingsView() {
         kind: 'error',
         text: extractErrorMessage(err),
       });
+    }
+  };
+
+  const filterNonMusicEnabled = localLibSettings?.filterNonMusicAudio ?? true;
+
+  const handleBrowseLocalFolder = async () => {
+    setLocalNotice(null);
+    setIsPickingFolder(true);
+    try {
+      const picked = await pickLocalFolder();
+      if (picked) {
+        setLocalFolderPathDraft(picked);
+      }
+    } catch (err) {
+      setLocalNotice({ kind: 'error', text: extractErrorMessage(err) });
+    } finally {
+      setIsPickingFolder(false);
+    }
+  };
+
+  const handleAddLocalFolder = async () => {
+    setLocalNotice(null);
+    let targetPath = localFolderPathDraft.trim();
+
+    if (!targetPath) {
+      setIsPickingFolder(true);
+      try {
+        const picked = await pickLocalFolder();
+        if (!picked) return;
+        targetPath = picked;
+      } catch (err) {
+        setLocalNotice({ kind: 'error', text: extractErrorMessage(err) });
+        return;
+      } finally {
+        setIsPickingFolder(false);
+      }
+    }
+
+    try {
+      const added = await localLibMutations.addFolder.mutateAsync({
+        path: targetPath,
+        name: null,
+      });
+      setLocalFolderPathDraft('');
+      const summary = await localLibMutations.scan.mutateAsync(added.id);
+      setLastScanSummary(summary);
+      setLocalNotice({
+        kind: summary.errors.length > 0 && summary.tracksIndexed === 0 ? 'error' : 'success',
+        text: `Added "${added.name}" and indexed ${summary.tracksIndexed} track${summary.tracksIndexed === 1 ? '' : 's'}${
+          summary.tracksFilteredOut > 0
+            ? ` (${summary.tracksFilteredOut} clip${summary.tracksFilteredOut === 1 ? '' : 's'} <30s hidden)`
+            : ''
+        }.`,
+      });
+    } catch (err) {
+      setLocalNotice({ kind: 'error', text: extractErrorMessage(err) });
+    }
+  };
+
+  const handleConfigureNetworkShare = async () => {
+    const trimmed = networkPathDraft.trim();
+    if (!trimmed) return;
+    setLocalNotice(null);
+    try {
+      const saved = await localLibMutations.configureShare.mutateAsync({
+        kind: networkKind,
+        name: networkNameDraft.trim() || null,
+        path: trimmed,
+        username: networkUserDraft.trim() || null,
+        password: networkPassDraft || null,
+      });
+      setNetworkPathDraft('');
+      setNetworkNameDraft('');
+      setNetworkUserDraft('');
+      setNetworkPassDraft('');
+      setLocalNotice({
+        kind: 'success',
+        text: `Configured ${networkKind === 'webDav' ? 'WebDAV' : 'SMB'} share "${saved.name}".`,
+      });
+    } catch (err) {
+      setLocalNotice({ kind: 'error', text: extractErrorMessage(err) });
+    }
+  };
+
+  const handleScanLocalLibrary = async () => {
+    setLocalNotice(null);
+    try {
+      const summary = await localLibMutations.scan.mutateAsync(null);
+      setLastScanSummary(summary);
+      setLocalNotice({
+        kind: summary.errors.length > 0 && summary.tracksIndexed === 0 ? 'error' : 'success',
+        text: `Scanned ${summary.foldersScanned} source${summary.foldersScanned === 1 ? '' : 's'}: ${summary.tracksIndexed} tracks indexed${
+          summary.tracksFilteredOut > 0
+            ? ` (${summary.tracksFilteredOut} clip${summary.tracksFilteredOut === 1 ? '' : 's'} <30s hidden by filter)`
+            : ''
+        }.`,
+      });
+    } catch (err) {
+      setLocalNotice({ kind: 'error', text: extractErrorMessage(err) });
     }
   };
 
@@ -1050,6 +1176,321 @@ export function SettingsView() {
                 </button>
               );
             })}
+          </div>
+        </div>
+      </section>
+
+      {/* Local Music & Network Sources (SMB / WebDAV) */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+            Local Music &amp; Network Sources
+          </div>
+          <button
+            type="button"
+            onClick={handleScanLocalLibrary}
+            disabled={localLibMutations.scan.isPending || localFolders.length === 0}
+            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--keyColor)]/15 px-3 py-1 text-[11px] font-semibold text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25 disabled:opacity-45"
+          >
+            <RefreshCw
+              className={`h-3 w-3 ${localLibMutations.scan.isPending ? 'animate-spin' : ''}`}
+            />
+            <span>{localLibMutations.scan.isPending ? 'Scanning...' : 'Scan Library'}</span>
+          </button>
+        </div>
+
+        <div className="divide-y divide-[var(--labelDivider)] rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]">
+          {/* Configured Folders & Network Shares */}
+          <div className="space-y-3 p-5">
+            <div className="flex items-start gap-3">
+              <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+              <div>
+                <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                  Indexed Folders &amp; Network Shares
+                </div>
+                <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                  Scans local Windows folders, SMB shares (
+                  <code className="font-mono text-[11px]">\\server\share</code>), and WebDAV
+                  servers for FLAC, WAV, ALAC, MP3, M4A, Opus, and OGG files.
+                </p>
+              </div>
+            </div>
+
+            {localFolders.length === 0 ? (
+              <div className="rounded-[10px] border border-dashed border-[var(--labelDivider)] px-4 py-4 text-center text-[12px] text-[var(--systemSecondary)]">
+                No local folders or network shares configured yet. Add a folder or SMB/WebDAV
+                share below.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {localFolders.map((folder) => {
+                  const isRemoving =
+                    localLibMutations.removeFolder.isPending &&
+                    localLibMutations.removeFolder.variables === folder.id;
+                  const kindBadge =
+                    folder.kind === 'webDav'
+                      ? { label: 'WebDAV', Icon: Globe }
+                      : folder.kind === 'smb'
+                        ? { label: 'SMB', Icon: Server }
+                        : { label: 'Local', Icon: FolderOpen };
+                  const KindIcon = kindBadge.Icon;
+                  return (
+                    <div
+                      key={folder.id}
+                      className="flex items-center justify-between gap-3 rounded-[10px] border border-[var(--labelDivider)] bg-black/15 px-3.5 py-2.5"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <div className="grid size-8 shrink-0 place-items-center rounded-[8px] bg-[var(--keyColor)]/15 text-[var(--keyColor)]">
+                          <KindIcon className="h-4 w-4" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-[13px] font-semibold text-[var(--systemPrimary)]">
+                              {folder.name}
+                            </span>
+                            <span className="shrink-0 rounded-full bg-[var(--systemQuaternary)] px-2 py-0.5 text-[10px] font-semibold text-[var(--systemSecondary)]">
+                              {kindBadge.label}
+                            </span>
+                            <span className="tabular-nums shrink-0 text-[11px] text-[var(--systemTertiary)]">
+                              {folder.trackCount} {folder.trackCount === 1 ? 'track' : 'tracks'}
+                            </span>
+                          </div>
+                          <div
+                            className="truncate font-mono text-[11px] text-[var(--systemSecondary)]"
+                            title={folder.path}
+                          >
+                            {folder.path}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isRemoving}
+                        onClick={() => localLibMutations.removeFolder.mutate(folder.id)}
+                        title={`Remove ${folder.name}`}
+                        aria-label={`Remove ${folder.name}`}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--labelDivider)] px-2.5 py-1 text-[11px] font-semibold text-[var(--systemSecondary)] transition-colors hover:border-[#ff6961]/50 hover:text-[#ff6961] disabled:opacity-50"
+                      >
+                        {isRemoving ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3 w-3" />
+                        )}
+                        <span>Remove</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {localNotice && (
+              <p
+                className={`text-[12px] ${
+                  localNotice.kind === 'error' ? 'text-[#ff6961]' : 'text-[#30d158]'
+                }`}
+              >
+                {localNotice.text}
+              </p>
+            )}
+            {lastScanSummary && lastScanSummary.errors.length > 0 && (
+              <div className="space-y-1 rounded-[10px] border border-[#ff6961]/30 bg-[#ff6961]/10 px-3 py-2 text-[11px] text-[#ff6961]">
+                {lastScanSummary.errors.slice(0, 3).map((err, i) => (
+                  <div key={i} className="truncate" title={err}>
+                    {err}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Add Local Folder */}
+          <div className="space-y-3 p-5">
+            <div className="flex items-start gap-3">
+              <FolderPlus className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+              <div>
+                <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
+                  Add Local Music Folder
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
+                  Browse for a Windows folder or enter a path (e.g.{' '}
+                  <code className="font-mono text-[11px]">C:\Users\You\Music</code>) to scan for
+                  offline tracks.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                placeholder="C:\Users\You\Music"
+                value={localFolderPathDraft}
+                onChange={(e) => setLocalFolderPathDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && localFolderPathDraft.trim()) handleAddLocalFolder();
+                }}
+                aria-label="Local music folder path"
+                className="min-w-0 flex-1 rounded-[10px] border border-[var(--labelDivider)] bg-black/15 px-3 py-2 font-mono text-[12px] text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] focus:border-[var(--keyColor)] focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={isPickingFolder || localLibMutations.addFolder.isPending}
+                onClick={handleBrowseLocalFolder}
+                title="Browse Windows folder"
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-[var(--labelDivider)] bg-transparent px-3.5 py-2 text-[12px] font-semibold text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 disabled:opacity-45"
+              >
+                {isPickingFolder ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FolderOpen className="h-3.5 w-3.5" />
+                )}
+                <span>Browse</span>
+              </button>
+              <button
+                type="button"
+                disabled={isPickingFolder || localLibMutations.addFolder.isPending}
+                onClick={handleAddLocalFolder}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--button-pill-bg)] px-4 py-2 text-[12px] font-semibold text-[var(--button-pill-color)] transition-transform active:scale-95 disabled:opacity-45"
+              >
+                {localLibMutations.addFolder.isPending || isPickingFolder ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FolderPlus className="h-3.5 w-3.5" />
+                )}
+                <span>Add Folder</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Filter Non-Music Audio Toggle */}
+          <div className="flex items-center justify-between gap-4 px-5 py-4">
+            <div className="flex items-start gap-3">
+              <Filter className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+              <div>
+                <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
+                  Filter non-music audio
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
+                  Hide audio clips shorter than 30 seconds so voice recordings and system sound
+                  effects do not clutter your music library.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={filterNonMusicEnabled}
+              aria-label="Filter non-music audio"
+              disabled={localLibMutations.setFilterNonMusic.isPending}
+              onClick={() =>
+                localLibMutations.setFilterNonMusic.mutate(!filterNonMusicEnabled)
+              }
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:opacity-50 ${
+                filterNonMusicEnabled ? 'bg-[var(--keyColor)]' : 'bg-[var(--systemQuaternary)]'
+              }`}
+            >
+              <span
+                className={`inline-block size-5 transform rounded-full bg-white shadow transition-transform ${
+                  filterNonMusicEnabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+
+          {/* Configure SMB / WebDAV Network Share */}
+          <div className="space-y-3.5 p-5">
+            <div className="flex items-start gap-3">
+              <Server className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+              <div>
+                <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
+                  Configure SMB / WebDAV Network Share
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
+                  Stream lossless libraries directly from your NAS or cloud WebDAV server via
+                  Symphonia &amp; WASAPI.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex gap-2">
+              {(
+                [
+                  { id: 'smb', label: 'SMB (\\\\server\\share)', Icon: Server },
+                  { id: 'webDav', label: 'WebDAV (http / https)', Icon: Globe },
+                ] as const
+              ).map(({ id, label, Icon }) => {
+                const active = networkKind === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setNetworkKind(id)}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] font-semibold transition-colors ${
+                      active
+                        ? 'border-[var(--keyColor)] bg-[var(--keyColor)]/15 text-[var(--systemPrimary)]'
+                        : 'border-[var(--labelDivider)] bg-transparent text-[var(--systemSecondary)] hover:bg-[var(--systemQuaternary)]/50 hover:text-[var(--systemPrimary)]'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                placeholder={
+                  networkKind === 'webDav'
+                    ? 'https://nas.local/webdav/Music'
+                    : '\\\\192.168.1.10\\Music'
+                }
+                value={networkPathDraft}
+                onChange={(e) => setNetworkPathDraft(e.target.value)}
+                aria-label="Network share path or URL"
+                className="rounded-[10px] border border-[var(--labelDivider)] bg-black/15 px-3 py-2 font-mono text-[12px] text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] focus:border-[var(--keyColor)] focus:outline-none sm:col-span-2"
+              />
+              <input
+                type="text"
+                placeholder="Display Name (optional)"
+                value={networkNameDraft}
+                onChange={(e) => setNetworkNameDraft(e.target.value)}
+                aria-label="Network share display name"
+                className="rounded-[10px] border border-[var(--labelDivider)] bg-black/15 px-3 py-2 text-[12px] text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] focus:border-[var(--keyColor)] focus:outline-none sm:col-span-2"
+              />
+              <input
+                type="text"
+                placeholder="Username (optional)"
+                value={networkUserDraft}
+                onChange={(e) => setNetworkUserDraft(e.target.value)}
+                aria-label="Network share username"
+                className="rounded-[10px] border border-[var(--labelDivider)] bg-black/15 px-3 py-2 text-[12px] text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] focus:border-[var(--keyColor)] focus:outline-none"
+              />
+              <input
+                type="password"
+                placeholder="Password (optional)"
+                value={networkPassDraft}
+                onChange={(e) => setNetworkPassDraft(e.target.value)}
+                aria-label="Network share password"
+                className="rounded-[10px] border border-[var(--labelDivider)] bg-black/15 px-3 py-2 text-[12px] text-[var(--systemPrimary)] placeholder:text-[var(--systemTertiary)] focus:border-[var(--keyColor)] focus:outline-none"
+              />
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={!networkPathDraft.trim() || localLibMutations.configureShare.isPending}
+                onClick={handleConfigureNetworkShare}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--button-pill-bg)] px-4 py-2 text-[12px] font-semibold text-[var(--button-pill-color)] transition-transform active:scale-95 disabled:opacity-45"
+              >
+                {localLibMutations.configureShare.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Server className="h-3.5 w-3.5" />
+                )}
+                <span>Save Network Share</span>
+              </button>
+            </div>
           </div>
         </div>
       </section>

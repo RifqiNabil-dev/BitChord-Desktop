@@ -12,7 +12,8 @@ use bitchord_core::innertube::{
 use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, AudioOutputDevice, BackupImportSummary,
-    DiscordRpcSettings, DiscordRpcStatus, DspSettings, LyricDocument, PaletteColors, PlaybackState,
+    DiscordRpcSettings, DiscordRpcStatus, DspSettings, LocalFolder, LocalLibrarySettings,
+    LocalScanSummary, LocalTrack, LyricDocument, NetworkShareConfig, PaletteColors, PlaybackState,
     QueueTimeline, RepeatMode, ReplayStats, Track, YouTubeAccountSummary, YouTubeAuthStatus,
 };
 use bitchord_core::CORE_VERSION;
@@ -753,4 +754,196 @@ pub fn import_backup_data(
         .engine
         .import_backup_json(&json_str)
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn list_local_folders(state: State<'_, AppState>) -> Result<Vec<LocalFolder>, IpcError> {
+    state.engine.list_local_folders().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn add_local_folder(
+    state: State<'_, AppState>,
+    path: String,
+    name: Option<String>,
+) -> Result<LocalFolder, IpcError> {
+    state
+        .engine
+        .add_local_folder(&path, name.as_deref())
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn remove_local_folder(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<bool, IpcError> {
+    state
+        .engine
+        .remove_local_folder(&folder_id)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn configure_network_share(
+    state: State<'_, AppState>,
+    config: NetworkShareConfig,
+) -> Result<LocalFolder, IpcError> {
+    state
+        .engine
+        .configure_network_share(config)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn scan_local_library(
+    state: State<'_, AppState>,
+    folder_id: Option<String>,
+) -> Result<LocalScanSummary, IpcError> {
+    state
+        .engine
+        .scan_local_library(folder_id.as_deref())
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_local_tracks(
+    state: State<'_, AppState>,
+    filter_non_music: Option<bool>,
+) -> Result<Vec<LocalTrack>, IpcError> {
+    state
+        .engine
+        .get_local_tracks(filter_non_music)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_local_library_settings(
+    state: State<'_, AppState>,
+) -> Result<LocalLibrarySettings, IpcError> {
+    state
+        .engine
+        .get_local_library_settings()
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn set_local_filter_non_music(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<LocalLibrarySettings, IpcError> {
+    state
+        .engine
+        .set_local_filter_non_music(enabled)
+        .map_err(Into::into)
+}
+
+#[cfg(target_os = "windows")]
+fn pick_folder_windows(owner_hwnd_raw: Option<isize>) -> Result<Option<String>, IpcError> {
+    use core::ffi::c_void;
+    use windows::core::w;
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+        SIGDN_FILESYSPATH,
+    };
+
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let should_uninit = hr_init.is_ok();
+
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _guard = ComGuard(should_uninit);
+
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)
+            .map_err(|e| IpcError {
+                code: "DIALOG_ERROR".to_string(),
+                message: format!("Failed to create Windows folder picker: {e}"),
+            })?;
+
+        let mut opts = dialog.GetOptions().map_err(|e| IpcError {
+            code: "DIALOG_ERROR".to_string(),
+            message: format!("Failed to read folder picker options: {e}"),
+        })?;
+        opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        dialog.SetOptions(opts).map_err(|e| IpcError {
+            code: "DIALOG_ERROR".to_string(),
+            message: format!("Failed to configure folder picker options: {e}"),
+        })?;
+        let _ = dialog.SetTitle(w!("Select Local Music Folder"));
+
+        let owner = owner_hwnd_raw
+            .map(|raw| HWND(raw as *mut c_void))
+            .unwrap_or_default();
+
+        match dialog.Show(owner) {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            Err(e) => {
+                return Err(IpcError {
+                    code: "DIALOG_ERROR".to_string(),
+                    message: format!("Folder picker failed: {e}"),
+                });
+            }
+        }
+
+        let item = dialog.GetResult().map_err(|e| IpcError {
+            code: "DIALOG_ERROR".to_string(),
+            message: format!("Failed to read selected folder: {e}"),
+        })?;
+        let raw_path = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(|e| IpcError {
+                code: "DIALOG_ERROR".to_string(),
+                message: format!("Failed to read folder path: {e}"),
+            })?;
+
+        let path_string = raw_path.to_string().map_err(|e| IpcError {
+            code: "DIALOG_ERROR".to_string(),
+            message: format!("Invalid UTF-16 folder path: {e}"),
+        })?;
+        CoTaskMemFree(Some(raw_path.0 as *const c_void));
+
+        let trimmed = path_string.trim().to_string();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn pick_local_folder(app: AppHandle) -> Result<Option<String>, IpcError> {
+    #[cfg(target_os = "windows")]
+    {
+        let owner_hwnd = app
+            .get_webview_window("main")
+            .and_then(|win| win.hwnd().ok())
+            .map(|h| h.0 as isize);
+
+        tokio::task::spawn_blocking(move || pick_folder_windows(owner_hwnd))
+            .await
+            .map_err(|e| IpcError {
+                code: "DIALOG_ERROR".to_string(),
+                message: format!("Folder picker thread failed: {e}"),
+            })?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        Ok(None)
+    }
 }

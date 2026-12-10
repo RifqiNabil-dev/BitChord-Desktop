@@ -1,5 +1,19 @@
-import { useMemo } from 'react';
-import { Disc3, Heart, ListEnd, ListMusic, ListStart, LogIn, Shuffle } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import {
+  Disc3,
+  FolderOpen,
+  Globe,
+  HardDrive,
+  Heart,
+  ListEnd,
+  ListMusic,
+  ListStart,
+  LogIn,
+  RefreshCw,
+  Server,
+  Settings,
+  Shuffle,
+} from 'lucide-react';
 import {
   CatalogShelfView,
   CircleArtistCard,
@@ -13,6 +27,9 @@ import {
   useLibraryAlbumsQuery,
   useLibraryArtistsQuery,
   useLikedSongsQuery,
+  useLocalFoldersQuery,
+  useLocalLibraryMutations,
+  useLocalTracksQuery,
   useUserPlaylistsQuery,
   useYouTubeAuthMutations,
   useYouTubeAuthQuery,
@@ -20,9 +37,11 @@ import {
 import { sizedArtwork } from '@/lib/artwork';
 import {
   formatTimeMs,
+  localTrackToTrack,
   type CatalogItem,
   type CatalogShelf,
   type HomeShelf,
+  type LocalSourceKind,
   type Track,
 } from '@/lib/tauri';
 import { usePlayerStore, type NavSection } from '@/stores/usePlayerStore';
@@ -32,6 +51,7 @@ const TITLES: Record<string, string> = {
   'library-artists': 'Artists',
   'library-albums': 'Albums',
   'library-songs': 'Songs',
+  'library-local': 'Local Music',
   'library-made-for-you': 'Made for You',
   'library-playlists': 'All Playlists',
   'playlist-favorites': 'Favorite Songs',
@@ -238,6 +258,18 @@ export function LibraryView({ section }: { section: NavSection }) {
   const { data: remotePlaylists = [], isLoading: loadingPlaylists } = useUserPlaylistsQuery(signedIn);
   const { data: remoteAlbums = [], isLoading: loadingAlbums } = useLibraryAlbumsQuery(signedIn);
   const { data: remoteArtists = [], isLoading: loadingArtists } = useLibraryArtistsQuery(signedIn);
+  const { data: localTracksRaw = [], isLoading: loadingLocal } = useLocalTracksQuery();
+  const { data: localFolders = [] } = useLocalFoldersQuery();
+  const localMutations = useLocalLibraryMutations();
+  const [localSourceFilter, setLocalSourceFilter] = useState<'all' | LocalSourceKind>('all');
+
+  const filteredLocalTracks = useMemo<Track[]>(() => {
+    const matching =
+      localSourceFilter === 'all'
+        ? localTracksRaw
+        : localTracksRaw.filter((t) => t.sourceKind === localSourceFilter);
+    return matching.map(localTrackToTrack);
+  }, [localTracksRaw, localSourceFilter]);
 
   const title =
     section === 'playlist-favorites' && signedIn ? 'Liked Music' : (TITLES[section] ?? 'Library');
@@ -383,6 +415,118 @@ export function LibraryView({ section }: { section: NavSection }) {
           )
         ))}
 
+      {section === 'library-local' && (
+        <div>
+          <div className="mx-[var(--body-gutter)] mt-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: `All (${localTracksRaw.length})`, Icon: HardDrive },
+                  {
+                    id: 'local',
+                    label: `Local (${localTracksRaw.filter((t) => t.sourceKind === 'local').length})`,
+                    Icon: FolderOpen,
+                  },
+                  {
+                    id: 'smb',
+                    label: `SMB (${localTracksRaw.filter((t) => t.sourceKind === 'smb').length})`,
+                    Icon: Server,
+                  },
+                  {
+                    id: 'webDav',
+                    label: `WebDAV (${localTracksRaw.filter((t) => t.sourceKind === 'webDav').length})`,
+                    Icon: Globe,
+                  },
+                ] as const
+              ).map(({ id, label, Icon }) => {
+                const active = localSourceFilter === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setLocalSourceFilter(id)}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] font-semibold transition-colors ${
+                      active
+                        ? 'border-[var(--keyColor)] bg-[var(--keyColor)]/15 text-[var(--systemPrimary)]'
+                        : 'border-[var(--labelDivider)] bg-[var(--systemQuinary)] text-[var(--systemSecondary)] hover:text-[var(--systemPrimary)]'
+                    }`}
+                  >
+                    <Icon size={13} />
+                    <span className="tabular-nums">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={localMutations.scan.isPending || localFolders.length === 0}
+                onClick={() => localMutations.scan.mutate(null)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-3 py-1.5 text-[12px] font-semibold text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)] disabled:opacity-45"
+              >
+                <RefreshCw
+                  size={13}
+                  className={localMutations.scan.isPending ? 'animate-spin' : ''}
+                />
+                <span>{localMutations.scan.isPending ? 'Scanning...' : 'Rescan'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSection('settings')}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--keyColor)]/15 px-3 py-1.5 text-[12px] font-semibold text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25"
+              >
+                <Settings size={13} />
+                <span>Manage Sources</span>
+              </button>
+            </div>
+          </div>
+
+          {loadingLocal && filteredLocalTracks.length === 0 ? (
+            trackListSkeleton
+          ) : filteredLocalTracks.length > 0 ? (
+            <PlaylistTrackRows tracks={filteredLocalTracks} sourceTitle="Local Music" />
+          ) : (
+            <div className="mx-[var(--body-gutter)] mt-8 flex flex-col items-center justify-center rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-6 py-16 text-center">
+              <HardDrive size={36} className="mb-3 text-[var(--systemTertiary)]" />
+              <div className="type-title-2-emphasized text-[var(--systemPrimary)]">
+                {localFolders.length === 0
+                  ? 'No local or network music sources yet'
+                  : 'No matching audio tracks found'}
+              </div>
+              <p className="mt-1.5 max-w-md type-body text-[var(--systemSecondary)]">
+                {localFolders.length === 0
+                  ? 'Add Windows music folders, SMB shares (\\\\server\\share), or WebDAV servers in Settings to index and play FLAC, WAV, ALAC, MP3, M4A, Opus, and OGG files.'
+                  : 'Run a library scan or check your source filter / 30-second non-music filter in Settings.'}
+              </p>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                {localFolders.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={localMutations.scan.isPending}
+                    onClick={() => localMutations.scan.mutate(null)}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--keyColor)]/15 px-5 py-2 type-body-emphasized text-[var(--keyColor)] transition-colors hover:bg-[var(--keyColor)]/25 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      size={15}
+                      className={localMutations.scan.isPending ? 'animate-spin' : ''}
+                    />
+                    <span>Scan Library</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveSection('settings')}
+                  className="rounded-full bg-[var(--button-pill-background-color)] px-5 py-2 type-body-emphasized text-[var(--button-pill-color)] transition-opacity hover:opacity-90"
+                >
+                  Open Settings
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {section === 'library-artists' &&
         (signedIn && loadingArtists && effectiveArtists.length === 0 ? (
           cardGridSkeleton(true)
@@ -474,6 +618,24 @@ export function LibraryView({ section }: { section: NavSection }) {
             </button>
           </li>
 
+          <li>
+            <button
+              type="button"
+              onClick={() => setActiveSection('library-local')}
+              className="group flex w-full flex-col text-left"
+            >
+              <div className="artwork-stroke relative grid aspect-square w-full place-items-center overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[linear-gradient(145deg,#10b981,#064e3b)] text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
+                <HardDrive size={46} />
+              </div>
+              <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
+                Local Music
+              </span>
+              <span className="truncate type-callout text-[var(--systemSecondary)]">
+                {localTracksRaw.length} {localTracksRaw.length === 1 ? 'song' : 'songs'}
+              </span>
+            </button>
+          </li>
+
           {signedIn &&
             userPlaylists.map((playlist) => (
               <li key={playlist.id}>
@@ -511,6 +673,24 @@ export function LibraryView({ section }: { section: NavSection }) {
                 </button>
               </li>
             ))}
+
+          <li>
+            <button
+              type="button"
+              onClick={() => setActiveSection('library-local')}
+              className="group flex w-full flex-col text-left"
+            >
+              <div className="artwork-stroke relative grid aspect-square w-full place-items-center overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[linear-gradient(145deg,#10b981,#064e3b)] text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
+                <HardDrive size={46} />
+              </div>
+              <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
+                Local Music
+              </span>
+              <span className="truncate type-callout text-[var(--systemSecondary)]">
+                {localTracksRaw.length} {localTracksRaw.length === 1 ? 'song' : 'songs'}
+              </span>
+            </button>
+          </li>
 
           {signedIn &&
             loadingPlaylists &&

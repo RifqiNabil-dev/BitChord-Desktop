@@ -37,6 +37,7 @@ export type NavSection =
   | 'library-artists'
   | 'library-albums'
   | 'library-songs'
+  | 'library-local'
   | 'library-made-for-you'
   | 'library-playlists'
   | 'playlist-favorites'

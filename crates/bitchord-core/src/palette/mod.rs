@@ -307,11 +307,20 @@ pub fn extract_palette_from_bytes(bytes: &[u8]) -> CoreResult<PaletteColors> {
     })
 }
 
-/// Downloads an artwork URL and extracts its `PaletteColors` + `BackdropTrio`.
+/// Downloads an artwork URL (or decodes an inline `data:image/...;base64,...` URI)
+/// and extracts its `PaletteColors` + `BackdropTrio`.
 pub async fn extract_palette_from_url(
     http: &reqwest::Client,
     artwork_url: &str,
 ) -> CoreResult<PaletteColors> {
+    if let Some(rest) = artwork_url.strip_prefix("data:") {
+        if let Some((_, b64)) = rest.split_once(";base64,") {
+            let bytes = crate::local_library::metadata::base64_decode(b64).ok_or_else(|| {
+                CoreError::Palette("Invalid base64 payload in embedded artwork data URI".to_string())
+            })?;
+            return extract_palette_from_bytes(&bytes);
+        }
+    }
     let resp = http.get(artwork_url).send().await?;
     if !resp.status().is_success() {
         return Err(CoreError::Palette(format!(

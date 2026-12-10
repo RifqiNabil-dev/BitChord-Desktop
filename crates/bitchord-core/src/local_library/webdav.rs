@@ -1,0 +1,367 @@
+use std::collections::{HashSet, VecDeque};
+use std::time::Duration;
+
+use chrono::Utc;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RANGE, USER_AGENT};
+use reqwest::Method;
+use url::Url;
+
+use crate::error::{CoreError, CoreResult};
+use crate::local_library::metadata::{base64_encode, extract_metadata_from_bytes};
+use crate::local_library::{derive_local_track_id, is_supported_audio_extension};
+use crate::models::{LocalFolder, LocalSourceKind, LocalTrack};
+
+const MAX_WEBDAV_DEPTH: usize = 8;
+const MAX_WEBDAV_FILES: usize = 5000;
+const WEBDAV_PROBE_BYTES: u64 = 131_072; // 128 KiB initial header/tag probe
+
+const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop>
+    <d:resourcetype/>
+    <d:getcontentlength/>
+    <d:getlastmodified/>
+    <d:displayname/>
+  </d:prop>
+</d:propfind>"#;
+
+#[derive(Debug, Clone)]
+pub struct WebDavEntry {
+    pub href: String,
+    pub is_collection: bool,
+    pub content_length: Option<u64>,
+    pub display_name: Option<String>,
+}
+
+/// Builds an HTTP Basic Authorization header value when a username is provided.
+pub fn build_basic_auth_header(username: Option<&str>, password: Option<&str>) -> Option<String> {
+    let user = username.map(str::trim).filter(|s| !s.is_empty())?;
+    let pass = password.unwrap_or("");
+    let encoded = base64_encode(format!("{user}:{pass}").as_bytes());
+    Some(format!("Basic {encoded}"))
+}
+
+/// Percent-decodes a UTF-8 URL path segment for clean fallback display names.
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn unescape_xml(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Extracts all inner blocks matching `<[prefix:]tag ...>...</[prefix:]tag>` case-insensitively.
+fn extract_xml_blocks(xml: &str, local_tag: &str) -> Vec<String> {
+    let lower = xml.to_ascii_lowercase();
+    let tag_lower = local_tag.to_ascii_lowercase();
+    let mut results = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel_lt) = lower[cursor..].find('<') {
+        let open_start = cursor + rel_lt;
+        let Some(rel_gt) = lower[open_start..].find('>') else {
+            break;
+        };
+        let open_end = open_start + rel_gt;
+        let tag_header = lower[open_start + 1..open_end].trim();
+
+        if tag_header.starts_with('/') || tag_header.starts_with('?') || tag_header.starts_with('!') {
+            cursor = open_end + 1;
+            continue;
+        }
+
+        let self_closing = tag_header.ends_with('/');
+        let name_token = tag_header
+            .trim_end_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        let stripped = name_token.rsplit(':').next().unwrap_or(name_token);
+
+        if stripped == tag_lower {
+            if self_closing {
+                results.push(String::new());
+                cursor = open_end + 1;
+                continue;
+            }
+            // Find matching closing tag `</...local_tag>`
+            let content_start = open_end + 1;
+            let mut search_pos = content_start;
+            let mut found_end = None;
+            while let Some(rel_close) = lower[search_pos..].find("</") {
+                let close_start = search_pos + rel_close;
+                let Some(rel_close_gt) = lower[close_start..].find('>') else {
+                    break;
+                };
+                let close_end = close_start + rel_close_gt;
+                let close_name = lower[close_start + 2..close_end].trim();
+                let close_local = close_name.rsplit(':').next().unwrap_or(close_name);
+                if close_local == tag_lower {
+                    found_end = Some((close_start, close_end + 1));
+                    break;
+                }
+                search_pos = close_end + 1;
+            }
+
+            if let Some((close_start, next_cursor)) = found_end {
+                results.push(xml[content_start..close_start].to_string());
+                cursor = next_cursor;
+                continue;
+            }
+        }
+
+        cursor = open_end + 1;
+    }
+
+    results
+}
+
+fn has_xml_tag(xml: &str, local_tag: &str) -> bool {
+    !extract_xml_blocks(xml, local_tag).is_empty()
+}
+
+/// Parses a WebDAV `207 Multi-Status` XML response body into a list of `WebDavEntry` items.
+pub fn parse_propfind_xml(xml: &str) -> Vec<WebDavEntry> {
+    let mut entries = Vec::new();
+    for block in extract_xml_blocks(xml, "response") {
+        let Some(href_raw) = extract_xml_blocks(&block, "href").into_iter().next() else {
+            continue;
+        };
+        let href = unescape_xml(href_raw.trim());
+        if href.is_empty() {
+            continue;
+        }
+        let resource_type_block = extract_xml_blocks(&block, "resourcetype")
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let is_collection = has_xml_tag(&resource_type_block, "collection");
+
+        let content_length = extract_xml_blocks(&block, "getcontentlength")
+            .into_iter()
+            .next()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+
+        let display_name = extract_xml_blocks(&block, "displayname")
+            .into_iter()
+            .next()
+            .map(|s| unescape_xml(s.trim()))
+            .filter(|s| !s.is_empty());
+
+        entries.push(WebDavEntry {
+            href,
+            is_collection,
+            content_length,
+            display_name,
+        });
+    }
+    entries
+}
+
+fn normalize_dir_url(url: &Url) -> String {
+    let mut s = url.to_string();
+    if !s.ends_with('/') {
+        s.push('/');
+    }
+    s
+}
+
+/// Recursively scans a WebDAV server directory via `PROPFIND (Depth: 1)` and probes
+/// discovered audio files for tag metadata and format telemetry.
+pub async fn scan_webdav_folder(
+    http: &reqwest::Client,
+    folder: &LocalFolder,
+) -> CoreResult<(Vec<LocalTrack>, Vec<String>)> {
+    let root_url = Url::parse(&folder.path).map_err(|e| {
+        CoreError::InvalidInput(format!("Invalid WebDAV URL '{}': {e}", folder.path))
+    })?;
+    let auth_header =
+        build_basic_auth_header(folder.username.as_deref(), folder.password.as_deref());
+    let propfind_method = Method::from_bytes(b"PROPFIND")
+        .map_err(|e| CoreError::InvalidInput(format!("Failed to build PROPFIND method: {e}")))?;
+
+    let mut queue: VecDeque<(Url, usize)> = VecDeque::new();
+    let mut visited_dirs: HashSet<String> = HashSet::new();
+    let mut visited_files: HashSet<String> = HashSet::new();
+    let mut tracks: Vec<LocalTrack> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    let root_norm = normalize_dir_url(&root_url);
+    visited_dirs.insert(root_norm);
+    queue.push_back((root_url, 0));
+
+    let now = Utc::now().timestamp();
+
+    while let Some((dir_url, depth)) = queue.pop_front() {
+        if tracks.len() >= MAX_WEBDAV_FILES {
+            break;
+        }
+
+        let mut req = http
+            .request(propfind_method.clone(), dir_url.clone())
+            .timeout(Duration::from_secs(15))
+            .header("Depth", "1")
+            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+            .header(USER_AGENT, "BitChord/0.1")
+            .body(PROPFIND_BODY);
+        if let Some(ref auth) = auth_header {
+            req = req.header(AUTHORIZATION, auth);
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                errors.push(format!("WebDAV PROPFIND failed for {dir_url}: {e}"));
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() && status.as_u16() != 207 {
+            errors.push(format!("WebDAV PROPFIND returned HTTP {status} for {dir_url}"));
+            continue;
+        }
+
+        let body = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("Failed to read WebDAV response for {dir_url}: {e}"));
+                continue;
+            }
+        };
+
+        let dir_norm = normalize_dir_url(&dir_url);
+        for entry in parse_propfind_xml(&body) {
+            let Ok(resolved) = dir_url.join(&entry.href) else {
+                continue;
+            };
+
+            if entry.is_collection || entry.href.ends_with('/') {
+                let child_norm = normalize_dir_url(&resolved);
+                if child_norm == dir_norm || depth >= MAX_WEBDAV_DEPTH {
+                    continue;
+                }
+                if visited_dirs.insert(child_norm) {
+                    queue.push_back((resolved, depth + 1));
+                }
+                continue;
+            }
+
+            let file_url_str = resolved.to_string();
+            let filename = resolved
+                .path_segments()
+                .and_then(|mut segs| segs.next_back())
+                .map(percent_decode)
+                .filter(|s| !s.is_empty())
+                .or_else(|| entry.display_name.clone())
+                .unwrap_or_else(|| "Untitled Track".to_string());
+
+            let ext = std::path::Path::new(&filename)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+
+            let Some(ext_str) = ext.as_deref() else {
+                continue;
+            };
+            if !is_supported_audio_extension(ext_str) {
+                continue;
+            }
+            if !visited_files.insert(file_url_str.clone()) {
+                continue;
+            }
+
+            // Probe initial bytes with HTTP Range request to extract tags & format without downloading whole file.
+            let probed_bytes = fetch_webdav_probe_bytes(
+                http,
+                &file_url_str,
+                auth_header.as_deref(),
+            )
+            .await
+            .unwrap_or_default();
+
+            let meta = extract_metadata_from_bytes(
+                &probed_bytes,
+                Some(ext_str),
+                &filename,
+                entry.content_length,
+            );
+
+            tracks.push(LocalTrack {
+                id: derive_local_track_id(&file_url_str),
+                folder_id: folder.id.clone(),
+                source_kind: LocalSourceKind::WebDav,
+                file_path: file_url_str,
+                title: meta.title,
+                artist: meta.artist,
+                album: meta.album,
+                track_number: meta.track_number,
+                duration_ms: meta.duration_ms,
+                codec: meta.codec,
+                sample_rate_hz: meta.sample_rate_hz,
+                bit_depth: meta.bit_depth,
+                channels: meta.channels,
+                bitrate_kbps: meta.bitrate_kbps,
+                file_size: entry.content_length,
+                modified_at: None,
+                artwork_data_url: meta.artwork_data_url,
+                indexed_at: now,
+            });
+
+            if tracks.len() >= MAX_WEBDAV_FILES {
+                break;
+            }
+        }
+    }
+
+    Ok((tracks, errors))
+}
+
+async fn fetch_webdav_probe_bytes(
+    http: &reqwest::Client,
+    url: &str,
+    auth_header: Option<&str>,
+) -> Option<Vec<u8>> {
+    let mut req = http
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .header(USER_AGENT, "BitChord/0.1")
+        .header(RANGE, format!("bytes=0-{}", WEBDAV_PROBE_BYTES - 1));
+    if let Some(auth) = auth_header {
+        req = req.header(AUTHORIZATION, auth);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    let cap = (WEBDAV_PROBE_BYTES as usize).min(bytes.len());
+    Some(bytes[..cap].to_vec())
+}

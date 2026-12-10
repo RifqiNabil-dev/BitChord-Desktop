@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 import {
+  addLocalFolder,
+  configureNetworkShare,
   exportBackupData,
   fetchLyrics,
   getAddonResolutionMode,
@@ -16,6 +18,8 @@ import {
   getLibraryAlbums,
   getLibraryArtists,
   getLikedSongs,
+  getLocalLibrarySettings,
+  getLocalTracks,
   getMoodsAndGenres,
   getPlaylistTracks,
   getReplayStats,
@@ -26,17 +30,21 @@ import {
   installAddon,
   listAddons,
   listAudioOutputDevices,
+  listLocalFolders,
   listYouTubeAccounts,
   logoutYouTube,
   openYouTubeLogin,
   removeAddon,
+  removeLocalFolder,
   removeYouTubeAccount,
   reorderAddons,
+  scanLocalLibrary,
   searchCatalog,
   searchTracks,
   setAddonQuality,
   setAddonResolutionMode,
   setAudioOutputDevice,
+  setLocalFilterNonMusic,
   setTrackLiked,
   switchYouTubeAccount,
   toggleAddon,
@@ -45,6 +53,7 @@ import {
   type AddonResolutionMode,
   type DiscordRpcSettings,
   type DspSettings,
+  type NetworkShareConfig,
   type SearchFilter,
   type Track,
 } from '@/lib/tauri';
@@ -485,4 +494,67 @@ export function useUpdateDspSettingsMutation() {
       qc.setQueryData(['dsp-settings'], saved);
     },
   });
+}
+
+export function useLocalFoldersQuery() {
+  return useQuery({
+    queryKey: ['local-folders'],
+    queryFn: listLocalFolders,
+    staleTime: 30_000,
+  });
+}
+
+export function useLocalTracksQuery(filterNonMusic?: boolean) {
+  return useQuery({
+    queryKey: ['local-tracks', filterNonMusic ?? 'default'],
+    queryFn: () => getLocalTracks(filterNonMusic),
+    staleTime: 30_000,
+  });
+}
+
+export function useLocalLibrarySettingsQuery() {
+  return useQuery({
+    queryKey: ['local-library-settings'],
+    queryFn: getLocalLibrarySettings,
+    staleTime: 60_000,
+  });
+}
+
+export function useLocalLibraryMutations() {
+  const qc = useQueryClient();
+  const invalidateAll = () => {
+    qc.invalidateQueries({ queryKey: ['local-folders'] });
+    qc.invalidateQueries({ queryKey: ['local-tracks'] });
+  };
+
+  const addFolder = useMutation({
+    mutationFn: ({ path, name }: { path: string; name?: string | null }) =>
+      addLocalFolder(path, name),
+    onSuccess: invalidateAll,
+  });
+
+  const removeFolder = useMutation({
+    mutationFn: (folderId: string) => removeLocalFolder(folderId),
+    onSuccess: invalidateAll,
+  });
+
+  const configureShare = useMutation({
+    mutationFn: (config: NetworkShareConfig) => configureNetworkShare(config),
+    onSuccess: invalidateAll,
+  });
+
+  const scan = useMutation({
+    mutationFn: (folderId?: string | null) => scanLocalLibrary(folderId),
+    onSuccess: invalidateAll,
+  });
+
+  const setFilterNonMusic = useMutation({
+    mutationFn: (enabled: boolean) => setLocalFilterNonMusic(enabled),
+    onSuccess: (saved) => {
+      qc.setQueryData(['local-library-settings'], saved);
+      qc.invalidateQueries({ queryKey: ['local-tracks'] });
+    },
+  });
+
+  return { addFolder, removeFolder, configureShare, scan, setFilterNonMusic };
 }

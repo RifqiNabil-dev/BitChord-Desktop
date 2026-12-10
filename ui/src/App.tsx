@@ -40,6 +40,7 @@ function isLibraryNav(section: NavSection): boolean {
     section === 'library-artists' ||
     section === 'library-albums' ||
     section === 'library-songs' ||
+    section === 'library-local' ||
     section === 'library-made-for-you' ||
     section === 'library-playlists' ||
     section === 'playlist-favorites'

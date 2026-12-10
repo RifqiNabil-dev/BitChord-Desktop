@@ -1,3 +1,5 @@
+use std::io::{Read, Seek, SeekFrom};
+
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
     CodecParameters, CodecRegistry, CodecType, Decoder, DecoderOptions, CODEC_TYPE_AAC,
@@ -9,7 +11,7 @@ use symphonia::core::codecs::{
 };
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
@@ -111,20 +113,246 @@ pub fn measure_audio_format(
     }
 }
 
-/// One Symphonia decoder deck (either Active Deck or Standby Pre-buffer Deck).
+/// Pure-Rust RIFF/WAVE PCM/IEEE-Float reader so `.wav` files (local, SMB, WebDAV) decode
+/// natively with exact lossless/Hi-Res telemetry and accurate seeking.
+struct WavDeckReader {
+    source: Box<dyn MediaSource>,
+    data_offset: u64,
+    data_len: u64,
+    bytes_read: u64,
+    audio_format: u16,
+    bits_per_sample: u16,
+    channels: usize,
+    sample_rate: u32,
+    block_align: usize,
+    raw_buf: Vec<u8>,
+    f32_buf: Vec<f32>,
+}
+
+impl WavDeckReader {
+    fn open(mut source: Box<dyn MediaSource>, source_name: &str) -> CoreResult<(Self, AudioFormatInfo)> {
+        let mut header = [0u8; 12];
+        source
+            .read_exact(&mut header)
+            .map_err(|e| CoreError::AudioDecode(format!("Failed to read WAV header: {e}")))?;
+        if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+            return Err(CoreError::AudioDecode(
+                "Invalid RIFF/WAVE header".to_string(),
+            ));
+        }
+
+        let mut audio_format: Option<u16> = None;
+        let mut channels: Option<u16> = None;
+        let mut sample_rate: Option<u32> = None;
+        let mut bits_per_sample: Option<u16> = None;
+        let mut block_align: Option<u16> = None;
+        let mut data_offset: Option<u64> = None;
+        let mut data_len: Option<u64> = None;
+
+        let mut chunk_hdr = [0u8; 8];
+        while source.read_exact(&mut chunk_hdr).is_ok() {
+            let id = &chunk_hdr[0..4];
+            let len = u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
+            if id == b"fmt " && len >= 16 {
+                let mut fmt_buf = vec![0u8; (len as usize).min(64)];
+                source.read_exact(&mut fmt_buf).map_err(|e| {
+                    CoreError::AudioDecode(format!("Failed to read WAV fmt chunk: {e}"))
+                })?;
+                if len > fmt_buf.len() as u64 {
+                    let _ = source.seek(SeekFrom::Current((len - fmt_buf.len() as u64) as i64));
+                }
+                let mut fmt_code = u16::from_le_bytes([fmt_buf[0], fmt_buf[1]]);
+                let ch = u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]);
+                let sr = u32::from_le_bytes([fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7]]);
+                let ba = u16::from_le_bytes([fmt_buf[12], fmt_buf[13]]);
+                let bps = u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]);
+                // WAVE_FORMAT_EXTENSIBLE (0xFFFE): check SubFormat GUID first two bytes.
+                if fmt_code == 0xFFFE && fmt_buf.len() >= 26 {
+                    fmt_code = u16::from_le_bytes([fmt_buf[24], fmt_buf[25]]);
+                }
+                audio_format = Some(fmt_code);
+                channels = Some(ch);
+                sample_rate = Some(sr);
+                block_align = Some(ba);
+                bits_per_sample = Some(bps);
+                if len % 2 == 1 {
+                    let _ = source.seek(SeekFrom::Current(1));
+                }
+            } else if id == b"data" {
+                let pos = source.stream_position().unwrap_or(44);
+                data_offset = Some(pos);
+                data_len = Some(len);
+                break;
+            } else {
+                let skip = len + (len & 1);
+                if source.seek(SeekFrom::Current(skip as i64)).is_err() {
+                    break;
+                }
+            }
+        }
+
+        let fmt_code = audio_format.ok_or_else(|| {
+            CoreError::AudioDecode("WAV file missing fmt chunk".to_string())
+        })?;
+        if fmt_code != 1 && fmt_code != 3 {
+            return Err(CoreError::AudioDecode(format!(
+                "Unsupported WAV audio format code: {fmt_code}"
+            )));
+        }
+        let ch = channels.filter(|&c| c > 0).ok_or_else(|| {
+            CoreError::AudioDecode("WAV file has zero channels".to_string())
+        })?;
+        let sr = sample_rate.filter(|&r| r > 0).ok_or_else(|| {
+            CoreError::AudioDecode("WAV file has zero sample rate".to_string())
+        })?;
+        let bps = bits_per_sample.filter(|&b| matches!(b, 8 | 16 | 24 | 32)).ok_or_else(|| {
+            CoreError::AudioDecode("Unsupported WAV bit depth".to_string())
+        })?;
+        let ba = block_align
+            .filter(|&b| b > 0)
+            .unwrap_or(ch * (bps / 8)) as usize;
+        let d_off = data_offset.ok_or_else(|| {
+            CoreError::AudioDecode("WAV file missing data chunk".to_string())
+        })?;
+        let d_len = data_len.unwrap_or(0);
+
+        let bitrate_kbps = Some((sr as u64 * ch as u64 * bps as u64 / 1000) as u32);
+        let bit_depth = u8::try_from(bps).ok();
+        let is_hi_res = bps > 16 || sr > 48_000;
+        let format_info = AudioFormatInfo {
+            codec: "WAV".to_string(),
+            sample_rate_hz: Some(sr),
+            bit_depth,
+            bitrate_kbps,
+            channels: u8::try_from(ch).ok(),
+            source_name: source_name.to_string(),
+            is_lossless: true,
+            is_hi_res,
+        };
+
+        let reader = Self {
+            source,
+            data_offset: d_off,
+            data_len: d_len,
+            bytes_read: 0,
+            audio_format: fmt_code,
+            bits_per_sample: bps,
+            channels: ch as usize,
+            sample_rate: sr,
+            block_align: ba,
+            raw_buf: Vec::new(),
+            f32_buf: Vec::new(),
+        };
+        Ok((reader, format_info))
+    }
+
+    fn total_frames(&self) -> Option<u64> {
+        if self.block_align == 0 || self.data_len == 0 {
+            return None;
+        }
+        Some(self.data_len / self.block_align as u64)
+    }
+
+    fn seek_ms(&mut self, position_ms: u64) -> CoreResult<u64> {
+        let target_frame = (position_ms * self.sample_rate as u64) / 1000;
+        let byte_offset = (target_frame * self.block_align as u64).min(self.data_len);
+        let aligned = byte_offset - (byte_offset % self.block_align as u64);
+        self.source
+            .seek(SeekFrom::Start(self.data_offset + aligned))
+            .map_err(|e| CoreError::AudioDecode(format!("WAV seek failed: {e}")))?;
+        self.bytes_read = aligned;
+        let actual_frame = aligned / self.block_align as u64;
+        Ok((actual_frame * 1000) / self.sample_rate as u64)
+    }
+
+    fn read_next_chunk(&mut self, max_frames: usize) -> CoreResult<usize> {
+        let remaining = self.data_len.saturating_sub(self.bytes_read);
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let want_bytes = ((max_frames * self.block_align) as u64).min(remaining) as usize;
+        let aligned_bytes = want_bytes - (want_bytes % self.block_align);
+        if aligned_bytes == 0 {
+            return Ok(0);
+        }
+        self.raw_buf.resize(aligned_bytes, 0);
+        let mut filled = 0;
+        while filled < aligned_bytes {
+            match self.source.read(&mut self.raw_buf[filled..aligned_bytes]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => {
+                    return Err(CoreError::AudioDecode(format!("WAV read error: {e}")));
+                }
+            }
+        }
+        let complete_bytes = filled - (filled % self.block_align);
+        if complete_bytes == 0 {
+            return Ok(0);
+        }
+        self.bytes_read += complete_bytes as u64;
+        let frames = complete_bytes / self.block_align;
+        self.f32_buf.clear();
+        self.f32_buf.reserve(frames * self.channels);
+
+        let raw = &self.raw_buf[..complete_bytes];
+        match (self.audio_format, self.bits_per_sample) {
+            (1, 8) => {
+                for &b in raw {
+                    self.f32_buf.push((b as f32 - 128.0) / 128.0);
+                }
+            }
+            (1, 16) => {
+                for c in raw.chunks_exact(2) {
+                    let s = i16::from_le_bytes([c[0], c[1]]);
+                    self.f32_buf.push(s as f32 / 32768.0);
+                }
+            }
+            (1, 24) => {
+                for c in raw.chunks_exact(3) {
+                    let sign = if (c[2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                    let s = i32::from_le_bytes([c[0], c[1], c[2], sign]);
+                    self.f32_buf.push(s as f32 / 8_388_608.0);
+                }
+            }
+            (1, 32) => {
+                for c in raw.chunks_exact(4) {
+                    let s = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    self.f32_buf.push((s as f64 / 2_147_483_648.0) as f32);
+                }
+            }
+            (3, 32) => {
+                for c in raw.chunks_exact(4) {
+                    self.f32_buf.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                }
+            }
+            _ => return Ok(0),
+        }
+        Ok(frames)
+    }
+}
+
+enum DeckBackend {
+    Symphonia {
+        format_reader: Box<dyn FormatReader>,
+        decoder: Box<dyn Decoder>,
+        track_id: u32,
+        time_base: Option<TimeBase>,
+        sample_buf: Option<SampleBuffer<f32>>,
+    },
+    Wav(WavDeckReader),
+}
+
+/// One Symphonia (or native WAV) decoder deck (either Active Deck or Standby Pre-buffer Deck).
 pub struct DecodedDeck {
     pub track: Track,
     pub format_info: AudioFormatInfo,
     pub loudness_db: Option<f32>,
-    format_reader: Box<dyn FormatReader>,
-    decoder: Box<dyn Decoder>,
-    track_id: u32,
-    time_base: Option<TimeBase>,
+    backend: DeckBackend,
     source_sample_rate: u32,
     source_channels: usize,
     total_frames: Option<u64>,
     decoded_frames: u64,
-    sample_buf: Option<SampleBuffer<f32>>,
     /// Residual interleaved output-rate f32 samples not yet consumed by the mixer/ringbuf.
     pending_out: Vec<f32>,
     pending_offset: usize,
@@ -141,6 +369,30 @@ impl DecodedDeck {
         rt_handle: Option<&tokio::runtime::Handle>,
     ) -> CoreResult<Self> {
         let media_source = open_media_source(spec, rt_handle)?;
+        if spec
+            .hint_extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        {
+            let (wav, format_info) = WavDeckReader::open(media_source, spec.source_name())?;
+            let source_sample_rate = wav.sample_rate;
+            let source_channels = wav.channels;
+            let total_frames = wav.total_frames();
+            return Ok(Self {
+                track,
+                format_info,
+                loudness_db: spec.loudness_db(),
+                backend: DeckBackend::Wav(wav),
+                source_sample_rate,
+                source_channels,
+                total_frames,
+                decoded_frames: 0,
+                pending_out: Vec::new(),
+                pending_offset: 0,
+                resample_frac_accum: 0.0,
+                eof: false,
+            });
+        }
+
         let byte_len = media_source.byte_len();
         let mss = MediaSourceStream::new(media_source, Default::default());
 
@@ -202,15 +454,17 @@ impl DecodedDeck {
             track,
             format_info,
             loudness_db: spec.loudness_db(),
-            format_reader,
-            decoder,
-            track_id,
-            time_base,
+            backend: DeckBackend::Symphonia {
+                format_reader,
+                decoder,
+                track_id,
+                time_base,
+                sample_buf: None,
+            },
             source_sample_rate,
             source_channels,
             total_frames,
             decoded_frames: 0,
-            sample_buf: None,
             pending_out: Vec::new(),
             pending_offset: 0,
             resample_frac_accum: 0.0,
@@ -237,32 +491,43 @@ impl DecodedDeck {
 
     /// Seeks the deck to `position_ms` and resets internal decoder/buffer state.
     pub fn seek_ms(&mut self, position_ms: u64) -> CoreResult<u64> {
-        let secs = position_ms / 1000;
-        let frac = (position_ms % 1000) as f64 / 1000.0;
-        let seeked = self
-            .format_reader
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Time {
-                    time: Time::new(secs, frac),
-                    track_id: Some(self.track_id),
-                },
-            )
-            .map_err(|e| CoreError::AudioDecode(format!("Seek failed: {e}")))?;
+        let actual_ms = match &mut self.backend {
+            DeckBackend::Wav(wav) => wav.seek_ms(position_ms)?,
+            DeckBackend::Symphonia {
+                format_reader,
+                decoder,
+                track_id,
+                time_base,
+                ..
+            } => {
+                let secs = position_ms / 1000;
+                let frac = (position_ms % 1000) as f64 / 1000.0;
+                let seeked = format_reader
+                    .seek(
+                        SeekMode::Accurate,
+                        SeekTo::Time {
+                            time: Time::new(secs, frac),
+                            track_id: Some(*track_id),
+                        },
+                    )
+                    .map_err(|e| CoreError::AudioDecode(format!("Seek failed: {e}")))?;
 
-        self.decoder.reset();
+                decoder.reset();
+                if let Some(tb) = *time_base {
+                    let t = tb.calc_time(seeked.actual_ts);
+                    ((t.seconds as f64 + t.frac) * 1000.0).round() as u64
+                } else if self.source_sample_rate > 0 {
+                    (seeked.actual_ts * 1000) / self.source_sample_rate as u64
+                } else {
+                    position_ms
+                }
+            }
+        };
+
         self.pending_out.clear();
         self.pending_offset = 0;
         self.resample_frac_accum = 0.0;
         self.eof = false;
-        let actual_ms = if let Some(tb) = self.time_base {
-            let t = tb.calc_time(seeked.actual_ts);
-            ((t.seconds as f64 + t.frac) * 1000.0).round() as u64
-        } else if self.source_sample_rate > 0 {
-            (seeked.actual_ts * 1000) / self.source_sample_rate as u64
-        } else {
-            position_ms
-        };
         self.decoded_frames = (actual_ms * self.source_sample_rate as u64) / 1000;
         Ok(actual_ms)
     }
@@ -313,73 +578,100 @@ impl DecodedDeck {
         target_sample_rate: u32,
         target_channels: usize,
     ) -> CoreResult<bool> {
-        loop {
-            let packet = match self.format_reader.next_packet() {
-                Ok(pkt) => pkt,
-                Err(SymphoniaError::IoError(err))
-                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
+        match &mut self.backend {
+            DeckBackend::Wav(wav) => {
+                let frames = wav.read_next_chunk(1024)?;
+                if frames == 0 {
                     return Ok(false);
                 }
-                Err(SymphoniaError::ResetRequired) => {
-                    self.decoder.reset();
+                self.decoded_frames = self.decoded_frames.saturating_add(frames as u64);
+                self.pending_out.clear();
+                self.pending_offset = 0;
+                adapt_interleaved_pcm(
+                    &wav.f32_buf,
+                    self.source_channels,
+                    self.source_sample_rate,
+                    target_channels.max(1),
+                    target_sample_rate.max(1),
+                    &mut self.resample_frac_accum,
+                    &mut self.pending_out,
+                );
+                Ok(true)
+            }
+            DeckBackend::Symphonia {
+                format_reader,
+                decoder,
+                track_id,
+                sample_buf,
+                ..
+            } => loop {
+                let packet = match format_reader.next_packet() {
+                    Ok(pkt) => pkt,
+                    Err(SymphoniaError::IoError(err))
+                        if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(SymphoniaError::ResetRequired) => {
+                        decoder.reset();
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(CoreError::AudioDecode(format!("Packet read error: {e}")));
+                    }
+                };
+
+                if packet.track_id() != *track_id {
                     continue;
                 }
-                Err(e) => {
-                    return Err(CoreError::AudioDecode(format!("Packet read error: {e}")));
+
+                let decoded = match decoder.decode(&packet) {
+                    Ok(buf) => buf,
+                    Err(SymphoniaError::DecodeError(_)) => continue,
+                    Err(SymphoniaError::IoError(err))
+                        if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        return Err(CoreError::AudioDecode(format!("Packet decode error: {e}")));
+                    }
+                };
+
+                let spec = *decoded.spec();
+                let frames_in_pkt = decoded.frames();
+                if frames_in_pkt == 0 {
+                    continue;
                 }
-            };
 
-            if packet.track_id() != self.track_id {
-                continue;
-            }
+                self.source_sample_rate = spec.rate;
+                self.source_channels = spec.channels.count().max(1);
+                self.decoded_frames = self.decoded_frames.saturating_add(frames_in_pkt as u64);
 
-            let decoded = match self.decoder.decode(&packet) {
-                Ok(buf) => buf,
-                Err(SymphoniaError::DecodeError(_)) => continue,
-                Err(SymphoniaError::IoError(err))
-                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
-                    return Ok(false);
-                }
-                Err(e) => {
-                    return Err(CoreError::AudioDecode(format!("Packet decode error: {e}")));
-                }
-            };
+                let needed_cap = decoded.capacity() as u64;
+                let sbuf = match sample_buf.as_mut() {
+                    Some(buf) if buf.capacity() as u64 >= needed_cap => buf,
+                    _ => {
+                        *sample_buf = Some(SampleBuffer::<f32>::new(needed_cap, spec));
+                        sample_buf.as_mut().unwrap()
+                    }
+                };
+                sbuf.copy_interleaved_ref(decoded);
+                let raw = sbuf.samples();
 
-            let spec = *decoded.spec();
-            let frames_in_pkt = decoded.frames();
-            if frames_in_pkt == 0 {
-                continue;
-            }
-
-            self.source_sample_rate = spec.rate;
-            self.source_channels = spec.channels.count().max(1);
-            self.decoded_frames = self.decoded_frames.saturating_add(frames_in_pkt as u64);
-
-            let needed_cap = decoded.capacity() as u64;
-            let sbuf = match self.sample_buf.as_mut() {
-                Some(buf) if buf.capacity() as u64 >= needed_cap => buf,
-                _ => {
-                    self.sample_buf = Some(SampleBuffer::<f32>::new(needed_cap, spec));
-                    self.sample_buf.as_mut().unwrap()
-                }
-            };
-            sbuf.copy_interleaved_ref(decoded);
-            let raw = sbuf.samples();
-
-            self.pending_out.clear();
-            self.pending_offset = 0;
-            adapt_interleaved_pcm(
-                raw,
-                self.source_channels,
-                self.source_sample_rate,
-                target_channels.max(1),
-                target_sample_rate.max(1),
-                &mut self.resample_frac_accum,
-                &mut self.pending_out,
-            );
-            return Ok(true);
+                self.pending_out.clear();
+                self.pending_offset = 0;
+                adapt_interleaved_pcm(
+                    raw,
+                    self.source_channels,
+                    self.source_sample_rate,
+                    target_channels.max(1),
+                    target_sample_rate.max(1),
+                    &mut self.resample_frac_accum,
+                    &mut self.pending_out,
+                );
+                return Ok(true);
+            },
         }
     }
 }

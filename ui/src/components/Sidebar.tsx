@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   Check,
   ChevronsUpDown,
+  HardDrive,
   Heart,
   ListMusic,
   Loader2,
@@ -30,6 +31,7 @@ import { PlayingIndicator } from '@/components/PlayingIndicator';
 import {
   useAddonsQuery,
   useLikedSongsQuery,
+  useLocalTracksQuery,
   useUserPlaylistsQuery,
   useYouTubeAccountsQuery,
   useYouTubeAuthMutations,
@@ -89,6 +91,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
   const signedIn = Boolean(authStatus?.signedIn);
   const { data: userPlaylists = [] } = useUserPlaylistsQuery(signedIn);
   const { data: likedSongs = [] } = useLikedSongsQuery(signedIn);
+  const { data: localTracks = [] } = useLocalTracksQuery();
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [switcherPos, setSwitcherPos] = useState<{ left: number; bottom: number } | null>(null);
@@ -204,7 +207,27 @@ export function Sidebar({ addonCount }: SidebarProps) {
         <ul className="flex flex-col">{PRIMARY.map(renderNavItem)}</ul>
 
         <h2 className={sectionHeaderClass}>Library</h2>
-        <ul className="flex flex-col">{LIBRARY.map(renderNavItem)}</ul>
+        <ul className="flex flex-col">
+          {LIBRARY.map(renderNavItem)}
+          <li>
+            <button
+              type="button"
+              onClick={() => handleNav('library-local')}
+              aria-current={!hasDetailOpen && activeSection === 'library-local' ? 'page' : undefined}
+              className={itemClass}
+            >
+              <span className={iconClass}>
+                <HardDrive size={17} strokeWidth={1.9} />
+              </span>
+              <span className="min-w-0 flex-1 truncate">Local Music</span>
+              {localTracks.length > 0 && (
+                <span className="tabular-nums ml-auto text-[11px] text-[var(--systemTertiary)]">
+                  {localTracks.length}
+                </span>
+              )}
+            </button>
+          </li>
+        </ul>
 
         <h2 className={sectionHeaderClass}>Playlists</h2>
         <ul className="flex flex-col">
