@@ -21,15 +21,21 @@ use crate::lyrics::{LyricsManager, LyricsQuery};
 use crate::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, AudioOutputDevice, BackupImportSummary,
     DiscordRpcSettings, DiscordRpcStatus, DspSettings, LocalFolder, LocalLibrarySettings,
-    LocalScanSummary, LocalTrack, LyricDocument, LyricsSourcesConfig, NetworkShareConfig,
-    PaletteColors, PlaybackHistoryEntry, PlaybackState, PlaybackStatus, QueueTier, QueueTimeline,
-    RepeatMode, ReplayStats, StoredAuthSession, Track, UiContentPreferences,
+    LocalPlaylist, LocalScanSummary, LocalTrack, LyricDocument, LyricsSourcesConfig,
+    NetworkShareConfig, PaletteColors, PlaybackHistoryEntry, PlaybackState, PlaybackStatus,
+    QueueTier, QueueTimeline, RepeatMode, ReplayStats, SpotifyAuthStatus, SpotifyPlaylist,
+    SpotifySyncProgress, SpotifySyncSummary, StoredAuthSession, Track, UiContentPreferences,
     YouTubeAccountSummary, YouTubeAuthStatus, MIN_HISTORY_LISTEN_MS,
 };
 use crate::palette::extract_palette_from_url;
+use crate::spotify::{
+    extract_sp_dc, match_spotify_tracks, normalize_spotify_playlist_id,
+    save_synced_spotify_playlist, SpotifyClient,
+};
 use crate::storage::Database;
 
 const YOUTUBE_AUTH_PROVIDER: &str = "youtube_music";
+const SPOTIFY_AUTH_PROVIDER: &str = "spotify";
 const AUTOPLAY_MIN_UPCOMING: usize = 3;
 const MAX_SESSION_HISTORY_IDS: usize = 200;
 
@@ -348,7 +354,28 @@ pub enum EngineEvent {
     PaletteChanged(Option<PaletteColors>),
     QueueChanged(QueueTimeline),
     YouTubeAuthChanged(YouTubeAuthStatus),
+    SpotifyAuthChanged(SpotifyAuthStatus),
+    SpotifySyncProgress(SpotifySyncProgress),
     DiscordStatusChanged(DiscordRpcStatus),
+}
+
+fn derive_spotify_account_id(
+    user_id: Option<&str>,
+    email: Option<&str>,
+    display_name: Option<&str>,
+    sp_dc: &str,
+) -> String {
+    if let Some(uid) = user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("{SPOTIFY_AUTH_PROVIDER}:{}", uid.to_ascii_lowercase());
+    }
+    if let Some(em) = email.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("{SPOTIFY_AUTH_PROVIDER}:{}", em.to_ascii_lowercase());
+    }
+    if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("{SPOTIFY_AUTH_PROVIDER}:{}", name.to_ascii_lowercase());
+    }
+    let short = &sp_dc[..sp_dc.len().min(10)];
+    format!("{SPOTIFY_AUTH_PROVIDER}:acct_{short}")
 }
 
 fn derive_youtube_account_id(
@@ -374,6 +401,7 @@ fn derive_youtube_account_id(
 pub struct PlayerEngine {
     pub db: Arc<Database>,
     pub innertube: InnerTubeClient,
+    pub spotify: SpotifyClient,
     pub addons: AddonManager,
     pub local_library: LocalLibraryManager,
     pub source_resolver: SourceResolver,
@@ -423,6 +451,15 @@ impl PlayerEngine {
                     page_id: None,
                     auth_user: Some(session.auth_user),
                 }));
+            }
+        }
+        let spotify = SpotifyClient::new()?;
+        // Restore any persisted Spotify `sp_dc` session so library requests work immediately.
+        if let Ok(Some(session)) = db.get_auth_session(SPOTIFY_AUTH_PROVIDER) {
+            if let Some(sp_dc) = extract_sp_dc(&session.cookie_header)
+                .or_else(|| extract_sp_dc(&session.sapisid))
+            {
+                spotify.set_sp_dc(Some(sp_dc));
             }
         }
         let addons = AddonManager::new(Arc::clone(&db));
@@ -570,6 +607,7 @@ impl PlayerEngine {
         Ok(Self {
             db,
             innertube,
+            spotify,
             addons,
             local_library,
             source_resolver,
@@ -2058,9 +2096,291 @@ impl PlayerEngine {
         self.innertube.browse_library_artists().await
     }
 
-    /// Fetches tracks for a YouTube Music playlist (`browseId`).
+    /// Fetches tracks for a local SQLite playlist (including synced Spotify playlists)
+    /// or a YouTube Music playlist (`browseId`).
     pub async fn get_playlist_tracks(&self, browse_id: &str) -> CoreResult<Vec<Track>> {
-        self.innertube.browse_playlist_tracks(browse_id).await
+        let trimmed = browse_id.trim();
+        if let Some(local_pl) = self.db.get_local_playlist_by_id_or_remote(trimmed)? {
+            return self.db.get_local_playlist_tracks(&local_pl.id);
+        }
+        self.innertube.browse_playlist_tracks(trimmed).await
+    }
+
+    /// Lists all locally stored playlists in SQLite (including synced Spotify playlists).
+    pub fn list_local_playlists(&self) -> CoreResult<Vec<LocalPlaylist>> {
+        self.db.list_local_playlists()
+    }
+
+    /// Deletes a local SQLite playlist by ID.
+    pub fn delete_local_playlist(&self, playlist_id: &str) -> CoreResult<bool> {
+        self.db.delete_local_playlist(playlist_id)
+    }
+
+    // ── Spotify Account & Playlist Sync ───────────────────────────────────
+
+    /// Saves a Spotify `sp_dc` session cookie, exchanges it to verify validity, fetches profile
+    /// metadata, persists it in SQLite `auth_sessions` (`provider = "spotify"`), and emits
+    /// `EngineEvent::SpotifyAuthChanged`.
+    pub async fn set_spotify_auth(&self, sp_dc_or_cookie: String) -> CoreResult<SpotifyAuthStatus> {
+        let sp_dc = extract_sp_dc(&sp_dc_or_cookie).ok_or_else(|| {
+            CoreError::InvalidInput("Spotify sp_dc session cookie is missing or empty".to_string())
+        })?;
+
+        self.spotify.set_sp_dc(Some(sp_dc.clone()));
+
+        // Exchange token first to ensure the cookie represents a valid authenticated session.
+        if let Err(err) = self.spotify.verify_tokens().await {
+            tracing::warn!(%err, "Spotify token exchange failed during set_spotify_auth; keeping cookie for retry");
+        }
+
+        let (user_id, display_name, email, avatar_url) =
+            match self.spotify.fetch_user_profile().await {
+                Ok(profile) => (
+                    profile.id,
+                    profile.display_name,
+                    profile.email,
+                    profile.avatar_url,
+                ),
+                Err(err) => {
+                    tracing::warn!(%err, "Spotify /v1/me profile lookup failed after setting sp_dc");
+                    (None, None, None, None)
+                }
+            };
+
+        let account_id = derive_spotify_account_id(
+            user_id.as_deref(),
+            email.as_deref(),
+            display_name.as_deref(),
+            &sp_dc,
+        );
+
+        let record = StoredAuthSession {
+            account_id: account_id.clone(),
+            provider: SPOTIFY_AUTH_PROVIDER.to_string(),
+            cookie_header: format!("sp_dc={sp_dc}"),
+            sapisid: sp_dc,
+            auth_user: user_id.unwrap_or_else(|| "0".to_string()),
+            display_name: display_name.clone(),
+            email: email.clone(),
+            avatar_url: avatar_url.clone(),
+            is_active: true,
+            updated_at: Utc::now().timestamp(),
+        };
+        // Keep a single clean active Spotify session per app.
+        let _ = self.db.delete_auth_session(SPOTIFY_AUTH_PROVIDER);
+        self.db.upsert_auth_session(&record)?;
+
+        let status = SpotifyAuthStatus {
+            signed_in: true,
+            account_id: Some(account_id),
+            display_name,
+            email,
+            avatar_url,
+        };
+        let _ = self
+            .events
+            .send(EngineEvent::SpotifyAuthChanged(status.clone()));
+        Ok(status)
+    }
+
+    /// Returns the current Spotify authentication status, refreshing profile metadata online
+    /// when possible and gracefully falling back to the cached SQLite profile if offline.
+    pub async fn get_spotify_auth_status(&self) -> CoreResult<SpotifyAuthStatus> {
+        let Some(session) = self.db.get_active_auth_session(SPOTIFY_AUTH_PROVIDER)? else {
+            self.spotify.set_sp_dc(None);
+            return Ok(SpotifyAuthStatus::default());
+        };
+
+        let Some(sp_dc) = extract_sp_dc(&session.cookie_header)
+            .or_else(|| extract_sp_dc(&session.sapisid))
+        else {
+            self.spotify.set_sp_dc(None);
+            return Ok(SpotifyAuthStatus::default());
+        };
+
+        if !self.spotify.has_auth() {
+            self.spotify.set_sp_dc(Some(sp_dc));
+        }
+
+        // Refresh profile online when missing or stale; keep cached profile on transient errors.
+        match self.spotify.fetch_user_profile().await {
+            Ok(profile) => {
+                let _ = self.db.update_auth_profile(
+                    &session.account_id,
+                    profile.display_name.as_deref(),
+                    profile.email.as_deref(),
+                    profile.avatar_url.as_deref(),
+                );
+                Ok(SpotifyAuthStatus {
+                    signed_in: true,
+                    account_id: Some(session.account_id),
+                    display_name: profile.display_name.or(session.display_name),
+                    email: profile.email.or(session.email),
+                    avatar_url: profile.avatar_url.or(session.avatar_url),
+                })
+            }
+            Err(CoreError::Spotify(msg))
+                if msg.to_ascii_lowercase().contains("anonymous")
+                    || msg.contains("401") =>
+            {
+                let _ = self.db.delete_auth_session(SPOTIFY_AUTH_PROVIDER);
+                self.spotify.set_sp_dc(None);
+                Ok(SpotifyAuthStatus::default())
+            }
+            Err(err) => {
+                tracing::debug!(%err, "Unable to refresh Spotify profile online; returning cached session");
+                Ok(SpotifyAuthStatus {
+                    signed_in: true,
+                    account_id: Some(session.account_id),
+                    display_name: session.display_name,
+                    email: session.email,
+                    avatar_url: session.avatar_url,
+                })
+            }
+        }
+    }
+
+    /// Signs out of Spotify, clearing the `sp_dc` cookie, cached tokens, and SQLite session,
+    /// then emits `EngineEvent::SpotifyAuthChanged`.
+    pub fn clear_spotify_auth(&self) -> CoreResult<SpotifyAuthStatus> {
+        self.spotify.set_sp_dc(None);
+        let _ = self.db.delete_auth_session(SPOTIFY_AUTH_PROVIDER)?;
+        let status = SpotifyAuthStatus::default();
+        let _ = self
+            .events
+            .send(EngineEvent::SpotifyAuthChanged(status.clone()));
+        Ok(status)
+    }
+
+    /// Lists all Spotify playlists (including Liked Songs) for the signed-in account,
+    /// annotated with local sync state from SQLite `playlists`.
+    pub async fn list_spotify_playlists(&self) -> CoreResult<Vec<SpotifyPlaylist>> {
+        if !self.spotify.has_auth() {
+            if let Some(session) = self.db.get_active_auth_session(SPOTIFY_AUTH_PROVIDER)? {
+                if let Some(sp_dc) = extract_sp_dc(&session.cookie_header)
+                    .or_else(|| extract_sp_dc(&session.sapisid))
+                {
+                    self.spotify.set_sp_dc(Some(sp_dc));
+                }
+            }
+        }
+        if !self.spotify.has_auth() {
+            return Err(CoreError::Spotify(
+                "Sign in to Spotify to view your playlists".to_string(),
+            ));
+        }
+
+        let mut playlists = self.spotify.fetch_playlists().await?;
+        let local_playlists = self.db.list_local_playlists().unwrap_or_default();
+        let synced_map: std::collections::HashMap<String, LocalPlaylist> = local_playlists
+            .into_iter()
+            .filter_map(|lp| lp.remote_browse_id.clone().map(|rid| (rid, lp)))
+            .collect();
+
+        for pl in &mut playlists {
+            if let Some(local) = synced_map.get(&pl.remote_browse_id) {
+                pl.synced_local_playlist_id = Some(local.id.clone());
+                pl.synced_track_count = Some(local.track_count);
+                pl.last_synced_at = Some(local.updated_at);
+            }
+        }
+        Ok(playlists)
+    }
+
+    /// Syncs a Spotify playlist (or Liked Songs when `spotify_playlist_id` is `"liked"` /
+    /// `"spotify:liked"`) by fetching all tracks, matching them against YouTube Music via
+    /// `InnerTubeClient` (`SearchFilter::Songs`) + `TrackMatcher` with bounded concurrency (max 5),
+    /// and upserting the result into local SQLite `playlists` / `playlist_tracks` without duplication.
+    pub async fn sync_spotify_playlist(
+        &self,
+        spotify_playlist_id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        thumbnail_url: Option<&str>,
+    ) -> CoreResult<SpotifySyncSummary> {
+        if !self.spotify.has_auth() {
+            if let Some(session) = self.db.get_active_auth_session(SPOTIFY_AUTH_PROVIDER)? {
+                if let Some(sp_dc) = extract_sp_dc(&session.cookie_header)
+                    .or_else(|| extract_sp_dc(&session.sapisid))
+                {
+                    self.spotify.set_sp_dc(Some(sp_dc));
+                }
+            }
+        }
+        if !self.spotify.has_auth() {
+            return Err(CoreError::Spotify(
+                "Sign in to Spotify before syncing playlists".to_string(),
+            ));
+        }
+
+        let norm_id = normalize_spotify_playlist_id(spotify_playlist_id);
+        if norm_id.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "spotify_playlist_id cannot be empty".to_string(),
+            ));
+        }
+
+        let provided_title = title.map(str::trim).filter(|s| !s.is_empty());
+        let provided_desc = description.map(str::trim);
+        let provided_thumb = thumbnail_url.map(str::trim).filter(|s| !s.is_empty());
+
+        let (effective_title, effective_desc, effective_thumb) =
+            if let Some(t) = provided_title {
+                (
+                    t.to_string(),
+                    provided_desc.unwrap_or_default().to_string(),
+                    provided_thumb.map(ToString::to_string),
+                )
+            } else {
+                let meta = self.spotify.fetch_playlist_metadata(&norm_id).await?;
+                (
+                    meta.name,
+                    provided_desc
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or(meta.description),
+                    provided_thumb
+                        .map(ToString::to_string)
+                        .or(meta.image_url),
+                )
+            };
+
+        let sp_tracks = self.spotify.fetch_playlist_tracks(&norm_id).await?;
+        let total = sp_tracks.len();
+
+        let _ = self
+            .events
+            .send(EngineEvent::SpotifySyncProgress(SpotifySyncProgress {
+                spotify_playlist_id: norm_id.clone(),
+                title: effective_title.clone(),
+                completed: 0,
+                total,
+                matched: 0,
+            }));
+
+        let events_tx = self.events.clone();
+        let progress_id = norm_id.clone();
+        let progress_title = effective_title.clone();
+        let matched_tracks = match_spotify_tracks(&self.innertube, &sp_tracks, move |completed, total, matched| {
+            let _ = events_tx.send(EngineEvent::SpotifySyncProgress(SpotifySyncProgress {
+                spotify_playlist_id: progress_id.clone(),
+                title: progress_title.clone(),
+                completed,
+                total,
+                matched,
+            }));
+        })
+        .await;
+
+        save_synced_spotify_playlist(
+            &self.db,
+            &norm_id,
+            &effective_title,
+            &effective_desc,
+            effective_thumb.as_deref(),
+            total,
+            &matched_tracks,
+        )
     }
 
     /// Adds or removes a track from the signed-in user's YouTube Music Liked Music.

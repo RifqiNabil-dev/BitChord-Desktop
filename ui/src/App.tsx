@@ -35,6 +35,7 @@ import {
   listenPlaybackState,
   listenProgress,
   listenQueueChanged,
+  listenSpotifyAuthChanged,
   listenTrackChanged,
   listenVolumeChanged,
   listenYouTubeAuthChanged,
@@ -50,6 +51,7 @@ function isLibraryNav(section: NavSection): boolean {
     section === 'library-local' ||
     section === 'library-made-for-you' ||
     section === 'library-playlists' ||
+    section === 'library-spotify' ||
     section === 'playlist-favorites'
   );
 }
@@ -132,6 +134,11 @@ export function App() {
         queryClient.invalidateQueries({ queryKey: ['library-albums'] });
         queryClient.invalidateQueries({ queryKey: ['library-artists'] });
         queryClient.invalidateQueries({ queryKey: ['playlist-tracks'] });
+      }),
+      listenSpotifyAuthChanged((status) => {
+        queryClient.setQueryData(['spotify-auth'], status);
+        queryClient.invalidateQueries({ queryKey: ['spotify-playlists'] });
+        queryClient.invalidateQueries({ queryKey: ['local-playlists'] });
       }),
       listenDiscordRpcStatusChanged((status) => {
         queryClient.setQueryData(['discord-rpc-status'], status);

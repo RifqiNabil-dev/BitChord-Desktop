@@ -13,9 +13,10 @@ use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, AudioOutputDevice, BackupImportSummary,
     DiscordRpcSettings, DiscordRpcStatus, DspSettings, LocalFolder, LocalLibrarySettings,
-    LocalScanSummary, LocalTrack, LyricDocument, LyricsSourcesConfig, NetworkShareConfig,
-    PaletteColors, PlaybackState, QueueTimeline, RepeatMode, ReplayStats, Track,
-    UiContentPreferences, YouTubeAccountSummary, YouTubeAuthStatus,
+    LocalPlaylist, LocalScanSummary, LocalTrack, LyricDocument, LyricsSourcesConfig,
+    NetworkShareConfig, PaletteColors, PlaybackState, QueueTimeline, RepeatMode, ReplayStats,
+    SpotifyAuthStatus, SpotifyPlaylist, SpotifySyncSummary, Track, UiContentPreferences,
+    YouTubeAccountSummary, YouTubeAuthStatus,
 };
 use bitchord_core::CORE_VERSION;
 
@@ -29,6 +30,11 @@ const YTM_ADD_ACCOUNT_URL: &str =
 const YTM_MUSIC_URL: &str = "https://music.youtube.com";
 const YTM_WWW_URL: &str = "https://www.youtube.com";
 const AUTH_CHANGED_EVENT: &str = "auth://youtube-changed";
+const SPOTIFY_LOGIN_WINDOW_LABEL: &str = "spotify-login";
+const SPOTIFY_LOGIN_URL: &str =
+    "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F";
+const SPOTIFY_OPEN_URL: &str = "https://open.spotify.com";
+const SPOTIFY_AUTH_CHANGED_EVENT: &str = "auth://spotify-changed";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -706,6 +712,152 @@ pub fn logout_youtube(
     let status = state.engine.clear_youtube_auth()?;
     let _ = app.emit(AUTH_CHANGED_EVENT, &status);
     Ok(status)
+}
+
+#[tauri::command]
+pub async fn open_spotify_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), IpcError> {
+    if let Some(existing) = app.get_webview_window(SPOTIFY_LOGIN_WINDOW_LABEL) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let login_url = Url::parse(SPOTIFY_LOGIN_URL).map_err(|e| IpcError {
+        code: "INVALID_INPUT".to_string(),
+        message: format!("Invalid Spotify login URL: {e}"),
+    })?;
+
+    WebviewWindowBuilder::new(
+        &app,
+        SPOTIFY_LOGIN_WINDOW_LABEL,
+        WebviewUrl::External(login_url),
+    )
+    .title("Sign in to Spotify")
+    .inner_size(520.0, 720.0)
+    .decorations(true)
+    .incognito(true)
+    .center()
+    .user_agent(WEB_USER_AGENT)
+    .build()
+    .map_err(|e| IpcError {
+        code: "WINDOW_ERROR".to_string(),
+        message: format!("Failed to open Spotify login window: {e}"),
+    })?;
+
+    let app_handle = app.clone();
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn(async move {
+        let open_url = Url::parse(SPOTIFY_OPEN_URL).expect("valid spotify open url");
+        let mut ticker = tokio::time::interval(Duration::from_millis(800));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            ticker.tick().await;
+            let Some(win) = app_handle.get_webview_window(SPOTIFY_LOGIN_WINDOW_LABEL) else {
+                break;
+            };
+
+            let mut captured_sp_dc: Option<String> = None;
+            if let Ok(cookies) = win.cookies_for_url(open_url.clone()) {
+                for c in cookies {
+                    if c.name().trim() == "sp_dc" {
+                        let val = c.value().trim();
+                        if !val.is_empty() {
+                            captured_sp_dc = Some(val.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(sp_dc) = captured_sp_dc {
+                match engine.set_spotify_auth(sp_dc).await {
+                    Ok(status) => {
+                        let _ = win.close();
+                        let _ = app_handle.emit(SPOTIFY_AUTH_CHANGED_EVENT, status);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "Failed to persist captured Spotify sp_dc cookie");
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_spotify_auth_status(
+    state: State<'_, AppState>,
+) -> Result<SpotifyAuthStatus, IpcError> {
+    state
+        .engine
+        .get_spotify_auth_status()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn logout_spotify(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SpotifyAuthStatus, IpcError> {
+    let status = state.engine.clear_spotify_auth()?;
+    let _ = app.emit(SPOTIFY_AUTH_CHANGED_EVENT, &status);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn list_spotify_playlists(
+    state: State<'_, AppState>,
+) -> Result<Vec<SpotifyPlaylist>, IpcError> {
+    state
+        .engine
+        .list_spotify_playlists()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn sync_spotify_playlist(
+    state: State<'_, AppState>,
+    spotify_playlist_id: String,
+    title: Option<String>,
+    description: Option<String>,
+    thumbnail_url: Option<String>,
+) -> Result<SpotifySyncSummary, IpcError> {
+    state
+        .engine
+        .sync_spotify_playlist(
+            &spotify_playlist_id,
+            title.as_deref(),
+            description.as_deref(),
+            thumbnail_url.as_deref(),
+        )
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn list_local_playlists(state: State<'_, AppState>) -> Result<Vec<LocalPlaylist>, IpcError> {
+    state.engine.list_local_playlists().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn delete_local_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+) -> Result<bool, IpcError> {
+    state
+        .engine
+        .delete_local_playlist(&playlist_id)
+        .map_err(Into::into)
 }
 
 #[tauri::command]

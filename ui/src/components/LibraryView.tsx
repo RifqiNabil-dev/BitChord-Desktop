@@ -1,6 +1,9 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   Disc3,
+  Download,
+  ExternalLink,
   FolderOpen,
   Globe,
   HardDrive,
@@ -8,6 +11,7 @@ import {
   ListEnd,
   ListMusic,
   ListStart,
+  Loader2,
   LogIn,
   RefreshCw,
   Server,
@@ -20,6 +24,7 @@ import {
   ClickableArtists,
   SquareCatalogCard,
 } from '@/components/CatalogShelfView';
+import { SpotifyIcon } from '@/components/icons/NavIcons';
 import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport';
 import { PlayingIndicator } from '@/components/PlayingIndicator';
 import {
@@ -29,7 +34,12 @@ import {
   useLikedSongsQuery,
   useLocalFoldersQuery,
   useLocalLibraryMutations,
+  useLocalPlaylistsQuery,
   useLocalTracksQuery,
+  useSpotifyAuthMutations,
+  useSpotifyAuthQuery,
+  useSpotifyPlaylistsQuery,
+  useSyncSpotifyPlaylistMutation,
   useUserPlaylistsQuery,
   useYouTubeAuthMutations,
   useYouTubeAuthQuery,
@@ -37,12 +47,17 @@ import {
 import { sizedArtwork } from '@/lib/artwork';
 import { useI18n, type I18nKey } from '@/lib/i18n';
 import {
+  extractErrorMessage,
   formatTimeMs,
+  listenSpotifySyncProgress,
   localTrackToTrack,
   type CatalogItem,
   type CatalogShelf,
   type HomeShelf,
   type LocalSourceKind,
+  type SpotifyPlaylist,
+  type SpotifySyncProgress,
+  type SpotifySyncSummary,
   type Track,
 } from '@/lib/tauri';
 import { usePlayerStore, type NavSection } from '@/stores/usePlayerStore';
@@ -55,6 +70,7 @@ const TITLE_KEYS: Record<string, I18nKey> = {
   'library-local': 'navLocalMusic',
   'library-made-for-you': 'navMadeForYou',
   'library-playlists': 'navAllPlaylists',
+  'library-spotify': 'navSpotifyPlaylists',
   'playlist-favorites': 'navFavoriteSongs',
 };
 
@@ -246,6 +262,338 @@ export function PlaylistTrackRows({
   );
 }
 
+function SpotifyPlaylistsPanel({ embedded = false }: { embedded?: boolean }) {
+  const { t } = useI18n();
+  const openPlaylist = usePlayerStore((s) => s.openPlaylist);
+  const { data: spotifyAuth } = useSpotifyAuthQuery();
+  const { signIn: spotifySignIn } = useSpotifyAuthMutations();
+  const spotifySignedIn = Boolean(spotifyAuth?.signedIn);
+  const {
+    data: spotifyPlaylists = [],
+    isLoading,
+    isFetching,
+    isError,
+    error,
+    refetch,
+  } = useSpotifyPlaylistsQuery(spotifySignedIn);
+  const syncMutation = useSyncSpotifyPlaylistMutation();
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [liveProgress, setLiveProgress] = useState<SpotifySyncProgress | null>(null);
+  const [notice, setNotice] = useState<{ kind: 'success' | 'error'; text: string; playlistId?: string; title?: string; thumbnailUrl?: string | null } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    listenSpotifySyncProgress((progress) => {
+      if (active) {
+        setLiveProgress(progress);
+      }
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleSync = async (pl: SpotifyPlaylist) => {
+    setNotice(null);
+    setSyncingId(pl.id);
+    setLiveProgress({
+      spotifyPlaylistId: pl.id,
+      title: pl.name,
+      completed: 0,
+      total: pl.trackCount ?? 0,
+      matched: 0,
+    });
+    try {
+      const summary: SpotifySyncSummary = await syncMutation.mutateAsync({
+        spotifyPlaylistId: pl.id,
+        title: pl.name,
+        description: pl.description,
+        thumbnailUrl: pl.imageUrl,
+      });
+      setNotice({
+        kind: 'success',
+        text: t('spotifySyncComplete', {
+          title: summary.title,
+          matched: summary.matchedTracks,
+          total: summary.totalTracks,
+        }),
+        playlistId: summary.playlistId,
+        title: summary.title,
+        thumbnailUrl: summary.thumbnailUrl,
+      });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: extractErrorMessage(err),
+      });
+    } finally {
+      setSyncingId(null);
+      setLiveProgress(null);
+    }
+  };
+
+  if (!spotifySignedIn) {
+    if (embedded) return null;
+    return (
+      <div className="mx-[var(--body-gutter)] mt-8 flex flex-col items-center justify-center rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-6 py-16 text-center">
+        <div className="mb-3 grid size-12 place-items-center rounded-full bg-[#1db954]/15 text-[#1db954]">
+          <SpotifyIcon size={26} />
+        </div>
+        <div className="type-title-2-emphasized text-[var(--systemPrimary)]">
+          {t('spotifySignInPromptTitle')}
+        </div>
+        <p className="mt-1.5 max-w-md type-body text-[var(--systemSecondary)]">
+          {t('spotifySignInPromptDesc')}
+        </p>
+        <button
+          type="button"
+          onClick={() => spotifySignIn.mutate()}
+          disabled={spotifySignIn.isPending}
+          className="mt-5 inline-flex items-center gap-1.5 rounded-full bg-[#1db954] px-5 py-2 type-body-emphasized text-black transition-opacity hover:opacity-90 disabled:opacity-50"
+        >
+          <LogIn size={15} />
+          <span>{t('accountSpotifySignIn')}</span>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <section className={embedded ? 'mx-[var(--body-gutter)] mt-10' : 'mx-[var(--body-gutter)] mt-4'}>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <span className="grid size-7 place-items-center rounded-full bg-[#1db954]/15 text-[#1db954]">
+            <SpotifyIcon size={16} />
+          </span>
+          <div>
+            {embedded && (
+              <h2 className="type-title-2-emphasized text-[var(--systemPrimary)]">
+                {t('spotifyPlaylistsTitle')}
+              </h2>
+            )}
+            <p className="text-[12.5px] text-[var(--systemSecondary)]">
+              {t('spotifyPlaylistsSubtitle')}
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => refetch()}
+          disabled={isFetching}
+          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-3 py-1.5 text-[12px] font-semibold text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)] disabled:opacity-50"
+        >
+          <RefreshCw size={13} className={isFetching ? 'animate-spin' : ''} />
+          <span>{t('commonRefresh')}</span>
+        </button>
+      </div>
+
+      {syncingId && liveProgress && (
+        <div className="mt-4 rounded-[12px] border border-[#1db954]/30 bg-[#1db954]/10 px-4 py-3">
+          <div className="flex items-center justify-between gap-3 text-[12.5px] font-medium text-[var(--systemPrimary)]">
+            <span className="flex min-w-0 items-center gap-2 truncate">
+              <Loader2 size={14} className="shrink-0 animate-spin text-[#1db954]" />
+              <span className="truncate">
+                {liveProgress.total > 0
+                  ? t('spotifySyncProgress', {
+                      completed: liveProgress.completed,
+                      total: liveProgress.total,
+                      matched: liveProgress.matched,
+                    })
+                  : `${t('spotifySyncing')} ${liveProgress.title}`}
+              </span>
+            </span>
+            {liveProgress.total > 0 && (
+              <span className="shrink-0 tabular-nums text-[11.5px] text-[var(--systemSecondary)]">
+                {Math.min(100, Math.round((liveProgress.completed / liveProgress.total) * 100))}%
+              </span>
+            )}
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+            <div
+              className="h-full rounded-full bg-[#1db954] transition-[width] duration-200"
+              style={{
+                width:
+                  liveProgress.total > 0
+                    ? `${Math.min(100, Math.round((liveProgress.completed / liveProgress.total) * 100))}%`
+                    : '18%',
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {notice && (
+        <div
+          className={`mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[12px] border px-4 py-2.5 text-[12.5px] ${
+            notice.kind === 'success'
+              ? 'border-[#1db954]/35 bg-[#1db954]/10 text-[var(--systemPrimary)]'
+              : 'border-[#ff6961]/35 bg-[#ff6961]/10 text-[#ff6961]'
+          }`}
+        >
+          <span>{notice.text}</span>
+          {notice.kind === 'success' && notice.playlistId && (
+            <button
+              type="button"
+              onClick={() =>
+                openPlaylist(notice.playlistId!, {
+                  title: notice.title,
+                  thumbnailUrl: notice.thumbnailUrl,
+                })
+              }
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#1db954] px-3 py-1 text-[11.5px] font-semibold text-black transition-opacity hover:opacity-90"
+            >
+              <ExternalLink size={12} />
+              <span>{t('spotifyOpenSynced')}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {isLoading && spotifyPlaylists.length === 0 ? (
+        <div className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-2">
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <div
+              key={idx}
+              className="h-[74px] w-full animate-pulse rounded-[12px] bg-[var(--skeleton-fill)]"
+            />
+          ))}
+        </div>
+      ) : isError ? (
+        <div className="mt-5 rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-5">
+          <div className="type-title-3-emphasized text-[var(--systemPrimary)]">
+            {t('spotifyUnableToLoad')}
+          </div>
+          <p className="mt-1 text-[12.5px] text-[var(--systemSecondary)]">
+            {extractErrorMessage(error)}
+          </p>
+          <button
+            type="button"
+            onClick={() => refetch()}
+            className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--button-pill-background-color)] px-4 py-1.5 text-[12px] font-semibold text-[var(--button-pill-color)]"
+          >
+            <RefreshCw size={13} />
+            <span>{t('commonRetry')}</span>
+          </button>
+        </div>
+      ) : spotifyPlaylists.length === 0 ? (
+        <div className="mt-5 rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-6 py-12 text-center">
+          <div className="type-title-3-emphasized text-[var(--systemPrimary)]">
+            {t('spotifyEmptyTitle')}
+          </div>
+          <p className="mt-1 type-body text-[var(--systemSecondary)]">{t('spotifyEmptyDesc')}</p>
+        </div>
+      ) : (
+        <ul className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-2">
+          {spotifyPlaylists.map((pl) => {
+            const isSyncingThis = syncingId === pl.id;
+            const isSynced = Boolean(pl.syncedLocalPlaylistId);
+            return (
+              <li
+                key={pl.id}
+                className="flex items-center gap-3.5 rounded-[12px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-3 transition-colors hover:bg-[var(--systemQuaternary)]/50"
+              >
+                <div className="artwork-stroke relative size-14 shrink-0 overflow-hidden rounded-[8px] bg-[var(--genericJoeColor)]">
+                  {pl.imageUrl ? (
+                    <img
+                      src={pl.imageUrl}
+                      alt={pl.name}
+                      referrerPolicy="no-referrer"
+                      loading="lazy"
+                      className="size-full object-cover"
+                    />
+                  ) : pl.isLikedSongs ? (
+                    <div className="grid size-full place-items-center bg-[linear-gradient(145deg,#4f46e5,#1db954)] text-white">
+                      <Heart size={22} className="fill-white" />
+                    </div>
+                  ) : (
+                    <div className="grid size-full place-items-center text-[var(--systemTertiary)]">
+                      <ListMusic size={22} />
+                    </div>
+                  )}
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[14px] font-semibold text-[var(--systemPrimary)]">
+                    {pl.name}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-[var(--systemSecondary)]">
+                    {pl.owner && <span className="truncate">{pl.owner}</span>}
+                    {pl.trackCount != null && (
+                      <span className="tabular-nums">
+                        {t('librarySongCount', { count: pl.trackCount })}
+                      </span>
+                    )}
+                    {isSynced && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[#1db954]/15 px-2 py-0.5 text-[10.5px] font-semibold text-[#1db954]">
+                        <Check size={10} strokeWidth={2.5} />
+                        <span>
+                          {t('spotifySyncedBadge', { count: pl.syncedTrackCount ?? 0 })}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {isSynced && pl.syncedLocalPlaylistId && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openPlaylist(pl.syncedLocalPlaylistId!, {
+                          title: pl.name,
+                          thumbnailUrl: pl.imageUrl,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-full border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--systemPrimary)] transition-colors hover:bg-[var(--systemQuaternary)]"
+                    >
+                      <ExternalLink size={12} />
+                      <span>{t('spotifyOpenSynced')}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={Boolean(syncingId)}
+                    onClick={() => handleSync(pl)}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11.5px] font-semibold transition-all disabled:opacity-50 ${
+                      isSynced
+                        ? 'border border-[#1db954]/40 bg-[#1db954]/15 text-[#1db954] hover:bg-[#1db954]/25'
+                        : 'bg-[#1db954] text-black hover:opacity-90'
+                    }`}
+                  >
+                    {isSyncingThis ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : isSynced ? (
+                      <RefreshCw size={12} />
+                    ) : (
+                      <Download size={12} />
+                    )}
+                    <span>
+                      {isSyncingThis
+                        ? t('spotifySyncing')
+                        : isSynced
+                          ? t('spotifyResyncBtn')
+                          : t('spotifySyncBtn')}
+                    </span>
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 export function LibraryView({ section }: { section: NavSection }) {
   const { t } = useI18n();
   const recentTracks = usePlayerStore((s) => s.recentTracks);
@@ -267,6 +615,7 @@ export function LibraryView({ section }: { section: NavSection }) {
   const { data: remoteArtists = [], isLoading: loadingArtists } = useLibraryArtistsQuery(signedIn);
   const { data: localTracksRaw = [], isLoading: loadingLocal } = useLocalTracksQuery();
   const { data: localFolders = [] } = useLocalFoldersQuery();
+  const { data: localPlaylists = [] } = useLocalPlaylistsQuery();
   const localMutations = useLocalLibraryMutations();
   const [localSourceFilter, setLocalSourceFilter] = useState<'all' | LocalSourceKind>('all');
 
@@ -579,110 +928,162 @@ export function LibraryView({ section }: { section: NavSection }) {
           emptyBlock(t('libraryPersonalizedMixesTitle'), t('libraryPersonalizedMixesDesc'))
         ))}
 
+      {section === 'library-spotify' && <SpotifyPlaylistsPanel embedded={false} />}
+
       {section === 'library-playlists' && (
-        <ul className="mx-[var(--body-gutter)] mt-6 grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-x-5 gap-y-6 min-[1260px]:grid-cols-5">
-          <li>
-            <button
-              type="button"
-              onClick={() => setActiveSection('playlist-favorites')}
-              className="group flex w-full flex-col text-left"
-            >
-              <div className="artwork-stroke relative grid aspect-square w-full place-items-center overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[linear-gradient(145deg,#fa233b,#8b1130)] text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
-                <Heart size={46} className="fill-white/90 text-white" />
-              </div>
-              <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
-                {signedIn ? t('navLikedMusic') : t('navFavoriteSongs')}
-              </span>
-              <span className="truncate type-callout text-[var(--systemSecondary)]">
-                {t('librarySongCount', { count: effectiveSongs.length })}
-              </span>
-            </button>
-          </li>
+        <>
+          <ul className="mx-[var(--body-gutter)] mt-6 grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-x-5 gap-y-6 min-[1260px]:grid-cols-5">
+            <li>
+              <button
+                type="button"
+                onClick={() => setActiveSection('playlist-favorites')}
+                className="group flex w-full flex-col text-left"
+              >
+                <div className="artwork-stroke relative grid aspect-square w-full place-items-center overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[linear-gradient(145deg,#fa233b,#8b1130)] text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
+                  <Heart size={46} className="fill-white/90 text-white" />
+                </div>
+                <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
+                  {signedIn ? t('navLikedMusic') : t('navFavoriteSongs')}
+                </span>
+                <span className="truncate type-callout text-[var(--systemSecondary)]">
+                  {t('librarySongCount', { count: effectiveSongs.length })}
+                </span>
+              </button>
+            </li>
 
-          <li>
-            <button
-              type="button"
-              onClick={() => setActiveSection('library-recent')}
-              className="group flex w-full flex-col text-left"
-            >
-              <div className="artwork-stroke relative grid aspect-square w-full place-items-center overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[linear-gradient(145deg,#3b82f6,#1e293b)] text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
-                <ListMusic size={46} />
-              </div>
-              <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
-                {t('navRecentlyPlayed')}
-              </span>
-              <span className="truncate type-callout text-[var(--systemSecondary)]">
-                {t('librarySongCount', { count: recentTracks.length })}
-              </span>
-            </button>
-          </li>
+            <li>
+              <button
+                type="button"
+                onClick={() => setActiveSection('library-recent')}
+                className="group flex w-full flex-col text-left"
+              >
+                <div className="artwork-stroke relative grid aspect-square w-full place-items-center overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[linear-gradient(145deg,#3b82f6,#1e293b)] text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
+                  <ListMusic size={46} />
+                </div>
+                <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
+                  {t('navRecentlyPlayed')}
+                </span>
+                <span className="truncate type-callout text-[var(--systemSecondary)]">
+                  {t('librarySongCount', { count: recentTracks.length })}
+                </span>
+              </button>
+            </li>
 
-          <li>
-            <button
-              type="button"
-              onClick={() => setActiveSection('library-local')}
-              className="group flex w-full flex-col text-left"
-            >
-              <div className="artwork-stroke relative grid aspect-square w-full place-items-center overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[linear-gradient(145deg,#10b981,#064e3b)] text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
-                <HardDrive size={46} />
-              </div>
-              <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
-                {t('navLocalMusic')}
-              </span>
-              <span className="truncate type-callout text-[var(--systemSecondary)]">
-                {t('librarySongCount', { count: localTracksRaw.length })}
-              </span>
-            </button>
-          </li>
+            <li>
+              <button
+                type="button"
+                onClick={() => setActiveSection('library-local')}
+                className="group flex w-full flex-col text-left"
+              >
+                <div className="artwork-stroke relative grid aspect-square w-full place-items-center overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[linear-gradient(145deg,#10b981,#064e3b)] text-white shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
+                  <HardDrive size={46} />
+                </div>
+                <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
+                  {t('navLocalMusic')}
+                </span>
+                <span className="truncate type-callout text-[var(--systemSecondary)]">
+                  {t('librarySongCount', { count: localTracksRaw.length })}
+                </span>
+              </button>
+            </li>
 
-          {signedIn &&
-            userPlaylists.map((playlist) => (
-              <li key={playlist.id}>
-                <button
-                  type="button"
-                  onClick={() =>
-                    openPlaylist(playlist.id, {
-                      title: playlist.title,
-                      thumbnailUrl: playlist.thumbnailUrl,
-                    })
-                  }
-                  className="group flex w-full flex-col text-left"
-                >
-                  <div className="artwork-stroke relative aspect-square w-full overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[var(--genericJoeColor)] shadow-[0_8px_24px_rgba(0,0,0,0.22)]">
-                    {playlist.thumbnailUrl ? (
-                      <img
-                        src={sizedArtwork(playlist.thumbnailUrl, 360) ?? playlist.thumbnailUrl}
-                        alt={playlist.title}
-                        referrerPolicy="no-referrer"
-                        loading="lazy"
-                        className="size-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
-                      />
-                    ) : (
-                      <div className="grid size-full place-items-center text-[var(--systemTertiary)]">
-                        <ListMusic size={42} />
-                      </div>
-                    )}
-                  </div>
-                  <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
-                    {playlist.title}
-                  </span>
-                  <span className="truncate type-callout text-[var(--systemSecondary)]">
-                    {playlist.subtitle || t('commonPlaylist')}
-                  </span>
-                </button>
-              </li>
-            ))}
+            {localPlaylists.map((playlist) => {
+              const isSpotifySynced = Boolean(playlist.remoteBrowseId?.startsWith('spotify:'));
+              return (
+                <li key={playlist.id}>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openPlaylist(playlist.id, {
+                        title: playlist.title,
+                        thumbnailUrl: playlist.thumbnailUrl,
+                      })
+                    }
+                    className="group flex w-full flex-col text-left"
+                  >
+                    <div className="artwork-stroke relative aspect-square w-full overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[var(--genericJoeColor)] shadow-[0_8px_24px_rgba(0,0,0,0.22)]">
+                      {playlist.thumbnailUrl ? (
+                        <img
+                          src={sizedArtwork(playlist.thumbnailUrl, 360) ?? playlist.thumbnailUrl}
+                          alt={playlist.title}
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          className="size-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                        />
+                      ) : (
+                        <div className="grid size-full place-items-center text-[var(--systemTertiary)]">
+                          <ListMusic size={42} />
+                        </div>
+                      )}
+                      {isSpotifySynced && (
+                        <span className="absolute top-2 right-2 inline-flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-[10px] font-semibold text-[#1db954] backdrop-blur-md">
+                          <SpotifyIcon size={11} />
+                          <span>{t('localPlaylistSourceSpotify')}</span>
+                        </span>
+                      )}
+                    </div>
+                    <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
+                      {playlist.title}
+                    </span>
+                    <span className="truncate type-callout text-[var(--systemSecondary)]">
+                      {t('librarySongCount', { count: playlist.trackCount })}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
 
-          {signedIn &&
-            loadingPlaylists &&
-            userPlaylists.length === 0 &&
-            Array.from({ length: 3 }).map((_, idx) => (
-              <li key={`pl-skel-${idx}`} className="space-y-2">
-                <div className="aspect-square w-full animate-pulse rounded-[var(--radius-artwork-medium)] bg-[var(--skeleton-fill)]" />
-                <div className="h-3.5 w-3/4 animate-pulse rounded-[4px] bg-[var(--skeleton-fill)]" />
-              </li>
-            ))}
-        </ul>
+            {signedIn &&
+              userPlaylists.map((playlist) => (
+                <li key={playlist.id}>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openPlaylist(playlist.id, {
+                        title: playlist.title,
+                        thumbnailUrl: playlist.thumbnailUrl,
+                      })
+                    }
+                    className="group flex w-full flex-col text-left"
+                  >
+                    <div className="artwork-stroke relative aspect-square w-full overflow-hidden rounded-[var(--radius-artwork-medium)] bg-[var(--genericJoeColor)] shadow-[0_8px_24px_rgba(0,0,0,0.22)]">
+                      {playlist.thumbnailUrl ? (
+                        <img
+                          src={sizedArtwork(playlist.thumbnailUrl, 360) ?? playlist.thumbnailUrl}
+                          alt={playlist.title}
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          className="size-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                        />
+                      ) : (
+                        <div className="grid size-full place-items-center text-[var(--systemTertiary)]">
+                          <ListMusic size={42} />
+                        </div>
+                      )}
+                    </div>
+                    <span className="mt-2 truncate type-callout-emphasized text-[var(--systemPrimary)] group-hover:underline">
+                      {playlist.title}
+                    </span>
+                    <span className="truncate type-callout text-[var(--systemSecondary)]">
+                      {playlist.subtitle || t('commonPlaylist')}
+                    </span>
+                  </button>
+                </li>
+              ))}
+
+            {signedIn &&
+              loadingPlaylists &&
+              userPlaylists.length === 0 &&
+              Array.from({ length: 3 }).map((_, idx) => (
+                <li key={`pl-skel-${idx}`} className="space-y-2">
+                  <div className="aspect-square w-full animate-pulse rounded-[var(--radius-artwork-medium)] bg-[var(--skeleton-fill)]" />
+                  <div className="h-3.5 w-3/4 animate-pulse rounded-[4px] bg-[var(--skeleton-fill)]" />
+                </li>
+              ))}
+          </ul>
+
+          <SpotifyPlaylistsPanel embedded />
+        </>
       )}
     </div>
   );

@@ -10,10 +10,11 @@ use crate::models::{
     is_valid_ui_zoom_percent, AddonCapabilityFlags, AddonConfig, AddonResolutionMode,
     BackupAddonRecord, BackupAppSettingRecord, BackupImportSummary, BackupPayload,
     BackupPlaylistRecord, BackupPlaylistTrackRecord, DiscordRpcSettings, DspSettings, LocalFolder,
-    LocalLibrarySettings, LocalSourceKind, LocalTrack, LyricDocument, LyricSyncType,
-    LyricsSourcesConfig, PlaybackHistoryEntry, ReplayAlbumStat, ReplayArtistStat, ReplaySongStat,
-    ReplayStats, StoredAuthSession, UiContentPreferences, BACKUP_FORMAT_VERSION,
-    NON_MUSIC_FILTER_MIN_DURATION_MS, VALID_UI_ZOOM_LEVELS,
+    LocalLibrarySettings, LocalPlaylist, LocalSourceKind, LocalTrack, LyricDocument, LyricSyncType,
+    LyricsSourcesConfig, PlaybackHistoryEntry, QueueTier, ReplayAlbumStat, ReplayArtistStat,
+    ReplaySongStat, ReplayStats, StoredAuthSession, Track, UiContentPreferences,
+    BACKUP_FORMAT_VERSION, NON_MUSIC_FILTER_MIN_DURATION_MS, VALID_UI_ZOOM_LEVELS,
+    ArtistRef,
 };
 
 const CURRENT_SCHEMA_VERSION: i32 = 6;
@@ -1889,6 +1890,284 @@ impl Database {
         Ok(LocalLibrarySettings {
             filter_non_music_audio: enabled,
         })
+    }
+
+    fn map_local_playlist_row(row: &Row<'_>) -> rusqlite::Result<LocalPlaylist> {
+        Ok(LocalPlaylist {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            description: row.get(2)?,
+            remote_browse_id: row.get(3)?,
+            thumbnail_url: row.get(4)?,
+            track_count: row.get::<_, i64>(5)?.max(0) as usize,
+            created_at: row.get(6)?,
+            updated_at: row.get(7)?,
+        })
+    }
+
+    /// Lists all local SQLite playlists (including synced Spotify playlists), newest updated first.
+    pub fn list_local_playlists(&self) -> CoreResult<Vec<LocalPlaylist>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT p.id, p.title, p.description, p.remote_browse_id, p.thumbnail_url,
+                   (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id) AS track_count,
+                   p.created_at, p.updated_at
+            FROM playlists p
+            ORDER BY p.updated_at DESC, p.created_at DESC
+            "#,
+        )?;
+        let rows = stmt.query_map([], Self::map_local_playlist_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Fetches a single local playlist by its primary `id`.
+    pub fn get_local_playlist(&self, playlist_id: &str) -> CoreResult<Option<LocalPlaylist>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT p.id, p.title, p.description, p.remote_browse_id, p.thumbnail_url,
+                       (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id) AS track_count,
+                       p.created_at, p.updated_at
+                FROM playlists p
+                WHERE p.id = ?1
+                "#,
+                params![playlist_id],
+                Self::map_local_playlist_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Fetches a single local playlist by its `remote_browse_id` (e.g. `spotify:playlist:<id>` or `spotify:liked`).
+    pub fn get_local_playlist_by_remote_id(
+        &self,
+        remote_browse_id: &str,
+    ) -> CoreResult<Option<LocalPlaylist>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT p.id, p.title, p.description, p.remote_browse_id, p.thumbnail_url,
+                       (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id) AS track_count,
+                       p.created_at, p.updated_at
+                FROM playlists p
+                WHERE p.remote_browse_id = ?1
+                LIMIT 1
+                "#,
+                params![remote_browse_id],
+                Self::map_local_playlist_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Fetches a single local playlist matching either `playlists.id` or `playlists.remote_browse_id`.
+    pub fn get_local_playlist_by_id_or_remote(
+        &self,
+        id_or_remote: &str,
+    ) -> CoreResult<Option<LocalPlaylist>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT p.id, p.title, p.description, p.remote_browse_id, p.thumbnail_url,
+                       (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id) AS track_count,
+                       p.created_at, p.updated_at
+                FROM playlists p
+                WHERE p.id = ?1 OR p.remote_browse_id = ?1
+                LIMIT 1
+                "#,
+                params![id_or_remote],
+                Self::map_local_playlist_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists ordered playable `Track` rows stored in `playlist_tracks` for a local playlist
+    /// identified by either `playlists.id` or `playlists.remote_browse_id`.
+    pub fn get_local_playlist_tracks(&self, id_or_remote: &str) -> CoreResult<Vec<Track>> {
+        let Some(pl) = self.get_local_playlist_by_id_or_remote(id_or_remote)? else {
+            return Ok(Vec::new());
+        };
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT video_id, title, artist, album, duration_ms, thumbnail_url
+            FROM playlist_tracks
+            WHERE playlist_id = ?1
+            ORDER BY position ASC
+            "#,
+        )?;
+        let source_title = pl.title.clone();
+        let rows = stmt.query_map(params![pl.id], |row| {
+            let video_id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let artist: String = row.get(2)?;
+            let album_name: Option<String> = row.get(3)?;
+            let duration_ms: Option<u64> = row
+                .get::<_, Option<i64>>(4)?
+                .and_then(|v| u64::try_from(v).ok());
+            let thumbnail_url: Option<String> = row.get(5)?;
+            let artists = artist
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|name| ArtistRef {
+                    name: name.to_string(),
+                    browse_id: None,
+                })
+                .collect();
+            Ok(Track {
+                video_id,
+                title,
+                artist,
+                artists,
+                album_id: None,
+                album_name,
+                duration_ms,
+                thumbnail_url,
+                is_video: false,
+                is_explicit: None,
+                queue_tier: QueueTier::Context,
+                queue_entry_id: None,
+                playback_source: Some(source_title.clone()),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Inserts or updates a synced remote playlist (keyed by `remote_browse_id`, e.g.
+    /// `spotify:playlist:<id>` or `spotify:liked`) and atomically replaces its `playlist_tracks`
+    /// without duplicating rows on re-sync.
+    pub fn upsert_synced_playlist(
+        &self,
+        remote_browse_id: &str,
+        title: &str,
+        description: &str,
+        thumbnail_url: Option<&str>,
+        tracks: &[Track],
+    ) -> CoreResult<LocalPlaylist> {
+        let remote_key = remote_browse_id.trim();
+        if remote_key.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "remote_browse_id cannot be empty".to_string(),
+            ));
+        }
+        let clean_title = title.trim();
+        let effective_title = if clean_title.is_empty() {
+            "Untitled Playlist"
+        } else {
+            clean_title
+        };
+        let now = Utc::now().timestamp();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT id, created_at FROM playlists WHERE remote_browse_id = ?1 LIMIT 1",
+                params![remote_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let (playlist_id, created_at) = match existing {
+            Some((existing_id, existing_created)) => {
+                tx.execute(
+                    r#"
+                    UPDATE playlists
+                    SET title = ?1,
+                        description = ?2,
+                        thumbnail_url = COALESCE(?3, thumbnail_url),
+                        updated_at = ?4
+                    WHERE id = ?5
+                    "#,
+                    params![effective_title, description, thumbnail_url, now, existing_id],
+                )?;
+                (existing_id, existing_created)
+            }
+            None => {
+                let new_id = format!("local:playlist:{}", uuid::Uuid::new_v4());
+                tx.execute(
+                    r#"
+                    INSERT INTO playlists (
+                        id, title, description, remote_browse_id, thumbnail_url, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "#,
+                    params![
+                        new_id,
+                        effective_title,
+                        description,
+                        remote_key,
+                        thumbnail_url,
+                        now,
+                        now,
+                    ],
+                )?;
+                (new_id, now)
+            }
+        };
+
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+        )?;
+
+        {
+            let mut stmt = tx.prepare(
+                r#"
+                INSERT INTO playlist_tracks (
+                    playlist_id, position, video_id, title, artist, album,
+                    duration_ms, thumbnail_url, added_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "#,
+            )?;
+            for (idx, track) in tracks.iter().enumerate() {
+                stmt.execute(params![
+                    playlist_id,
+                    idx as i64,
+                    track.video_id,
+                    track.title,
+                    track.artist,
+                    track.album_name,
+                    track.duration_ms.map(|v| v as i64),
+                    track.thumbnail_url,
+                    now,
+                ])?;
+            }
+        }
+
+        let final_thumb: Option<String> = tx
+            .query_row(
+                "SELECT thumbnail_url FROM playlists WHERE id = ?1",
+                params![playlist_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        tx.commit()?;
+
+        Ok(LocalPlaylist {
+            id: playlist_id,
+            title: effective_title.to_string(),
+            description: description.to_string(),
+            remote_browse_id: Some(remote_key.to_string()),
+            thumbnail_url: final_thumb,
+            track_count: tracks.len(),
+            created_at,
+            updated_at: now,
+        })
+    }
+
+    /// Deletes a local playlist (and cascades deletion of its `playlist_tracks`).
+    pub fn delete_local_playlist(&self, playlist_id: &str) -> CoreResult<bool> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let deleted = conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        Ok(deleted > 0)
     }
 }
 

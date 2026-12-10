@@ -3,6 +3,7 @@ import { usePlayerStore } from '@/stores/usePlayerStore';
 import {
   addLocalFolder,
   configureNetworkShare,
+  deleteLocalPlaylist,
   exportBackupData,
   fetchLyrics,
   getAddonResolutionMode,
@@ -26,6 +27,7 @@ import {
   getPlaylistTracks,
   getReplayStats,
   getSearchSuggestions,
+  getSpotifyAuthStatus,
   getUiContentPreferences,
   getUserPlaylists,
   getYouTubeAuthStatus,
@@ -34,8 +36,12 @@ import {
   listAddons,
   listAudioOutputDevices,
   listLocalFolders,
+  listLocalPlaylists,
+  listSpotifyPlaylists,
   listYouTubeAccounts,
+  logoutSpotify,
   logoutYouTube,
+  openSpotifyLogin,
   openYouTubeLogin,
   removeAddon,
   removeLocalFolder,
@@ -51,6 +57,7 @@ import {
   setTrackLiked,
   setUiZoomLevel,
   switchYouTubeAccount,
+  syncSpotifyPlaylist,
   toggleAddon,
   updateDiscordRpcSettings,
   updateDspSettings,
@@ -323,6 +330,80 @@ export function useYouTubeAuthMutations() {
   return { signIn, switchAccount, removeAccount, signOut };
 }
 
+export function useSpotifyAuthQuery() {
+  return useQuery({
+    queryKey: ['spotify-auth'],
+    queryFn: getSpotifyAuthStatus,
+    staleTime: 5 * 60_000,
+    retry: 1,
+  });
+}
+
+export function useSpotifyAuthMutations() {
+  const qc = useQueryClient();
+
+  const signIn = useMutation({
+    mutationFn: () => openSpotifyLogin(),
+  });
+
+  const signOut = useMutation({
+    mutationFn: logoutSpotify,
+    onSuccess: (status) => {
+      qc.setQueryData(['spotify-auth'], status);
+      qc.removeQueries({ queryKey: ['spotify-playlists'] });
+    },
+  });
+
+  return { signIn, signOut };
+}
+
+export function useSpotifyPlaylistsQuery(enabled: boolean) {
+  return useQuery({
+    queryKey: ['spotify-playlists'],
+    queryFn: listSpotifyPlaylists,
+    enabled,
+    staleTime: 5 * 60_000,
+    retry: 1,
+  });
+}
+
+export function useSyncSpotifyPlaylistMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (params: {
+      spotifyPlaylistId: string;
+      title?: string | null;
+      description?: string | null;
+      thumbnailUrl?: string | null;
+    }) => syncSpotifyPlaylist(params),
+    onSuccess: (summary) => {
+      qc.invalidateQueries({ queryKey: ['local-playlists'] });
+      qc.invalidateQueries({ queryKey: ['spotify-playlists'] });
+      qc.invalidateQueries({ queryKey: ['playlist-tracks', summary.playlistId] });
+      qc.invalidateQueries({ queryKey: ['playlist-tracks', summary.remoteBrowseId] });
+    },
+  });
+}
+
+export function useLocalPlaylistsQuery() {
+  return useQuery({
+    queryKey: ['local-playlists'],
+    queryFn: listLocalPlaylists,
+    staleTime: 30_000,
+  });
+}
+
+export function useDeleteLocalPlaylistMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (playlistId: string) => deleteLocalPlaylist(playlistId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['local-playlists'] });
+      qc.invalidateQueries({ queryKey: ['spotify-playlists'] });
+    },
+  });
+}
+
 export function useUserPlaylistsQuery(enabled: boolean) {
   return useQuery({
     queryKey: ['user-playlists'],
@@ -476,6 +557,8 @@ export function useImportBackupMutation() {
       qc.invalidateQueries({ queryKey: ['ui-content-preferences'] });
       qc.invalidateQueries({ queryKey: ['lyrics-sources-config'] });
       qc.invalidateQueries({ queryKey: ['lyrics'] });
+      qc.invalidateQueries({ queryKey: ['local-playlists'] });
+      qc.invalidateQueries({ queryKey: ['spotify-playlists'] });
     },
   });
 }

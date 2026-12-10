@@ -62,6 +62,7 @@ const DICTIONARY = {
     navLocalMusic: 'Musik Lokal',
     navPlaylists: 'Playlist',
     navAllPlaylists: 'Semua Playlist',
+    navSpotifyPlaylists: 'Playlist Spotify',
     navLikedMusic: 'Musik Disukai',
     navFavoriteSongs: 'Lagu Favorit',
     navAddons: 'Add-on',
@@ -130,6 +131,25 @@ const DICTIONARY = {
     libraryPersonalizedMixesDesc:
       'Jelajahi dan putar lagu dari Beranda atau Baru untuk membentuk daftar Dibuat Untukmu.',
     librarySongCount: '{count} lagu',
+    spotifyPlaylistsTitle: 'Playlist Spotify',
+    spotifyPlaylistsSubtitle:
+      'Impor dan sinkronkan playlist Spotify ke koleksi lokal untuk diputar lewat add-on FLAC lossless atau YouTube Music.',
+    spotifySyncBtn: 'Sinkronkan',
+    spotifyResyncBtn: 'Sinkron Ulang',
+    spotifySyncing: 'Menyinkronkan...',
+    spotifySyncProgress: 'Mencocokkan {completed}/{total} lagu ({matched} cocok)...',
+    spotifySyncComplete:
+      'Berhasil menyinkronkan "{title}": {matched} dari {total} lagu cocok dan tersimpan di playlist lokal.',
+    spotifySyncedBadge: 'Tersinkron ({count})',
+    spotifyOpenSynced: 'Buka',
+    spotifyEmptyTitle: 'Tidak ada playlist Spotify',
+    spotifyEmptyDesc: 'Buat atau ikuti playlist di Spotify lalu muat ulang daftar ini.',
+    spotifySignInPromptTitle: 'Hubungkan akun Spotify',
+    spotifySignInPromptDesc:
+      'Masuk ke Spotify secara native untuk melihat dan menyinkronkan seluruh playlist serta Liked Songs kamu.',
+    spotifyUnableToLoad: 'Gagal memuat playlist Spotify',
+    localPlaylistSourceSpotify: 'Spotify',
+    localPlaylistSourceLocal: 'Lokal',
 
     // Album / Artist / Playlist / Browse Detail
     albumUnableToLoad: 'Gagal memuat Album',
@@ -279,6 +299,12 @@ const DICTIONARY = {
     accountSwitchTitle: 'Ganti Akun',
     accountSignInDesc:
       'Masuk secara native untuk menyinkronkan Musik Disukai, Playlist, Album Koleksi, Artis, dan Beranda personalmu.',
+    accountSpotifyTitle: 'Akun Spotify',
+    accountSpotifyDesc:
+      'Masuk secara native tanpa ekstensi browser untuk menyinkronkan playlist dan Liked Songs Spotify ke koleksi lokal.',
+    accountSpotifySignIn: 'Masuk ke Spotify',
+    accountSpotifySignOut: 'Keluar',
+    accountSpotifyConnected: 'Terhubung ke Spotify',
 
     // Settings: Audio & DSP
     dspZeroTouchBadge: 'Bypass Bit-Exact Tanpa Sentuhan',
@@ -489,6 +515,7 @@ const DICTIONARY = {
     navLocalMusic: 'Local Music',
     navPlaylists: 'Playlists',
     navAllPlaylists: 'All Playlists',
+    navSpotifyPlaylists: 'Spotify Playlists',
     navLikedMusic: 'Liked Music',
     navFavoriteSongs: 'Favorite Songs',
     navAddons: 'Add-ons',
@@ -559,6 +586,25 @@ const DICTIONARY = {
     libraryPersonalizedMixesDesc:
       'Explore and play songs from Home or New to build your Made for You mixes.',
     librarySongCount: '{count} songs',
+    spotifyPlaylistsTitle: 'Spotify Playlists',
+    spotifyPlaylistsSubtitle:
+      'Import and sync your Spotify playlists into local playlists — playback automatically routes through lossless FLAC add-ons or YouTube Music.',
+    spotifySyncBtn: 'Sync / Import',
+    spotifyResyncBtn: 'Re-sync',
+    spotifySyncing: 'Syncing...',
+    spotifySyncProgress: 'Matching {completed}/{total} tracks ({matched} matched)...',
+    spotifySyncComplete:
+      'Synced "{title}": {matched} of {total} tracks matched and saved to local playlists.',
+    spotifySyncedBadge: 'Synced ({count})',
+    spotifyOpenSynced: 'Open',
+    spotifyEmptyTitle: 'No Spotify playlists found',
+    spotifyEmptyDesc: 'Create or follow playlists on Spotify and refresh this list.',
+    spotifySignInPromptTitle: 'Connect your Spotify account',
+    spotifySignInPromptDesc:
+      'Sign in natively to browse and sync all your Spotify playlists and Liked Songs.',
+    spotifyUnableToLoad: 'Unable to load Spotify playlists',
+    localPlaylistSourceSpotify: 'Spotify',
+    localPlaylistSourceLocal: 'Local',
 
     // Album / Artist / Playlist / Browse Detail
     albumUnableToLoad: 'Unable to load Album',
@@ -708,6 +754,12 @@ const DICTIONARY = {
     accountSwitchTitle: 'Switch Account',
     accountSignInDesc:
       'Sign in natively to sync your Liked Music, Playlists, Library Albums, Artists, and personalized Home feed.',
+    accountSpotifyTitle: 'Spotify Account',
+    accountSpotifyDesc:
+      'Sign in natively without a browser extension to sync your Spotify playlists and Liked Songs into your local library.',
+    accountSpotifySignIn: 'Sign in to Spotify',
+    accountSpotifySignOut: 'Sign out',
+    accountSpotifyConnected: 'Connected to Spotify',
 
     // Settings: Audio & DSP
     dspZeroTouchBadge: 'Bit-Exact Zero-Touch Bypass',

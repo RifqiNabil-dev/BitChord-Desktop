@@ -135,6 +135,12 @@ fn spawn_event_bridge(
                     EngineEvent::YouTubeAuthChanged(payload) => {
                         let _ = app_for_events.emit("auth://youtube-changed", payload);
                     }
+                    EngineEvent::SpotifyAuthChanged(payload) => {
+                        let _ = app_for_events.emit("auth://spotify-changed", payload);
+                    }
+                    EngineEvent::SpotifySyncProgress(payload) => {
+                        let _ = app_for_events.emit("spotify://sync-progress", payload);
+                    }
                     EngineEvent::DiscordStatusChanged(payload) => {
                         let _ = app_for_events.emit("discord://status-changed", payload);
                     }
@@ -403,6 +409,13 @@ pub fn run() {
             commands::switch_youtube_account,
             commands::remove_youtube_account,
             commands::logout_youtube,
+            commands::open_spotify_login,
+            commands::get_spotify_auth_status,
+            commands::logout_spotify,
+            commands::list_spotify_playlists,
+            commands::sync_spotify_playlist,
+            commands::list_local_playlists,
+            commands::delete_local_playlist,
             commands::get_user_playlists,
             commands::get_liked_songs,
             commands::get_library_albums,

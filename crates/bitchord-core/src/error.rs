@@ -12,6 +12,9 @@ pub enum CoreError {
     #[error("InnerTube API error: {0}")]
     InnerTube(String),
 
+    #[error("Spotify API error: {0}")]
+    Spotify(String),
+
     #[error("Add-on protocol error: {0}")]
     Addon(String),
 
@@ -43,6 +46,7 @@ impl CoreError {
         match self {
             Self::Network(_) => "NETWORK_ERROR",
             Self::InnerTube(_) => "INNERTUBE_ERROR",
+            Self::Spotify(_) => "SPOTIFY_ERROR",
             Self::Addon(_) => "ADDON_ERROR",
             Self::LosslessUnavailable(_) => "LOSSLESS_UNAVAILABLE",
             Self::AudioDecode(_) => "AUDIO_DECODE_ERROR",

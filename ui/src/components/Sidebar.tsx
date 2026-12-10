@@ -25,13 +25,16 @@ import {
   RecentlyAddedIcon,
   SearchIcon,
   SongsIcon,
+  SpotifyIcon,
   type NavIconProps,
 } from '@/components/icons/NavIcons';
 import { PlayingIndicator } from '@/components/PlayingIndicator';
 import {
   useAddonsQuery,
   useLikedSongsQuery,
+  useLocalPlaylistsQuery,
   useLocalTracksQuery,
+  useSpotifyAuthQuery,
   useUserPlaylistsQuery,
   useYouTubeAccountsQuery,
   useYouTubeAuthMutations,
@@ -94,6 +97,9 @@ export function Sidebar({ addonCount }: SidebarProps) {
   const { data: userPlaylists = [] } = useUserPlaylistsQuery(signedIn);
   const { data: likedSongs = [] } = useLikedSongsQuery(signedIn);
   const { data: localTracks = [] } = useLocalTracksQuery();
+  const { data: spotifyAuth } = useSpotifyAuthQuery();
+  const spotifySignedIn = Boolean(spotifyAuth?.signedIn);
+  const { data: localPlaylists = [] } = useLocalPlaylistsQuery();
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [switcherPos, setSwitcherPos] = useState<{ left: number; bottom: number } | null>(null);
@@ -270,6 +276,72 @@ export function Sidebar({ addonCount }: SidebarProps) {
               ) : null}
             </button>
           </li>
+
+          {spotifySignedIn && (
+            <li>
+              <button
+                type="button"
+                onClick={() => handleNav('library-spotify')}
+                aria-current={
+                  !hasDetailOpen && activeSection === 'library-spotify' ? 'page' : undefined
+                }
+                className={itemClass}
+              >
+                <span className="inline-grid size-6 flex-none place-items-center text-[#1db954]">
+                  <SpotifyIcon size={17} />
+                </span>
+                <span className="min-w-0 flex-1 truncate">{t('navSpotifyPlaylists')}</span>
+              </button>
+            </li>
+          )}
+
+          {localPlaylists.map((playlist) => {
+            const selected =
+              currentDetail?.kind === 'playlist' && currentDetail.browseId === playlist.id;
+            const playlistPlaying = currentSource === playlist.title;
+            const isSpotifySynced = Boolean(playlist.remoteBrowseId?.startsWith('spotify:'));
+            return (
+              <li key={playlist.id}>
+                <button
+                  type="button"
+                  onClick={() =>
+                    openPlaylist(playlist.id, {
+                      title: playlist.title,
+                      thumbnailUrl: playlist.thumbnailUrl,
+                    })
+                  }
+                  aria-current={selected ? 'page' : undefined}
+                  className={itemClass}
+                >
+                  <span
+                    className={
+                      isSpotifySynced
+                        ? 'inline-grid size-6 flex-none place-items-center text-[#1db954]'
+                        : iconClass
+                    }
+                  >
+                    {isSpotifySynced ? (
+                      <SpotifyIcon size={15} />
+                    ) : (
+                      <ListMusic size={16} strokeWidth={1.8} />
+                    )}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{playlist.title}</span>
+                  {playlistPlaying ? (
+                    <PlayingIndicator
+                      playing={isPlaying}
+                      plate={false}
+                      className="ml-auto shrink-0 text-[var(--keyColor)]"
+                    />
+                  ) : playlist.trackCount > 0 ? (
+                    <span className="tabular-nums ml-auto text-[11px] text-[var(--systemTertiary)]">
+                      {playlist.trackCount}
+                    </span>
+                  ) : null}
+                </button>
+              </li>
+            );
+          })}
 
           {signedIn &&
             sidebarPlaylists.map((playlist) => {

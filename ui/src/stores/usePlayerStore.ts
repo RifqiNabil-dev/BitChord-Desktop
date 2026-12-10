@@ -42,6 +42,7 @@ export type NavSection =
   | 'library-local'
   | 'library-made-for-you'
   | 'library-playlists'
+  | 'library-spotify'
   | 'playlist-favorites'
   | 'settings';
 

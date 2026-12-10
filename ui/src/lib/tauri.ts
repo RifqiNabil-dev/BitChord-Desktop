@@ -515,6 +515,57 @@ export interface YouTubeAccountSummary {
   updatedAt: number;
 }
 
+export interface SpotifyAuthStatus {
+  signedIn: boolean;
+  accountId: string | null;
+  displayName: string | null;
+  email: string | null;
+  avatarUrl: string | null;
+}
+
+export interface SpotifyPlaylist {
+  id: string;
+  remoteBrowseId: string;
+  name: string;
+  description: string;
+  owner: string | null;
+  imageUrl: string | null;
+  trackCount: number | null;
+  isLikedSongs: boolean;
+  syncedLocalPlaylistId: string | null;
+  syncedTrackCount: number | null;
+  lastSyncedAt: number | null;
+}
+
+export interface SpotifySyncProgress {
+  spotifyPlaylistId: string;
+  title: string;
+  completed: number;
+  total: number;
+  matched: number;
+}
+
+export interface SpotifySyncSummary {
+  playlistId: string;
+  remoteBrowseId: string;
+  title: string;
+  thumbnailUrl: string | null;
+  totalTracks: number;
+  matchedTracks: number;
+  unmatchedTracks: number;
+}
+
+export interface LocalPlaylist {
+  id: string;
+  title: string;
+  description: string;
+  remoteBrowseId: string | null;
+  thumbnailUrl: string | null;
+  trackCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export const FALLBACK_BACKDROP: BackdropTrio = {
   deep: { r: 0x12, g: 0x12, b: 0x16 },
   prim: { r: 0x29, g: 0x29, b: 0x30 },
@@ -1007,6 +1058,80 @@ export async function logoutYouTube(): Promise<YouTubeAuthStatus> {
   return invoke<YouTubeAuthStatus>('logout_youtube');
 }
 
+export async function openSpotifyLogin(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('open_spotify_login');
+}
+
+export async function getSpotifyAuthStatus(): Promise<SpotifyAuthStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      signedIn: false,
+      accountId: null,
+      displayName: null,
+      email: null,
+      avatarUrl: null,
+    };
+  }
+  return invoke<SpotifyAuthStatus>('get_spotify_auth_status');
+}
+
+export async function logoutSpotify(): Promise<SpotifyAuthStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      signedIn: false,
+      accountId: null,
+      displayName: null,
+      email: null,
+      avatarUrl: null,
+    };
+  }
+  return invoke<SpotifyAuthStatus>('logout_spotify');
+}
+
+export async function listSpotifyPlaylists(): Promise<SpotifyPlaylist[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SpotifyPlaylist[]>('list_spotify_playlists');
+}
+
+export async function syncSpotifyPlaylist(params: {
+  spotifyPlaylistId: string;
+  title?: string | null;
+  description?: string | null;
+  thumbnailUrl?: string | null;
+}): Promise<SpotifySyncSummary> {
+  if (!isTauriRuntime()) {
+    return {
+      playlistId: `local:playlist:preview-${params.spotifyPlaylistId}`,
+      remoteBrowseId:
+        params.spotifyPlaylistId === 'liked'
+          ? 'spotify:liked'
+          : `spotify:playlist:${params.spotifyPlaylistId}`,
+      title: params.title ?? 'Spotify Playlist',
+      thumbnailUrl: params.thumbnailUrl ?? null,
+      totalTracks: 0,
+      matchedTracks: 0,
+      unmatchedTracks: 0,
+    };
+  }
+  return invoke<SpotifySyncSummary>('sync_spotify_playlist', {
+    spotifyPlaylistId: params.spotifyPlaylistId,
+    title: params.title ?? null,
+    description: params.description ?? null,
+    thumbnailUrl: params.thumbnailUrl ?? null,
+  });
+}
+
+export async function listLocalPlaylists(): Promise<LocalPlaylist[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LocalPlaylist[]>('list_local_playlists');
+}
+
+export async function deleteLocalPlaylist(playlistId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return invoke<boolean>('delete_local_playlist', { playlistId });
+}
+
 export async function getUserPlaylists(): Promise<CatalogItem[]> {
   if (!isTauriRuntime()) return [];
   return invoke<CatalogItem[]>('get_user_playlists');
@@ -1388,6 +1513,20 @@ export async function listenYouTubeAuthChanged(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<YouTubeAuthStatus>('auth://youtube-changed', (e) => handler(e.payload));
+}
+
+export async function listenSpotifyAuthChanged(
+  handler: (status: SpotifyAuthStatus) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SpotifyAuthStatus>('auth://spotify-changed', (e) => handler(e.payload));
+}
+
+export async function listenSpotifySyncProgress(
+  handler: (progress: SpotifySyncProgress) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SpotifySyncProgress>('spotify://sync-progress', (e) => handler(e.payload));
 }
 
 export async function listenDiscordRpcStatusChanged(

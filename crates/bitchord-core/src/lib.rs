@@ -12,6 +12,7 @@ pub mod local_library;
 pub mod lyrics;
 pub mod models;
 pub mod palette;
+pub mod spotify;
 pub mod storage;
 
 pub use engine::{EngineEvent, PlayerEngine};

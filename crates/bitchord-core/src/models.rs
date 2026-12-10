@@ -1717,3 +1717,94 @@ impl LyricsSourcesConfig {
         Self { sources: out }
     }
 }
+
+/// Public Spotify authentication state returned to UI/CLI consumers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpotifyAuthStatus {
+    pub signed_in: bool,
+    pub account_id: Option<String>,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+/// Profile metadata fetched from Spotify for the signed-in user.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpotifyUserProfile {
+    pub id: Option<String>,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+/// Playlist entry from the signed-in user's Spotify library (including Liked Songs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpotifyPlaylist {
+    pub id: String,
+    pub remote_browse_id: String,
+    pub name: String,
+    pub description: String,
+    pub owner: Option<String>,
+    pub image_url: Option<String>,
+    pub track_count: Option<usize>,
+    pub is_liked_songs: bool,
+    pub synced_local_playlist_id: Option<String>,
+    pub synced_track_count: Option<usize>,
+    pub last_synced_at: Option<i64>,
+}
+
+/// Track metadata extracted from a Spotify playlist or Liked Songs collection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpotifyTrack {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub artists: Vec<String>,
+    pub album: Option<String>,
+    pub duration_ms: u64,
+    pub isrc: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub is_explicit: Option<bool>,
+}
+
+/// Real-time progress snapshot emitted while matching a Spotify playlist to YouTube Music.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpotifySyncProgress {
+    pub spotify_playlist_id: String,
+    pub title: String,
+    pub completed: usize,
+    pub total: usize,
+    pub matched: usize,
+}
+
+/// Summary returned after syncing/importing a Spotify playlist into local SQLite `playlists`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpotifySyncSummary {
+    pub playlist_id: String,
+    pub remote_browse_id: String,
+    pub title: String,
+    pub thumbnail_url: Option<String>,
+    pub total_tracks: usize,
+    pub matched_tracks: usize,
+    pub unmatched_tracks: usize,
+}
+
+/// Local SQLite playlist summary (including playlists synced from Spotify).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPlaylist {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub remote_browse_id: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub track_count: usize,
+    pub created_at: i64,
+    pub updated_at: i64,
+}

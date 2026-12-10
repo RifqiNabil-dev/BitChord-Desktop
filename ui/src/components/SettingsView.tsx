@@ -37,6 +37,7 @@ import {
   Volume2,
   ZoomIn,
 } from 'lucide-react';
+import { SpotifyIcon } from '@/components/icons/NavIcons';
 import {
   useAddonResolutionModeQuery,
   useAppInfoQuery,
@@ -54,6 +55,8 @@ import {
   useSetAddonResolutionModeMutation,
   useSetAudioOutputDeviceMutation,
   useSetUiZoomLevelMutation,
+  useSpotifyAuthMutations,
+  useSpotifyAuthQuery,
   useUiContentPreferencesQuery,
   useUpdateDiscordRpcSettingsMutation,
   useUpdateDspSettingsMutation,
@@ -222,6 +225,8 @@ export function SettingsView() {
   const { data: authStatus } = useYouTubeAuthQuery();
   const { data: accounts = [] } = useYouTubeAccountsQuery();
   const { signIn, switchAccount, removeAccount, signOut } = useYouTubeAuthMutations();
+  const { data: spotifyAuth } = useSpotifyAuthQuery();
+  const { signIn: spotifySignIn, signOut: spotifySignOut } = useSpotifyAuthMutations();
   const { data: resolutionMode = 'beforePlay' } = useAddonResolutionModeQuery();
   const setResolutionModeMutation = useSetAddonResolutionModeMutation();
   const { data: discordSettings } = useDiscordRpcSettingsQuery();
@@ -260,6 +265,7 @@ export function SettingsView() {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [clientIdDraft, setClientIdDraft] = useState('');
   const signedIn = Boolean(authStatus?.signedIn);
+  const spotifySignedIn = Boolean(spotifyAuth?.signedIn);
 
   const effectiveUiPrefs: UiContentPreferences = uiPrefsData ?? DEFAULT_UI_CONTENT_PREFERENCES;
   const effectiveLyricsSources = lyricsSourcesData ?? DEFAULT_LYRICS_SOURCES_CONFIG;
@@ -738,6 +744,90 @@ export function SettingsView() {
               {extractErrorMessage(
                 signIn.error ?? switchAccount.error ?? removeAccount.error ?? signOut.error,
               )}
+            </p>
+          )}
+        </div>
+
+        {/* Spotify Account Card */}
+        <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-5">
+          {spotifySignedIn ? (
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex min-w-0 flex-1 items-center gap-3.5">
+                {spotifyAuth?.avatarUrl ? (
+                  <img
+                    src={spotifyAuth.avatarUrl}
+                    alt={spotifyAuth.displayName ?? 'Spotify'}
+                    referrerPolicy="no-referrer"
+                    className="size-11 shrink-0 rounded-full object-cover"
+                  />
+                ) : (
+                  <div className="grid size-11 shrink-0 place-items-center rounded-full bg-[#1db954]/15 text-[#1db954]">
+                    <SpotifyIcon size={22} />
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate text-[15px] font-semibold text-[var(--systemPrimary)]">
+                      {spotifyAuth?.displayName || t('accountSpotifyTitle')}
+                    </span>
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#1db954]/15 px-2 py-0.5 text-[10.5px] font-semibold text-[#1db954]">
+                      <SpotifyIcon size={11} />
+                      <span>Spotify</span>
+                    </span>
+                  </div>
+                  <div className="truncate text-[12px] text-[var(--systemSecondary)]">
+                    {spotifyAuth?.email || t('accountSpotifyConnected')}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => spotifySignOut.mutate()}
+                disabled={spotifySignOut.isPending}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--labelDivider)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--systemSecondary)] transition-colors hover:border-[#ff6961]/50 hover:text-[#ff6961] disabled:opacity-50"
+              >
+                {spotifySignOut.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <LogOut className="h-3.5 w-3.5" />
+                )}
+                <span>{t('accountSpotifySignOut')}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+              <div className="flex items-start gap-3">
+                <div className="mt-0.5 grid size-9 shrink-0 place-items-center rounded-full bg-[#1db954]/15 text-[#1db954]">
+                  <SpotifyIcon size={19} />
+                </div>
+                <div>
+                  <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                    {t('accountSpotifyTitle')}
+                  </div>
+                  <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                    {t('accountSpotifyDesc')}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => spotifySignIn.mutate()}
+                disabled={spotifySignIn.isPending}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#1db954] px-4 py-2 text-[12px] font-semibold text-black transition-opacity hover:opacity-90 active:scale-95 disabled:opacity-50"
+              >
+                {spotifySignIn.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <LogIn className="h-3.5 w-3.5" />
+                )}
+                <span>{t('accountSpotifySignIn')}</span>
+              </button>
+            </div>
+          )}
+          {(spotifySignIn.isError || spotifySignOut.isError) && (
+            <p className="mt-3 text-[11px] text-[#ff6961]">
+              {extractErrorMessage(spotifySignIn.error ?? spotifySignOut.error)}
             </p>
           )}
         </div>
