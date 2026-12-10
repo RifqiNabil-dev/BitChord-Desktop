@@ -72,6 +72,11 @@ const DICTIONARY = {
     navSwitchAccount: 'Ganti Akun',
     navSwitchAccountLower: 'Ganti akun',
     navAddAnotherAccount: 'Tambah akun lain',
+    navConnectedServices: 'Layanan Terhubung',
+    navConnectSpotify: 'Hubungkan Spotify',
+    navImportPlaylists: 'Impor playlist',
+    navSpotifyConnected: 'Spotify Terhubung',
+    navDisconnectSpotify: 'Putuskan Spotify',
     navActiveAddonsTitle: '{count} add-on aktif',
 
     // Home
@@ -525,6 +530,11 @@ const DICTIONARY = {
     navSwitchAccount: 'Switch Account',
     navSwitchAccountLower: 'Switch account',
     navAddAnotherAccount: 'Add another account',
+    navConnectedServices: 'Connected Services',
+    navConnectSpotify: 'Connect Spotify',
+    navImportPlaylists: 'Import playlists',
+    navSpotifyConnected: 'Spotify Connected',
+    navDisconnectSpotify: 'Disconnect Spotify',
     navActiveAddonsTitle: '{count} active add-on(s)',
 
     // Home

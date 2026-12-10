@@ -34,6 +34,7 @@ import {
   useLikedSongsQuery,
   useLocalPlaylistsQuery,
   useLocalTracksQuery,
+  useSpotifyAuthMutations,
   useSpotifyAuthQuery,
   useUserPlaylistsQuery,
   useYouTubeAccountsQuery,
@@ -98,6 +99,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
   const { data: likedSongs = [] } = useLikedSongsQuery(signedIn);
   const { data: localTracks = [] } = useLocalTracksQuery();
   const { data: spotifyAuth } = useSpotifyAuthQuery();
+  const { signIn: signInSpotify, signOut: signOutSpotify } = useSpotifyAuthMutations();
   const spotifySignedIn = Boolean(spotifyAuth?.signedIn);
   const { data: localPlaylists = [] } = useLocalPlaylistsQuery();
 
@@ -142,7 +144,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
     if (rect) {
       setSwitcherPos({
         left: Math.max(12, rect.left),
-        bottom: window.innerHeight - rect.top + 8,
+        bottom: Math.max(12, window.innerHeight - rect.top + 8),
       });
     }
     setSwitcherOpen(true);
@@ -475,13 +477,13 @@ export function Sidebar({ addonCount }: SidebarProps) {
             role="menu"
             aria-label="Switch Account"
             style={{ left: `${switcherPos.left}px`, bottom: `${switcherPos.bottom}px` }}
-            className="glass-pill animate-menu-in fixed z-50 w-[264px] rounded-[14px] p-1.5 text-[12.5px] text-[var(--systemPrimary)]"
+            className="glass-pill animate-menu-in fixed z-50 max-h-[calc(100vh-24px)] w-[264px] overflow-y-auto rounded-[14px] p-1.5 text-[12.5px] text-[var(--systemPrimary)]"
           >
             <div className="px-2.5 pt-1.5 pb-1 text-[10.5px] font-semibold tracking-[0.08em] text-[var(--systemTertiary)] uppercase">
               {t('navSwitchAccount')}
             </div>
 
-            <div className="max-h-[240px] space-y-0.5 overflow-y-auto">
+            <div className="max-h-[200px] space-y-0.5 overflow-y-auto">
               {accounts.map((acc) => {
                 const isSwitchingThis =
                   switchAccount.isPending && switchAccount.variables === acc.accountId;
@@ -577,6 +579,97 @@ export function Sidebar({ addonCount }: SidebarProps) {
               <UserPlus size={14} strokeWidth={2.2} />
               <span>{t('navAddAnotherAccount')}</span>
             </button>
+
+            <div className="my-1.5 border-t border-[var(--labelDivider)]" />
+
+            <div className="px-2.5 pt-0.5 pb-1 text-[10.5px] font-semibold tracking-[0.08em] text-[var(--systemTertiary)] uppercase">
+              {t('navConnectedServices')}
+            </div>
+
+            {spotifySignedIn ? (
+              <div className="flex items-center gap-2 rounded-[9px] px-2 py-1.5 transition-colors hover:bg-white/8">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    setActiveSection('library-spotify');
+                  }}
+                  className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                >
+                  {spotifyAuth?.avatarUrl ? (
+                    <div className="relative size-7 shrink-0">
+                      <img
+                        src={spotifyAuth.avatarUrl}
+                        alt={spotifyAuth.displayName ?? 'Spotify'}
+                        referrerPolicy="no-referrer"
+                        className="size-7 rounded-full object-cover"
+                      />
+                      <span className="absolute -right-0.5 -bottom-0.5 grid size-3.5 place-items-center rounded-full bg-black text-[#1db954]">
+                        <SpotifyIcon size={11} />
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="grid size-7 shrink-0 place-items-center rounded-full bg-[#1db954]/15 text-[#1db954]">
+                      <SpotifyIcon size={15} />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[12.5px] leading-[16px] font-semibold text-[var(--systemPrimary)]">
+                      {spotifyAuth?.displayName || t('navSpotifyConnected')}
+                    </div>
+                    <div className="truncate text-[10.5px] leading-[13px] text-[#1db954]">
+                      {t('navSpotifyConnected')}
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={signOutSpotify.isPending}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    signOutSpotify.mutate();
+                  }}
+                  title={t('navDisconnectSpotify')}
+                  aria-label={t('navDisconnectSpotify')}
+                  className="grid size-6 shrink-0 place-items-center rounded-[6px] text-[var(--systemTertiary)] transition-colors hover:bg-white/10 hover:text-[#ff6961] disabled:opacity-50"
+                >
+                  {signOutSpotify.isPending ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <LogOut size={12} strokeWidth={2} />
+                  )}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={signInSpotify.isPending}
+                onClick={() => {
+                  setSwitcherOpen(false);
+                  signInSpotify.mutate();
+                }}
+                className="flex w-full items-center gap-2.5 rounded-[9px] px-2 py-1.5 text-left transition-colors hover:bg-white/10 disabled:opacity-50"
+              >
+                <div className="grid size-7 shrink-0 place-items-center rounded-full bg-[#1db954]/15 text-[#1db954]">
+                  {signInSpotify.isPending ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <SpotifyIcon size={15} />
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[12.5px] leading-[16px] font-semibold text-[var(--systemPrimary)]">
+                    {t('navConnectSpotify')}
+                  </div>
+                  <div className="truncate text-[10.5px] leading-[13px] text-[var(--systemSecondary)]">
+                    {t('navImportPlaylists')}
+                  </div>
+                </div>
+              </button>
+            )}
           </div>,
           document.body,
         )}
