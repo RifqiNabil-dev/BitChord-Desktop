@@ -297,6 +297,13 @@ export function formatAudioBadge(format: AudioFormatInfo | null): string {
     }
     return format.isHiRes ? `Hi-Res ${format.codec.toUpperCase()}` : `${format.codec.toUpperCase()} Lossless`;
   }
+  if (format.codec.toLowerCase() === 'opus') {
+    if (format.sampleRateHz) {
+      const khz = (format.sampleRateHz / 1000).toFixed(1).replace(/\.0$/, '');
+      return `Opus • ${khz} kHz`;
+    }
+    return 'Opus';
+  }
   if (format.bitrateKbps) {
     return `${format.codec.toUpperCase()} ${format.bitrateKbps}kbps`;
   }

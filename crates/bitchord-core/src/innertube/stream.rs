@@ -2,15 +2,24 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{HeaderMap, HeaderValue, ORIGIN, RANGE, REFERER, USER_AGENT};
+use chrono::Utc;
+use reqwest::header::{
+    HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, ORIGIN, RANGE, REFERER, USER_AGENT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{CoreError, CoreResult};
-use crate::innertube::{MUSIC_BASE, MUSIC_ORIGIN, WEB_USER_AGENT};
+use crate::innertube::{
+    compute_sapisid_hash, InnerTubeAuth, MUSIC_BASE, MUSIC_ORIGIN, WEB_USER_AGENT,
+};
 
-/// 1 MiB byte-probe boundary (`AUTH_BOUNDARY_BYTES`) to catch YouTube CDN post-1MiB 403 throttling.
-pub const AUTH_BOUNDARY_BYTES: u64 = 1_048_576;
+/// Standard YouTube origin used for `SAPISIDHASH` signing on `www.youtube.com` endpoints.
+const YOUTUBE_ORIGIN: &str = "https://www.youtube.com";
+
+/// 1.5 MiB byte-probe boundary (`AUTH_BOUNDARY_BYTES`) to catch YouTube CDN post-1.3 MiB 403 throttling
+/// (e.g. `ANDROID_MUSIC` URLs without PO Token that pass 1.0 MiB but return 403 around 1.3–1.4 MiB).
+pub const AUTH_BOUNDARY_BYTES: u64 = 1_572_864;
 /// Minimum probe read size (16 KiB).
 pub const PROBE_BYTES: u64 = 16_384;
 /// Byte-probe HTTP timeout (6 seconds).
@@ -30,24 +39,18 @@ pub const UNPLAYABLE_TTL: Duration = Duration::from_secs(10 * 60);
 pub enum PlayerClientKind {
     VisionOs,
     Ios,
-    AndroidVr,
     WebRemix,
 }
 
 impl PlayerClientKind {
-    /// Default fallback order per `docs/INNERTUBE_ENDPOINTS.md`.
-    pub const FALLBACK_CHAIN: [Self; 4] = [
-        Self::VisionOs,
-        Self::Ios,
-        Self::AndroidVr,
-        Self::WebRemix,
-    ];
+    /// Default fallback order: `VISIONOS` primary (direct Opus 48 kHz without PO Token),
+    /// followed by `IOS` and `WEB_REMIX` (with cookie & `SAPISIDHASH` when signed in).
+    pub const FALLBACK_CHAIN: [Self; 3] = [Self::VisionOs, Self::Ios, Self::WebRemix];
 
     pub fn client_name(self) -> &'static str {
         match self {
             Self::VisionOs => "VISIONOS",
             Self::Ios => "IOS",
-            Self::AndroidVr => "ANDROID_VR",
             Self::WebRemix => "WEB_REMIX",
         }
     }
@@ -56,7 +59,6 @@ impl PlayerClientKind {
         match self {
             Self::VisionOs => "101",
             Self::Ios => "5",
-            Self::AndroidVr => "28",
             Self::WebRemix => "67",
         }
     }
@@ -65,7 +67,6 @@ impl PlayerClientKind {
         match self {
             Self::VisionOs => "1.02",
             Self::Ios => "21.26.4",
-            Self::AndroidVr => "1.65.10",
             Self::WebRemix => "1.20260707.12.00",
         }
     }
@@ -78,9 +79,6 @@ impl PlayerClientKind {
             Self::Ios => {
                 "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
             }
-            Self::AndroidVr => {
-                "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-            }
             Self::WebRemix => WEB_USER_AGENT,
         }
     }
@@ -88,23 +86,41 @@ impl PlayerClientKind {
     /// Native clients MUST NOT send Origin/Referer to `googlevideo.com`.
     pub fn origin(self) -> Option<&'static str> {
         match self {
-            Self::VisionOs | Self::Ios | Self::AndroidVr => None,
+            Self::VisionOs | Self::Ios => None,
             Self::WebRemix => Some(MUSIC_ORIGIN),
         }
+    }
+
+    /// Origin string used when signing `SAPISIDHASH` for authenticated `/player` calls.
+    pub fn auth_origin(self) -> &'static str {
+        match self {
+            Self::WebRemix => MUSIC_ORIGIN,
+            Self::VisionOs | Self::Ios => YOUTUBE_ORIGIN,
+        }
+    }
+
+    /// Whether this client forwards signed-in YouTube Music cookies & `SAPISIDHASH`.
+    pub fn supports_auth(self) -> bool {
+        matches!(self, Self::Ios | Self::WebRemix)
     }
 
     /// Endpoint URL for `/player`.
     pub fn player_endpoint(self) -> &'static str {
         match self {
             Self::WebRemix => "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
-            Self::VisionOs | Self::Ios | Self::AndroidVr => {
+            Self::VisionOs | Self::Ios => {
                 "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
             }
         }
     }
 
     /// Builds the `/player` JSON request body WITHOUT `adPlaybackContext` (forbidden per spec).
-    pub fn build_player_body(self, video_id: &str, visitor_data: Option<&str>) -> Value {
+    pub fn build_player_body(
+        self,
+        video_id: &str,
+        visitor_data: Option<&str>,
+        auth: Option<&InnerTubeAuth>,
+    ) -> Value {
         let mut client = match self {
             Self::VisionOs => json!({
                 "clientName": self.client_name(),
@@ -126,17 +142,6 @@ impl PlayerClientKind {
                 "hl": "en",
                 "gl": "US"
             }),
-            Self::AndroidVr => json!({
-                "clientName": self.client_name(),
-                "clientVersion": self.client_version(),
-                "deviceMake": "Oculus",
-                "deviceModel": "Quest 3",
-                "osName": "Android",
-                "osVersion": "12L",
-                "androidSdkVersion": 32,
-                "hl": "en",
-                "gl": "US"
-            }),
             Self::WebRemix => json!({
                 "clientName": self.client_name(),
                 "clientVersion": self.client_version(),
@@ -151,13 +156,24 @@ impl PlayerClientKind {
             }
         }
 
+        let mut user = json!({ "lockedSafetyMode": false });
+        if self.supports_auth() {
+            if let Some(dsid) = auth.and_then(|a| a.data_sync_id.as_deref()) {
+                if !dsid.trim().is_empty() {
+                    if let Some(obj) = user.as_object_mut() {
+                        obj.insert("onBehalfOfUser".to_string(), json!(dsid));
+                    }
+                }
+            }
+        }
+
         let mut body = json!({
             "videoId": video_id,
             "contentCheckOk": true,
             "racyCheckOk": true,
             "context": {
                 "client": client,
-                "user": { "lockedSafetyMode": false },
+                "user": user,
                 "request": { "useSsl": true }
             }
         });
@@ -206,6 +222,34 @@ pub struct ResolvedInnerTubeStream {
     pub content_length: Option<u64>,
     pub client: PlayerClientKind,
     pub headers: HashMap<String, String>,
+}
+
+impl ResolvedInnerTubeStream {
+    /// Formats the `StatsForNerds` telemetry source label showing both actual format and InnerTube client
+    /// (e.g. `YouTube Music (Opus 48kHz · ANDROID_MUSIC)` or `YouTube Music (AAC 256kbps · IOS)`).
+    pub fn telemetry_source_label(&self) -> String {
+        let format_tag = if self.codec.eq_ignore_ascii_case("opus") {
+            let hz = self.sample_rate_hz.unwrap_or(48_000);
+            let khz = format!("{:.1}", hz as f32 / 1000.0);
+            let khz_clean = khz.trim_end_matches(".0");
+            format!("Opus {khz_clean}kHz")
+        } else if self.codec.eq_ignore_ascii_case("aac") {
+            if self.bitrate_kbps > 0 {
+                format!("AAC {}kbps", self.bitrate_kbps)
+            } else {
+                "AAC".to_string()
+            }
+        } else if self.bitrate_kbps > 0 {
+            format!("{} {}kbps", self.codec.to_uppercase(), self.bitrate_kbps)
+        } else {
+            self.codec.to_uppercase()
+        };
+
+        format!(
+            "YouTube Music ({format_tag} · {})",
+            self.client.client_name()
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -318,23 +362,45 @@ impl StreamResolver {
         st.lru_order.clear();
     }
 
-    /// Resolves and byte-probes a playable audio stream for `video_id`.
+    /// Clears cached URLs, client exclusions, and unplayable verdicts when login state changes.
+    pub fn on_session_changed(&self) {
+        let mut st = self.state.lock().expect("stream resolver mutex poisoned");
+        st.url_cache.clear();
+        st.lru_order.clear();
+        st.excluded_clients.clear();
+        st.unplayable.clear();
+    }
+
+    /// Resolves and byte-probes a playable audio stream for `video_id` (anonymous).
     pub async fn resolve(
         &self,
         video_id: &str,
         visitor_data: Option<&str>,
     ) -> CoreResult<ResolvedInnerTubeStream> {
-        self.resolve_with_preference(video_id, visitor_data, false)
+        self.resolve_with_auth(video_id, visitor_data, None).await
+    }
+
+    /// Resolves and byte-probes the highest-quality playable audio stream for `video_id`,
+    /// forwarding YouTube Music cookies & `SAPISIDHASH` when signed in.
+    pub async fn resolve_with_auth(
+        &self,
+        video_id: &str,
+        visitor_data: Option<&str>,
+        auth: Option<&InnerTubeAuth>,
+    ) -> CoreResult<ResolvedInnerTubeStream> {
+        self.resolve_with_preference(video_id, visitor_data, auth, false)
             .await
     }
 
-    /// Resolves a stream preferring MP4/AAC (`itag 141`/`140`) for native `symphonia` decoding.
+    /// Resolves the highest-quality Symphonia-playable audio stream (`itag 141` AAC 256 kbps,
+    /// `itag 774`/`251` Opus 48 kHz, or `itag 140` AAC 128 kbps fallback).
     pub async fn resolve_for_symphonia(
         &self,
         video_id: &str,
         visitor_data: Option<&str>,
+        auth: Option<&InnerTubeAuth>,
     ) -> CoreResult<ResolvedInnerTubeStream> {
-        self.resolve_with_preference(video_id, visitor_data, true)
+        self.resolve_with_preference(video_id, visitor_data, auth, false)
             .await
     }
 
@@ -342,6 +408,7 @@ impl StreamResolver {
         &self,
         video_id: &str,
         visitor_data: Option<&str>,
+        auth: Option<&InnerTubeAuth>,
         prefer_mp4_aac: bool,
     ) -> CoreResult<ResolvedInnerTubeStream> {
         let video_id = video_id.trim();
@@ -351,10 +418,12 @@ impl StreamResolver {
             ));
         }
 
-        let cache_key = if prefer_mp4_aac {
-            format!("{video_id}#mp4")
-        } else {
-            video_id.to_string()
+        let is_signed_in = auth.is_some_and(|a| !a.cookie.trim().is_empty());
+        let cache_key = match (prefer_mp4_aac, is_signed_in) {
+            (true, true) => format!("{video_id}#mp4#auth"),
+            (true, false) => format!("{video_id}#mp4"),
+            (false, true) => format!("{video_id}#auth"),
+            (false, false) => video_id.to_string(),
         };
 
         {
@@ -382,7 +451,7 @@ impl StreamResolver {
             }
 
             match self
-                .try_client(client, video_id, visitor_data, prefer_mp4_aac)
+                .try_client(client, video_id, visitor_data, auth, prefer_mp4_aac)
                 .await
             {
                 Ok(stream) => {
@@ -421,9 +490,10 @@ impl StreamResolver {
         client: PlayerClientKind,
         video_id: &str,
         visitor_data: Option<&str>,
+        auth: Option<&InnerTubeAuth>,
         prefer_mp4_aac: bool,
     ) -> Result<ResolvedInnerTubeStream, ClientAttemptError> {
-        let body = client.build_player_body(video_id, visitor_data);
+        let body = client.build_player_body(video_id, visitor_data, auth);
         let mut req = self
             .http
             .post(client.player_endpoint())
@@ -439,6 +509,25 @@ impl StreamResolver {
         }
         if let Some(vd) = visitor_data.filter(|s| !s.trim().is_empty()) {
             req = req.header("X-Goog-Visitor-Id", vd);
+        }
+        if client.supports_auth() {
+            if let Some(auth) = auth.filter(|a| !a.cookie.trim().is_empty()) {
+                req = req.header(COOKIE, &auth.cookie);
+                if let Some(sig) = compute_sapisid_hash(
+                    &auth.cookie,
+                    client.auth_origin(),
+                    Utc::now().timestamp(),
+                ) {
+                    req = req.header(AUTHORIZATION, sig);
+                }
+                req = req.header(
+                    "X-Goog-AuthUser",
+                    auth.auth_user.as_deref().unwrap_or("0"),
+                );
+                if let Some(page_id) = auth.page_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    req = req.header("X-Goog-PageId", page_id);
+                }
+            }
         }
 
         let resp = req
@@ -666,7 +755,11 @@ pub fn select_best_symphonia_audio_format(
 }
 
 /// Selects the highest-priority direct audio format from `streamingData.adaptiveFormats`.
-/// Priority: Opus 774 (Premium) -> Opus 251 -> AAC 140 -> highest bitrate direct `audio/*`.
+/// Priority:
+/// 1. `itag 141` (AAC 256 kbps — YouTube Music Premium)
+/// 2. `itag 774` / `itag 251` (Opus 48 kHz highest quality)
+/// 3. `itag 140` (AAC 128–130 kbps fallback)
+/// 4. Lower Opus/audio tiers sorted by highest bitrate
 pub fn select_best_audio_format(
     payload: &Value,
     video_id: &str,
@@ -687,32 +780,48 @@ pub fn select_best_audio_format(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if !mime_type.to_ascii_lowercase().starts_with("audio/") {
+        let lower_mime = mime_type.to_ascii_lowercase();
+        if !lower_mime.starts_with("audio/") {
             continue;
         }
 
         let itag = fmt.get("itag").and_then(Value::as_u64).unwrap_or(0) as u32;
         let bitrate_bps = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0) as u32;
         let bitrate_kbps = bitrate_bps / 1000;
-        let sample_rate_hz = fmt
+        let mut sample_rate_hz = fmt
             .get("audioSampleRate")
-            .and_then(|v| v.as_str().and_then(|s| s.parse::<u32>().ok()).or_else(|| v.as_u64().map(|n| n as u32)));
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .or_else(|| v.as_u64().map(|n| n as u32))
+            });
         let content_length = fmt
             .get("contentLength")
-            .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            });
 
-        let codec = if mime_type.contains("opus") || itag == 251 || itag == 774 {
+        let codec = if lower_mime.contains("opus") || matches!(itag, 774 | 251 | 250 | 249) {
+            if sample_rate_hz.is_none() {
+                sample_rate_hz = Some(48_000);
+            }
             "opus".to_string()
-        } else if mime_type.contains("mp4a") || itag == 140 {
+        } else if lower_mime.contains("mp4a")
+            || lower_mime.starts_with("audio/mp4")
+            || matches!(itag, 141 | 140 | 139)
+        {
             "aac".to_string()
         } else {
             "audio".to_string()
         };
 
         let rank = match itag {
-            774 => 100, // YouTube Premium Opus >= 256 kbps
-            251 => 90,  // Standard Opus ~160 kbps
-            140 => 70,  // AAC/MP4 ~128 kbps
+            141 => 100, // YouTube Music Premium AAC 256 kbps
+            774 => 95,  // YouTube Music Premium Opus 48 kHz (~256 kbps)
+            251 => 90,  // Standard Opus 48 kHz (~160 kbps)
+            140 => 70,  // AAC/MP4 ~128-130 kbps fallback
             250 => 60,  // Opus ~70 kbps
             249 => 50,  // Opus ~50 kbps
             _ => 40,
@@ -754,8 +863,22 @@ mod tests {
 
     #[test]
     fn test_player_body_never_contains_ad_playback_context() {
+        let auth = InnerTubeAuth {
+            cookie: "SAPISID=test_sapisid".to_string(),
+            data_sync_id: Some("sync123".to_string()),
+            page_id: None,
+            auth_user: Some("0".to_string()),
+        };
+        assert_eq!(
+            PlayerClientKind::FALLBACK_CHAIN,
+            [
+                PlayerClientKind::VisionOs,
+                PlayerClientKind::Ios,
+                PlayerClientKind::WebRemix,
+            ]
+        );
         for client in PlayerClientKind::FALLBACK_CHAIN {
-            let body = client.build_player_body("dQw4w9WgXcQ", Some("CgtTestVisitor"));
+            let body = client.build_player_body("dQw4w9WgXcQ", Some("CgtTestVisitor"), Some(&auth));
             let raw = serde_json::to_string(&body).unwrap();
             assert!(
                 !raw.contains("adPlaybackContext"),
@@ -764,19 +887,115 @@ mod tests {
             assert_eq!(body["videoId"], "dQw4w9WgXcQ");
             assert_eq!(body["contentCheckOk"], true);
             assert_eq!(body["racyCheckOk"], true);
+            if client.supports_auth() {
+                assert_eq!(body["context"]["user"]["onBehalfOfUser"], "sync123");
+            }
         }
     }
 
     #[test]
     fn test_probe_range_uses_1mib_boundary_for_large_streams() {
-        assert_eq!(compute_probe_range(Some(5_000_000)), "bytes=1048576-1064959");
+        assert_eq!(compute_probe_range(Some(5_000_000)), "bytes=1572864-1589247");
         assert_eq!(compute_probe_range(Some(500_000)), "bytes=0-16383");
         assert_eq!(compute_probe_range(None), "bytes=0-16383");
     }
 
     #[test]
-    fn test_select_best_audio_format_prefers_opus_251_over_aac_140() {
-        let payload = json!({
+    fn test_select_best_audio_format_priority_order_141_774_251_140() {
+        // 1. Premium AAC 256 kbps (itag 141) beats Opus 774/251 and AAC 140
+        let payload_with_141 = json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "url": "https://rr1.googlevideo.com/aac140",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 130000,
+                        "audioSampleRate": "44100",
+                        "contentLength": "3000000"
+                    },
+                    {
+                        "itag": 251,
+                        "url": "https://rr1.googlevideo.com/opus251",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000,
+                        "audioSampleRate": "48000",
+                        "contentLength": "3500000"
+                    },
+                    {
+                        "itag": 774,
+                        "url": "https://rr1.googlevideo.com/opus774",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 256000,
+                        "audioSampleRate": "48000",
+                        "contentLength": "5000000"
+                    },
+                    {
+                        "itag": 141,
+                        "url": "https://rr1.googlevideo.com/aac141",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 256000,
+                        "audioSampleRate": "44100",
+                        "contentLength": "5100000"
+                    }
+                ]
+            }
+        });
+        let selected_141 = select_best_audio_format(
+            &payload_with_141,
+            "vid123",
+            PlayerClientKind::Ios,
+        )
+        .unwrap();
+        assert_eq!(selected_141.itag, 141);
+        assert_eq!(selected_141.codec, "aac");
+        assert_eq!(selected_141.bitrate_kbps, 256);
+        assert_eq!(
+            selected_141.telemetry_source_label(),
+            "YouTube Music (AAC 256kbps · IOS)"
+        );
+
+        // 2. Without 141, Premium Opus 774 beats Opus 251 and AAC 140
+        let payload_with_774 = json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "url": "https://rr1.googlevideo.com/aac140",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 130000,
+                        "audioSampleRate": "44100"
+                    },
+                    {
+                        "itag": 251,
+                        "url": "https://rr1.googlevideo.com/opus251",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000,
+                        "audioSampleRate": "48000"
+                    },
+                    {
+                        "itag": 774,
+                        "url": "https://rr1.googlevideo.com/opus774",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 256000,
+                        "audioSampleRate": "48000"
+                    }
+                ]
+            }
+        });
+        let selected_774 =
+            select_best_audio_format(&payload_with_774, "vid123", PlayerClientKind::VisionOs)
+                .unwrap();
+        assert_eq!(selected_774.itag, 774);
+        assert_eq!(selected_774.codec, "opus");
+        assert_eq!(selected_774.sample_rate_hz, Some(48000));
+        assert_eq!(
+            selected_774.telemetry_source_label(),
+            "YouTube Music (Opus 48kHz · VISIONOS)"
+        );
+
+        // 3. Standard anonymous case: Opus 251 beats AAC 140
+        let payload_with_251 = json!({
             "streamingData": {
                 "adaptiveFormats": [
                     {
@@ -798,14 +1017,17 @@ mod tests {
                 ]
             }
         });
-
         let selected =
-            select_best_audio_format(&payload, "vid123", PlayerClientKind::VisionOs).unwrap();
+            select_best_audio_format(&payload_with_251, "vid123", PlayerClientKind::Ios).unwrap();
         assert_eq!(selected.itag, 251);
         assert_eq!(selected.codec, "opus");
         assert_eq!(selected.sample_rate_hz, Some(48000));
         assert_eq!(selected.content_length, Some(3_500_000));
         assert!(!selected.headers.contains_key("Origin"));
+        assert_eq!(
+            selected.telemetry_source_label(),
+            "YouTube Music (Opus 48kHz · IOS)"
+        );
     }
 
     #[test]

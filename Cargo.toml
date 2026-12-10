@@ -22,7 +22,8 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-symphonia = { version = "0.5", default-features = false, features = ["flac", "isomp4", "aac", "mp3", "ogg", "pcm"] }
+symphonia = { version = "0.5", default-features = false, features = ["flac", "isomp4", "mkv", "aac", "mp3", "ogg", "pcm"] }
+opuscule = "0.2"
 cpal = "0.15"
 ringbuf = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
@@ -33,3 +34,6 @@ hex = "0.4"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+
+[profile.dev.package.opuscule]
+opt-level = 3

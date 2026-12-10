@@ -424,7 +424,7 @@ pub struct AudioFormatInfo {
 }
 
 impl AudioFormatInfo {
-    /// Returns a human-readable quality badge label (e.g. `FLAC 24-bit/96kHz`).
+    /// Returns a human-readable quality badge label (e.g. `FLAC 24-bit/96kHz`, `Opus • 48 kHz`, `AAC 256kbps`).
     pub fn badge_label(&self) -> String {
         if self.is_lossless {
             match (self.bit_depth, self.sample_rate_hz) {
@@ -434,6 +434,14 @@ impl AudioFormatInfo {
                     format!("{} {}-bit/{}kHz", self.codec.to_uppercase(), bits, khz_clean)
                 }
                 _ => self.codec.to_uppercase(),
+            }
+        } else if self.codec.eq_ignore_ascii_case("opus") {
+            if let Some(hz) = self.sample_rate_hz {
+                let khz = format!("{:.1}", hz as f32 / 1000.0);
+                let khz_clean = khz.trim_end_matches(".0");
+                format!("Opus • {khz_clean} kHz")
+            } else {
+                "Opus".to_string()
             }
         } else if let Some(kbps) = self.bitrate_kbps {
             format!("{} {}kbps", self.codec.to_uppercase(), kbps)

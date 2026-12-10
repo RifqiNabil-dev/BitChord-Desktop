@@ -786,7 +786,7 @@ impl PlayerEngine {
 
     async fn resolved_source_to_spec(
         &self,
-        track: &Track,
+        _track: &Track,
         resolved: ResolvedSource,
     ) -> CoreResult<AudioSourceSpec> {
         match resolved {
@@ -815,31 +815,26 @@ impl PlayerEngine {
                 })
             }
             ResolvedSource::InnerTube(stream) => {
-                // If InnerTube returned WebM/Opus, resolve the MP4/AAC stream so Symphonia's
-                // built-in `isomp4` + `aac` pipeline decodes it natively without external libs.
-                let playable = if stream.mime_type.to_ascii_lowercase().starts_with("audio/mp4") {
-                    stream
-                } else {
-                    self.innertube
-                        .resolve_stream_for_playback(&track.video_id)
-                        .await
-                        .unwrap_or(stream)
-                };
-
-                let ext = if playable.mime_type.to_ascii_lowercase().contains("mp4") {
-                    Some("m4a".to_string())
-                } else if playable.mime_type.to_ascii_lowercase().contains("webm") {
+                // Both WebM/Opus 48 kHz (`mkv` + pure-Rust Opus decoder) and MP4/AAC
+                // (`isomp4` + `aac`) are decoded natively by `DecodedDeck`.
+                let lower_mime = stream.mime_type.to_ascii_lowercase();
+                let ext = if lower_mime.contains("webm") || stream.codec.eq_ignore_ascii_case("opus")
+                {
                     Some("webm".to_string())
+                } else if lower_mime.contains("mp4") || stream.codec.eq_ignore_ascii_case("aac") {
+                    Some("m4a".to_string())
                 } else {
                     None
                 };
 
+                let source_name = stream.telemetry_source_label();
+
                 Ok(AudioSourceSpec::Http {
-                    url: playable.url,
-                    headers: playable.headers,
-                    content_length: playable.content_length,
-                    source_name: format!("YouTube Music ({:?})", playable.client),
-                    claimed_bitrate_kbps: Some(playable.bitrate_kbps),
+                    url: stream.url,
+                    headers: stream.headers,
+                    content_length: stream.content_length,
+                    source_name,
+                    claimed_bitrate_kbps: Some(stream.bitrate_kbps),
                     hint_extension: ext,
                 })
             }

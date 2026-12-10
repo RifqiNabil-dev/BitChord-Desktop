@@ -1,5 +1,6 @@
 pub mod decoder;
 pub mod dsp;
+pub mod opus;
 pub mod output;
 pub mod source;
 

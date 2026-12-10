@@ -1,20 +1,29 @@
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
-    CodecParameters, CodecType, Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC,
-    CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_PCM_ALAW,
-    CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE,
-    CODEC_TYPE_PCM_MULAW, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE,
-    CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_U8,
-    CODEC_TYPE_VORBIS,
+    CodecParameters, CodecRegistry, CodecType, Decoder, DecoderOptions, CODEC_TYPE_AAC,
+    CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS,
+    CODEC_TYPE_PCM_ALAW, CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE,
+    CODEC_TYPE_PCM_F64LE, CODEC_TYPE_PCM_MULAW, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE,
+    CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE,
+    CODEC_TYPE_PCM_U8, CODEC_TYPE_VORBIS,
 };
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 
+use crate::audio::opus::{SymphoniaOpusDecoder, OPUS_SAMPLE_RATE_HZ};
 use crate::audio::source::{open_media_source, AudioSourceSpec};
+
+/// Builds a Symphonia `CodecRegistry` with all enabled built-in codecs plus our pure-Rust Opus decoder.
+pub fn build_codec_registry() -> CodecRegistry {
+    let mut registry = CodecRegistry::new();
+    symphonia::default::register_enabled_codecs(&mut registry);
+    registry.register_all::<SymphoniaOpusDecoder>();
+    registry
+}
 use crate::error::{CoreError, CoreResult};
 use crate::models::{AudioFormatInfo, Track};
 
@@ -38,7 +47,7 @@ pub fn classify_codec(codec: CodecType) -> (&'static str, bool) {
         | CODEC_TYPE_PCM_MULAW => ("PCM", true),
         CODEC_TYPE_AAC => ("AAC", false),
         CODEC_TYPE_MP3 => ("MP3", false),
-        CODEC_TYPE_OPUS => ("OPUS", false),
+        CODEC_TYPE_OPUS => ("Opus", false),
         CODEC_TYPE_VORBIS => ("VORBIS", false),
         _ => ("UNKNOWN", false),
     }
@@ -52,25 +61,37 @@ pub fn measure_audio_format(
     claimed_bitrate_kbps: Option<u32>,
 ) -> AudioFormatInfo {
     let (codec_name, is_lossless) = classify_codec(params.codec);
-    let sample_rate_hz = params.sample_rate;
-    let bit_depth = params
-        .bits_per_sample
-        .or(params.bits_per_coded_sample)
-        .and_then(|b| u8::try_from(b).ok())
-        .filter(|&b| b > 0);
+    let sample_rate_hz = if params.codec == CODEC_TYPE_OPUS {
+        Some(OPUS_SAMPLE_RATE_HZ)
+    } else {
+        params.sample_rate
+    };
+    let bit_depth = if is_lossless {
+        params
+            .bits_per_sample
+            .or(params.bits_per_coded_sample)
+            .and_then(|b| u8::try_from(b).ok())
+            .filter(|&b| b > 0)
+    } else {
+        None
+    };
     let channels = params
         .channels
         .map(|c| c.count() as u8)
         .filter(|&c| c > 0);
 
-    let bitrate_kbps = match (byte_len, params.n_frames, sample_rate_hz) {
-        (Some(bytes), Some(frames), Some(sr)) if frames > 0 && sr > 0 => {
-            let duration_secs = frames as f64 / sr as f64;
-            if duration_secs > 0.1 {
-                Some(((bytes as f64 * 8.0) / duration_secs / 1000.0).round() as u32)
-            } else {
-                claimed_bitrate_kbps
-            }
+    let duration_secs = match (params.n_frames, params.time_base, sample_rate_hz) {
+        (Some(frames), Some(tb), _) if frames > 0 => {
+            let t = tb.calc_time(frames);
+            Some(t.seconds as f64 + t.frac)
+        }
+        (Some(frames), None, Some(sr)) if frames > 0 && sr > 0 => Some(frames as f64 / sr as f64),
+        _ => None,
+    };
+
+    let bitrate_kbps = match (byte_len, duration_secs) {
+        (Some(bytes), Some(dur)) if dur > 0.1 => {
+            Some(((bytes as f64 * 8.0) / dur / 1000.0).round() as u32)
         }
         _ => claimed_bitrate_kbps,
     };
@@ -97,6 +118,7 @@ pub struct DecodedDeck {
     format_reader: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
+    time_base: Option<TimeBase>,
     source_sample_rate: u32,
     source_channels: usize,
     total_frames: Option<u64>,
@@ -146,21 +168,34 @@ impl DecodedDeck {
 
         let track_id = audio_track.id;
         let codec_params = audio_track.codec_params.clone();
-        let decoder = symphonia::default::get_codecs()
+        let decoder = build_codec_registry()
             .make(&codec_params, &DecoderOptions::default())
             .map_err(|e| {
                 CoreError::AudioDecode(format!("Failed to initialize audio decoder: {e}"))
             })?;
 
+        let resolved_params = decoder.codec_params().clone();
         let format_info = measure_audio_format(
-            &codec_params,
+            &resolved_params,
             spec.source_name(),
             byte_len,
             spec.claimed_bitrate_kbps(),
         );
-        let source_sample_rate = codec_params.sample_rate.unwrap_or(48_000);
-        let source_channels = codec_params.channels.map(|c| c.count()).unwrap_or(2).max(1);
-        let total_frames = codec_params.n_frames;
+        let time_base = resolved_params.time_base;
+        let source_sample_rate = resolved_params.sample_rate.unwrap_or(48_000);
+        let source_channels = resolved_params
+            .channels
+            .map(|c| c.count())
+            .unwrap_or(2)
+            .max(1);
+        let total_frames = match (resolved_params.n_frames, time_base) {
+            (Some(n), Some(tb)) if n > 0 && source_sample_rate > 0 => {
+                let t = tb.calc_time(n);
+                let secs = t.seconds as f64 + t.frac;
+                Some((secs * source_sample_rate as f64).round() as u64)
+            }
+            (n, _) => n,
+        };
 
         Ok(Self {
             track,
@@ -168,6 +203,7 @@ impl DecodedDeck {
             format_reader,
             decoder,
             track_id,
+            time_base,
             source_sample_rate,
             source_channels,
             total_frames,
@@ -217,12 +253,15 @@ impl DecodedDeck {
         self.pending_offset = 0;
         self.resample_frac_accum = 0.0;
         self.eof = false;
-        self.decoded_frames = seeked.actual_ts;
-        let actual_ms = if self.source_sample_rate > 0 {
+        let actual_ms = if let Some(tb) = self.time_base {
+            let t = tb.calc_time(seeked.actual_ts);
+            ((t.seconds as f64 + t.frac) * 1000.0).round() as u64
+        } else if self.source_sample_rate > 0 {
             (seeked.actual_ts * 1000) / self.source_sample_rate as u64
         } else {
             position_ms
         };
+        self.decoded_frames = (actual_ms * self.source_sample_rate as u64) / 1000;
         Ok(actual_ms)
     }
 
@@ -530,5 +569,161 @@ mod tests {
         let n = deck.read_adapted_samples(&mut pcm, 256, 48_000, 2).unwrap();
         assert!(n > 0);
         assert_eq!(n % 2, 0);
+    }
+
+    fn ebml_vint_size(len: usize) -> Vec<u8> {
+        if len < 0x7F {
+            vec![(len as u8) | 0x80]
+        } else if len < 0x3FFF {
+            vec![((len >> 8) as u8) | 0x40, (len & 0xFF) as u8]
+        } else {
+            panic!("test helper only supports elements < 16383 bytes");
+        }
+    }
+
+    fn ebml_elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(id.len() + 2 + payload.len());
+        out.extend_from_slice(id);
+        out.extend_from_slice(&ebml_vint_size(payload.len()));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Real 20 ms CELT fullband stereo Opus packet (TOC 0xFC, 208 bytes) encoded by ffmpeg/libopus.
+    #[rustfmt::skip]
+    const REAL_LIBOPUS_CELT_FB_STEREO_PACKET: &[u8] = &[
+        0xfc, 0xb0, 0x1f, 0xc9, 0xaa, 0x9e, 0xf0, 0xb8, 0xa4, 0x94, 0xd9, 0xa1,
+        0xd8, 0x75, 0xa1, 0x9e, 0x2d, 0xb4, 0x71, 0x72, 0x76, 0xdd, 0xdb, 0x3e,
+        0xd6, 0x6d, 0x65, 0x19, 0x38, 0xd1, 0x8f, 0xab, 0xa9, 0x37, 0x04, 0xe7,
+        0x52, 0x3e, 0x75, 0xcf, 0xca, 0x8f, 0x97, 0x7f, 0x4b, 0xb4, 0xa7, 0xd4,
+        0xcc, 0x8b, 0xe9, 0x02, 0xc4, 0xea, 0x29, 0xbf, 0x35, 0x24, 0x1a, 0x3f,
+        0x76, 0xac, 0xb2, 0xc9, 0x57, 0xa3, 0x57, 0x6c, 0xf7, 0x12, 0x61, 0xf2,
+        0x3e, 0x75, 0xa8, 0x74, 0xb3, 0x9a, 0x60, 0x83, 0x22, 0x49, 0xe0, 0x45,
+        0x2c, 0x0f, 0x4b, 0xe1, 0xc4, 0xdc, 0xfd, 0x2f, 0x6e, 0x26, 0xfa, 0x1c,
+        0x00, 0x4e, 0xca, 0x2d, 0xfc, 0x54, 0x88, 0x4f, 0xf0, 0x77, 0xe7, 0xac,
+        0x5f, 0xb7, 0xa4, 0x67, 0x94, 0x34, 0xb6, 0xa6, 0x6c, 0x99, 0x68, 0xa6,
+        0xd0, 0x94, 0x19, 0x5a, 0xa1, 0xc4, 0xab, 0x9f, 0x02, 0xcf, 0x1c, 0xf7,
+        0x1e, 0x67, 0x96, 0x4e, 0x43, 0x1b, 0x14, 0x11, 0xb7, 0x17, 0xbd, 0x9a,
+        0x77, 0x19, 0x8f, 0x17, 0x26, 0x37, 0x68, 0xe8, 0xe3, 0xd2, 0xf7, 0x3d,
+        0x59, 0xda, 0x31, 0xc2, 0x96, 0x10, 0x5d, 0xeb, 0x55, 0xe5, 0x1c, 0x45,
+        0xf9, 0x85, 0xa8, 0x49, 0x1a, 0xe2, 0x41, 0x31, 0xab, 0x20, 0x3e, 0x18,
+        0xfd, 0x34, 0x00, 0x81, 0x91, 0xa5, 0x27, 0xaf, 0xf8, 0x07, 0x54, 0xbc,
+        0x9d, 0xc0, 0x17, 0x66, 0x6f, 0x78, 0x43, 0xee,
+    ];
+
+    /// Builds a valid WebM/Matroska container containing 25 real 20 ms stereo 48 kHz libopus packets
+    /// (500 ms total duration, ~83 kbps).
+    fn build_test_webm_opus_48khz() -> Vec<u8> {
+        let frame_count = 25usize; // 25 * 20 ms = 500 ms
+
+        // EBML Header (0x1A45DFA3)
+        let mut ebml_body = Vec::new();
+        ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0x86], &[1])); // EBMLVersion = 1
+        ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0xF7], &[1])); // EBMLReadVersion = 1
+        ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0xF2], &[4])); // EBMLMaxIDLength = 4
+        ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0xF3], &[8])); // EBMLMaxSizeLength = 8
+        ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0x82], b"webm")); // DocType = "webm"
+        ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0x87], &[4])); // DocTypeVersion = 4
+        ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0x85], &[2])); // DocTypeReadVersion = 2
+        let ebml_header = ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body);
+
+        // Segment Info (0x1549A966): TimestampScale = 1_000_000 ns (1 ms), Duration = 500.0 ms
+        let mut info_body = Vec::new();
+        info_body.extend_from_slice(&ebml_elem(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()));
+        info_body.extend_from_slice(&ebml_elem(&[0x44, 0x89], &500.0f32.to_be_bytes()));
+        let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info_body);
+
+        // OpusHead (19 bytes): version=1, channels=2, pre_skip=0, input_sr=48000, gain=0, mapping=0
+        let mut opus_head = Vec::with_capacity(19);
+        opus_head.extend_from_slice(b"OpusHead");
+        opus_head.push(1); // version
+        opus_head.push(2); // stereo
+        opus_head.extend_from_slice(&0u16.to_le_bytes()); // pre-skip
+        opus_head.extend_from_slice(&48_000u32.to_le_bytes()); // original sample rate
+        opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+        opus_head.push(0); // channel mapping family
+
+        // Audio settings (0xE1): SamplingFrequency = 48000.0, Channels = 2
+        let mut audio_body = Vec::new();
+        audio_body.extend_from_slice(&ebml_elem(&[0xB5], &48_000.0f32.to_be_bytes()));
+        audio_body.extend_from_slice(&ebml_elem(&[0x9F], &[2]));
+        let audio = ebml_elem(&[0xE1], &audio_body);
+
+        // TrackEntry (0xAE)
+        let mut track_body = Vec::new();
+        track_body.extend_from_slice(&ebml_elem(&[0xD7], &[1])); // TrackNumber = 1
+        track_body.extend_from_slice(&ebml_elem(&[0x73, 0xC5], &[1])); // TrackUID = 1
+        track_body.extend_from_slice(&ebml_elem(&[0x83], &[2])); // TrackType = 2 (Audio)
+        track_body.extend_from_slice(&ebml_elem(&[0x86], b"A_OPUS")); // CodecID
+        track_body.extend_from_slice(&ebml_elem(&[0x63, 0xA2], &opus_head)); // CodecPrivate
+        track_body.extend_from_slice(&audio);
+        let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &ebml_elem(&[0xAE], &track_body));
+
+        // Cluster (0x1F43B675) with Timestamp = 0 and SimpleBlocks (0xA3)
+        let mut cluster_body = Vec::new();
+        cluster_body.extend_from_slice(&ebml_elem(&[0xE7], &[0])); // Timestamp = 0
+        for idx in 0..frame_count {
+            let rel_ts = (idx * 20) as i16;
+            let mut sb = Vec::with_capacity(4 + REAL_LIBOPUS_CELT_FB_STEREO_PACKET.len());
+            sb.push(0x81);
+            sb.extend_from_slice(&rel_ts.to_be_bytes());
+            sb.push(0x80);
+            sb.extend_from_slice(REAL_LIBOPUS_CELT_FB_STEREO_PACKET);
+            cluster_body.extend_from_slice(&ebml_elem(&[0xA3], &sb));
+        }
+        let cluster = ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&info);
+        seg_body.extend_from_slice(&tracks);
+        seg_body.extend_from_slice(&cluster);
+        let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg_body);
+
+        let mut webm = Vec::with_capacity(ebml_header.len() + segment.len());
+        webm.extend_from_slice(&ebml_header);
+        webm.extend_from_slice(&segment);
+        webm
+    }
+
+    #[test]
+    fn test_symphonia_demuxes_webm_and_decodes_opus_48khz() {
+        let webm = build_test_webm_opus_48khz();
+        let spec = AudioSourceSpec::Memory {
+            bytes: webm,
+            source_name: "YouTube Music (Opus 48kHz · IOS)".to_string(),
+            hint_extension: Some("webm".to_string()),
+        };
+
+        let mut deck = DecodedDeck::open(&spec, dummy_track("opus1"), None).unwrap();
+        assert_eq!(deck.format_info.codec, "Opus");
+        assert_eq!(deck.format_info.sample_rate_hz, Some(48_000));
+        assert_eq!(deck.format_info.bit_depth, None);
+        assert_eq!(deck.format_info.channels, Some(2));
+        assert!(!deck.format_info.is_lossless);
+        assert!(!deck.format_info.is_hi_res);
+        assert_eq!(deck.format_info.badge_label(), "Opus • 48 kHz");
+        assert_eq!(deck.duration_ms(), Some(500));
+
+        // Verify bitrate uses MKV time_base (not raw n_frames / 48000 which inflated by 48x)
+        let kbps = deck.format_info.bitrate_kbps.expect("measured bitrate");
+        assert!(
+            (60..=260).contains(&kbps),
+            "expected realistic Opus bitrate in 60..=260 kbps, got {kbps} kbps"
+        );
+
+        let mut pcm = Vec::new();
+        let mut all_pcm = Vec::new();
+        loop {
+            let n = deck.read_adapted_samples(&mut pcm, 1024, 48_000, 2).unwrap();
+            if n == 0 {
+                break;
+            }
+            all_pcm.extend_from_slice(&pcm);
+        }
+        assert_eq!(all_pcm.len(), 25 * 960 * 2);
+
+        let max_abs = all_pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(all_pcm.iter().all(|s| s.is_finite()));
+        assert!(max_abs > 0.01 && max_abs <= 1.0, "unexpected Opus PCM peak: {max_abs}");
     }
 }

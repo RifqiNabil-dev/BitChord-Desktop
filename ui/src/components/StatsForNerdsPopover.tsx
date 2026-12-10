@@ -250,7 +250,7 @@ export function StatsForNerdsPopover() {
                       <span>YouTube Music</span>
                     </span>
                     <span className="mt-0.5 text-[10.5px] text-[var(--systemSecondary)]">
-                      AAC · Versi asli
+                      Opus / AAC · Versi asli
                     </span>
                   </button>
 

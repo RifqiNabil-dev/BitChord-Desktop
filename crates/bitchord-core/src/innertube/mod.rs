@@ -180,6 +180,7 @@ impl InnerTubeClient {
 
     pub fn set_auth(&self, auth: Option<InnerTubeAuth>) {
         *self.auth.write().expect("auth lock poisoned") = auth;
+        self.stream_resolver.on_session_changed();
     }
 
     pub fn has_auth(&self) -> bool {
@@ -631,20 +632,26 @@ impl InnerTubeClient {
         Ok(resolved.url)
     }
 
-    /// Resolves and byte-probes a playable audio stream with full telemetry and headers.
+    /// Resolves and byte-probes a playable audio stream with full telemetry and headers,
+    /// including signed-in cookies & `SAPISIDHASH` when authenticated.
     pub async fn resolve_stream_detailed(&self, video_id: &str) -> CoreResult<ResolvedInnerTubeStream> {
         let vd = self.visitor_data();
-        self.stream_resolver.resolve(video_id, vd.as_deref()).await
+        let auth = self.auth.read().expect("auth lock poisoned").clone();
+        self.stream_resolver
+            .resolve_with_auth(video_id, vd.as_deref(), auth.as_ref())
+            .await
     }
 
-    /// Resolves a Symphonia-compatible (MP4/AAC) audio stream for direct WASAPI playback.
+    /// Resolves the highest-quality Symphonia-playable audio stream (AAC 256 kbps, Opus 48 kHz,
+    /// or AAC 128 kbps fallback) for direct WASAPI playback.
     pub async fn resolve_stream_for_playback(
         &self,
         video_id: &str,
     ) -> CoreResult<ResolvedInnerTubeStream> {
         let vd = self.visitor_data();
+        let auth = self.auth.read().expect("auth lock poisoned").clone();
         self.stream_resolver
-            .resolve_for_symphonia(video_id, vd.as_deref())
+            .resolve_for_symphonia(video_id, vd.as_deref(), auth.as_ref())
             .await
     }
 }
