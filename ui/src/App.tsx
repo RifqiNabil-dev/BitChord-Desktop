@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AlertCircle, X } from 'lucide-react';
 import { AddonManagerModal } from '@/components/AddonManagerModal';
@@ -99,14 +100,42 @@ export function App() {
     return () => mq.removeEventListener('change', handler);
   }, [theme]);
 
-  // Hydrate state + ensure window is visible/focused + subscribe to all Tauri EngineEvent channels
+  // Reveal the native window once React has mounted.
+  // Calls the Rust `reveal_main_window` command directly so maximize/show/DWM dark styling run atomically.
   useEffect(() => {
-    if (isTauriRuntime()) {
-      const win = getCurrentWindow();
-      win.show().catch(() => {});
-      win.setFocus().catch(() => {});
-    }
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
 
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      void (async () => {
+        try {
+          await invoke('reveal_main_window');
+          return;
+        } catch (err) {
+          console.warn('[BitChord] reveal_main_window IPC failed, falling back to window API:', err);
+        }
+        const win = getCurrentWindow();
+        try {
+          if (!(await win.isMaximized())) {
+            await win.maximize();
+          }
+          await win.show();
+          await win.setFocus();
+        } catch (err) {
+          console.warn('[BitChord] fallback window reveal failed:', err);
+        }
+      })();
+    }, 32);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  // Hydrate state + subscribe to all Tauri EngineEvent channels
+  useEffect(() => {
     const store = usePlayerStore.getState();
     store.hydrate();
 

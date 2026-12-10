@@ -242,90 +242,159 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn win32_show_and_diagnose(hwnd_raw: isize, maximize: bool) {
+fn dark_background_brush() -> isize {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+
+    static BRUSH: OnceLock<isize> = OnceLock::new();
+    *BRUSH.get_or_init(|| unsafe { CreateSolidBrush(COLORREF(0x001F_1F1F)).0 as isize })
+}
+
+#[cfg(target_os = "windows")]
+fn configure_win32_dark_mode(hwnd_raw: isize) {
     use core::ffi::c_void;
-    use windows::Win32::Foundation::{HANDLE, HWND, RECT};
-    use windows::Win32::System::StationsAndDesktops::{
-        GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+    use windows::Win32::Foundation::{BOOL, HWND};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
     };
-    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::GCLP_HBRBACKGROUND;
+
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+
+        // Replace the Win32 window class background brush so native backing areas never paint white.
+        let brush = dark_background_brush();
+        if brush != 0 {
+            #[cfg(target_pointer_width = "64")]
+            {
+                use windows::Win32::UI::WindowsAndMessaging::SetClassLongPtrW;
+                SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush);
+            }
+            #[cfg(target_pointer_width = "32")]
+            {
+                use windows::Win32::UI::WindowsAndMessaging::SetClassLongW;
+                SetClassLongW(hwnd, GCLP_HBRBACKGROUND, brush as i32);
+            }
+        }
+
+        let dark_mode = BOOL(1);
+        if let Err(err) = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode as *const BOOL as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        ) {
+            tracing::debug!(%err, "DWMWA_USE_IMMERSIVE_DARK_MODE attribute not applied");
+        }
+
+        // Disable the Windows 11 DWM border around frameless windows so no white outline appears.
+        let border_none: u32 = DWMWA_COLOR_NONE;
+        if let Err(err) = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_none as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        ) {
+            tracing::debug!(%err, "DWMWA_BORDER_COLOR attribute not applied");
+        }
+
+        // Match the non-client caption color to dark --pageBG (#1f1f1f in COLORREF BGR).
+        let caption_dark: u32 = 0x001F_1F1F;
+        if let Err(err) = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption_dark as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        ) {
+            tracing::debug!(%err, "DWMWA_CAPTION_COLOR attribute not applied");
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn log_win32_window_geometry(hwnd_raw: isize, source: &'static str, is_maximized: bool) {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetWindowLongW, GetWindowRect, IsWindowVisible, SetForegroundWindow,
-        ShowWindow, GWL_EXSTYLE, GWL_STYLE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
+        GetClientRect, GetWindowLongW, GetWindowRect, GWL_EXSTYLE, GWL_STYLE,
     };
 
     unsafe {
-        let mut desktop_name = String::from("<unknown>");
-        if let Ok(desk) = GetThreadDesktop(GetCurrentThreadId()) {
-            let mut buf = [0u16; 256];
-            let mut needed = 0u32;
-            if GetUserObjectInformationW(
-                HANDLE(desk.0),
-                UOI_NAME,
-                Some(buf.as_mut_ptr() as *mut c_void),
-                (buf.len() * 2) as u32,
-                Some(&mut needed),
-            )
-            .is_ok()
-            {
-                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                desktop_name = String::from_utf16_lossy(&buf[..len]);
-            }
-        }
-
-        let mut winsta_name = String::from("<unknown>");
-        if let Ok(winsta) = GetProcessWindowStation() {
-            let mut buf = [0u16; 256];
-            let mut needed = 0u32;
-            if GetUserObjectInformationW(
-                HANDLE(winsta.0),
-                UOI_NAME,
-                Some(buf.as_mut_ptr() as *mut c_void),
-                (buf.len() * 2) as u32,
-                Some(&mut needed),
-            )
-            .is_ok()
-            {
-                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                winsta_name = String::from_utf16_lossy(&buf[..len]);
-            }
-        }
-
         let hwnd = HWND(hwnd_raw as *mut c_void);
-        if maximize {
-            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-        } else {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        }
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-
-        let visible = IsWindowVisible(hwnd).as_bool();
-        let mut rect = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut rect);
+        let mut win_rect = RECT::default();
+        let mut client_rect = RECT::default();
+        let mut dwm_rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut win_rect);
+        let _ = GetClientRect(hwnd, &mut client_rect);
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut dwm_rect as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        );
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(mon, &mut mi);
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
 
         tracing::info!(
-            winsta = %winsta_name,
-            desktop = %desktop_name,
-            hwnd = format_args!("0x{:X}", hwnd_raw),
-            visible,
-            rect = format_args!("({},{},{},{})", rect.left, rect.top, rect.right, rect.bottom),
+            source,
+            is_maximized,
+            win_rect = format_args!(
+                "({},{},{},{})",
+                win_rect.left, win_rect.top, win_rect.right, win_rect.bottom
+            ),
+            client_rect = format_args!("{}x{}", client_rect.right, client_rect.bottom),
+            dwm_rect = format_args!(
+                "({},{},{},{})",
+                dwm_rect.left, dwm_rect.top, dwm_rect.right, dwm_rect.bottom
+            ),
+            work_area = format_args!(
+                "({},{},{},{})",
+                mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom
+            ),
             style = format_args!("0x{:08X}", style),
             ex_style = format_args!("0x{:08X}", ex_style),
-            "Win32 main window state verified"
+            "Main window revealed"
         );
-
-        if !desktop_name.eq_ignore_ascii_case("Default") {
-            tracing::warn!(
-                winsta = %winsta_name,
-                desktop = %desktop_name,
-                "Process is running on an isolated Windows desktop (not WinSta0\\Default); launch from a normal Windows Terminal / Explorer session so the window, taskbar, and tray icon appear on your interactive desktop"
-            );
-        }
     }
+}
+
+pub(crate) fn reveal_main_window_impl(win: &tauri::WebviewWindow, source: &'static str) {
+    if win.is_visible().unwrap_or(false) {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = win.hwnd() {
+        configure_win32_dark_mode(hwnd.0 as isize);
+    }
+
+    if !win.is_maximized().unwrap_or(false) {
+        let _ = win.maximize();
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
+
+    let is_maximized = win.is_maximized().unwrap_or(false);
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = win.hwnd() {
+        let hwnd_raw = hwnd.0 as isize;
+        configure_win32_dark_mode(hwnd_raw);
+        log_win32_window_geometry(hwnd_raw, source, is_maximized);
+    }
+    #[cfg(not(target_os = "windows"))]
+    tracing::info!(source, is_maximized, "Main window revealed");
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -357,38 +426,19 @@ pub fn run() {
 
             for (label, window) in windows {
                 let is_main = label == "main";
-                tracing::info!(%label, "Showing and focusing webview window");
-                let _ = window.set_decorations(false);
+                tracing::info!(%label, "Configuring hidden webview window before first paint");
                 if is_main {
                     if let Err(err) = window.set_zoom(saved_zoom_percent as f64 / 100.0) {
                         tracing::warn!(%err, saved_zoom_percent, "Failed to restore saved WebView2 zoom");
                     }
                 }
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = window_vibrancy::apply_mica(&window, Some(true));
-                }
                 let _ = window.set_skip_taskbar(false);
-                if !is_main {
-                    let _ = window.center();
-                }
-                if window.is_minimized().unwrap_or(false) {
-                    let _ = window.unminimize();
-                }
-                let _ = window.show();
-                if is_main {
-                    let _ = window.maximize();
-                }
-                let _ = window.set_focus();
 
                 #[cfg(target_os = "windows")]
                 match window.hwnd() {
                     Ok(hwnd) => {
                         let hwnd_raw = hwnd.0 as isize;
-                        win32_show_and_diagnose(hwnd_raw, is_main);
-                        if is_main {
-                            let _ = window.maximize();
-                        }
+                        configure_win32_dark_mode(hwnd_raw);
                         if smtc_controller.is_none() {
                             match smtc::SmtcController::attach(hwnd_raw, Arc::clone(&engine)) {
                                 Ok(ctrl) => smtc_controller = Some(Arc::new(ctrl)),
@@ -399,6 +449,20 @@ pub fn run() {
                     Err(err) => tracing::warn!(%err, "Failed to read window HWND"),
                 }
             }
+
+            // Safety fallback: reveal the main window if the frontend fails to invoke reveal_main_window.
+            let app_handle_fallback = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(3000)).await;
+                if let Some(win) = app_handle_fallback.get_webview_window("main") {
+                    if !win.is_visible().unwrap_or(false) {
+                        tracing::warn!(
+                            "Main window still hidden after 3000ms; showing via Rust fallback"
+                        );
+                        reveal_main_window_impl(&win, "rust-fallback");
+                    }
+                }
+            });
 
             #[cfg(target_os = "windows")]
             spawn_event_bridge(app.handle().clone(), Arc::clone(&engine), smtc_controller);
@@ -422,6 +486,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
+            commands::reveal_main_window,
             commands::open_youtube_login,
             commands::get_youtube_auth_status,
             commands::list_youtube_accounts,

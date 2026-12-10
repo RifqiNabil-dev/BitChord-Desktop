@@ -1211,3 +1211,10 @@ pub fn update_lyrics_sources_config(
         .update_lyrics_sources_config(config)
         .map_err(Into::into)
 }
+
+#[tauri::command]
+pub fn reveal_main_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        crate::reveal_main_window_impl(&win, "frontend");
+    }
+}

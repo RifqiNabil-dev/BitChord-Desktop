@@ -20,8 +20,9 @@
         "minHeight": 600,
         "decorations": false,
         "transparent": false,
-        "visible": true,
-        "maximized": true,
+        "visible": false,
+        "backgroundColor": "#1f1f1f",
+        "maximized": false,
         "skipTaskbar": false,
         "center": true
       }

@@ -7,11 +7,33 @@
     <meta name="color-scheme" content="dark light" />
     <link rel="icon" type="image/png" href="/favicon.png" />
     <title>BitChord</title>
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('bitchord-theme');
+          var theme =
+            saved === 'light' || saved === 'dark'
+              ? saved
+              : saved === 'system'
+                ? window.matchMedia('(prefers-color-scheme: dark)').matches
+                  ? 'dark'
+                  : 'light'
+                : 'dark';
+          document.documentElement.setAttribute('data-theme', theme);
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      html, body, #root { background-color: #1f1f1f; margin: 0; height: 100%; overflow: hidden; }
+      html[data-theme='light'], html[data-theme='light'] body, html[data-theme='light'] #root { background-color: #ffffff; }
+    </style>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..800;1,9..40,400..700&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
   </head>
   <body>
