@@ -171,6 +171,46 @@ export interface PlayVideoIdResponse {
   audioFormat: AudioFormatInfo;
 }
 
+export interface AudioOutputDevice {
+  name: string;
+  isDefault: boolean;
+  sampleRateHz: number | null;
+  channels: number | null;
+}
+
+export type EqPreset = 'flat' | 'bassBoost' | 'vocal' | 'treble' | 'custom';
+
+export const EQ_BAND_LABELS = ['60Hz', '150Hz', '400Hz', '1kHz', '2.4kHz', '6kHz', '15kHz'] as const;
+
+export const EQ_PRESET_GAINS: Record<Exclude<EqPreset, 'custom'>, number[]> = {
+  flat: [0, 0, 0, 0, 0, 0, 0],
+  bassBoost: [6, 4.5, 2, 0, -0.5, 0.5, 1],
+  vocal: [-2, -1, 2, 4, 3.5, 1.5, -1],
+  treble: [-1, -0.5, 0, 1, 3, 5, 6],
+};
+
+export interface DspSettings {
+  crossfadeSeconds: number;
+  loudnessNormalizationEnabled: boolean;
+  skipSilenceEnabled: boolean;
+  balance: number;
+  eqEnabled: boolean;
+  eqPreset: EqPreset;
+  eqBandsDb: number[];
+  outputDeviceName: string | null;
+}
+
+export const DEFAULT_DSP_SETTINGS: DspSettings = {
+  crossfadeSeconds: 0,
+  loudnessNormalizationEnabled: false,
+  skipSilenceEnabled: false,
+  balance: 0,
+  eqEnabled: false,
+  eqPreset: 'flat',
+  eqBandsDb: [0, 0, 0, 0, 0, 0, 0],
+  outputDeviceName: null,
+};
+
 export const DEFAULT_DISCORD_CLIENT_ID = '1543679166967193620';
 
 export interface DiscordRpcSettings {
@@ -904,6 +944,51 @@ export async function importBackupData(jsonStr: string): Promise<BackupImportSum
     };
   }
   return invoke<BackupImportSummary>('import_backup_data', { jsonStr });
+}
+
+let browserPreviewDspSettings: DspSettings = { ...DEFAULT_DSP_SETTINGS };
+
+export async function listAudioOutputDevices(): Promise<AudioOutputDevice[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        name: 'Speakers (Realtek High Definition Audio)',
+        isDefault: true,
+        sampleRateHz: 48000,
+        channels: 2,
+      },
+    ];
+  }
+  return invoke<AudioOutputDevice[]>('list_audio_output_devices');
+}
+
+export async function setAudioOutputDevice(deviceName: string | null): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    browserPreviewDspSettings = {
+      ...browserPreviewDspSettings,
+      outputDeviceName: deviceName,
+    };
+    return deviceName;
+  }
+  return invoke<string | null>('set_audio_output_device', { deviceName });
+}
+
+export async function getDspSettings(): Promise<DspSettings> {
+  if (!isTauriRuntime()) {
+    return { ...browserPreviewDspSettings, eqBandsDb: [...browserPreviewDspSettings.eqBandsDb] };
+  }
+  return invoke<DspSettings>('get_dsp_settings');
+}
+
+export async function updateDspSettings(settings: DspSettings): Promise<DspSettings> {
+  if (!isTauriRuntime()) {
+    browserPreviewDspSettings = {
+      ...settings,
+      eqBandsDb: [...settings.eqBandsDb],
+    };
+    return { ...browserPreviewDspSettings, eqBandsDb: [...browserPreviewDspSettings.eqBandsDb] };
+  }
+  return invoke<DspSettings>('update_dsp_settings', { settings });
 }
 
 /* ── Tauri Event Listeners ────────────────────────────────────────────────── */

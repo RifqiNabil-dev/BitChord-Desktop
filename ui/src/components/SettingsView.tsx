@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AudioLines,
   Check,
   ChevronDown,
   Database,
@@ -11,35 +12,54 @@ import {
   Monitor,
   Moon,
   Puzzle,
+  RefreshCw,
   RotateCcw,
   Sliders,
   Sparkles,
+  Speaker,
   Sun,
   Upload,
   User,
   UserPlus,
+  Volume2,
 } from 'lucide-react';
 import {
   useAddonResolutionModeQuery,
   useAppInfoQuery,
+  useAudioOutputDevicesQuery,
   useDiscordRpcSettingsQuery,
   useDiscordRpcStatusQuery,
+  useDspSettingsQuery,
   useExportBackupMutation,
   useImportBackupMutation,
   useReplayStatsQuery,
   useSetAddonResolutionModeMutation,
+  useSetAudioOutputDeviceMutation,
   useUpdateDiscordRpcSettingsMutation,
+  useUpdateDspSettingsMutation,
   useYouTubeAccountsQuery,
   useYouTubeAuthMutations,
   useYouTubeAuthQuery,
 } from '@/hooks/useMusicQueries';
 import {
   DEFAULT_DISCORD_CLIENT_ID,
+  DEFAULT_DSP_SETTINGS,
+  EQ_BAND_LABELS,
+  EQ_PRESET_GAINS,
   extractErrorMessage,
   type AddonResolutionMode,
   type DiscordRpcSettings,
+  type DspSettings,
+  type EqPreset,
 } from '@/lib/tauri';
 import { usePlayerStore, type ThemeMode } from '@/stores/usePlayerStore';
+
+const EQ_PRESET_OPTIONS: Array<{ id: Exclude<EqPreset, 'custom'>; label: string }> = [
+  { id: 'flat', label: 'Flat' },
+  { id: 'bassBoost', label: 'Bass Boost' },
+  { id: 'vocal', label: 'Vocal' },
+  { id: 'treble', label: 'Treble' },
+];
 
 const THEME_OPTIONS: Array<{ id: ThemeMode; label: string; icon: typeof Moon }> = [
   { id: 'dark', label: 'Dark', icon: Moon },
@@ -85,6 +105,14 @@ export function SettingsView() {
   const { data: discordSettings } = useDiscordRpcSettingsQuery();
   const { data: discordStatus = 'disconnected' } = useDiscordRpcStatusQuery();
   const updateDiscordMutation = useUpdateDiscordRpcSettingsMutation();
+  const {
+    data: outputDevices = [],
+    isFetching: isRefreshingDevices,
+    refetch: refetchOutputDevices,
+  } = useAudioOutputDevicesQuery();
+  const setOutputDeviceMutation = useSetAudioOutputDeviceMutation();
+  const { data: dspSettings } = useDspSettingsQuery();
+  const updateDspMutation = useUpdateDspSettingsMutation();
   const currentYear = new Date().getFullYear();
   const { data: replayStats } = useReplayStatsQuery(currentYear, true);
   const exportBackupMutation = useExportBackupMutation();
@@ -102,6 +130,68 @@ export function SettingsView() {
     showLosslessBadge: true,
     clearOnPause: false,
     clientId: null,
+  };
+
+  const effectiveDspSettings: DspSettings = dspSettings ?? {
+    ...DEFAULT_DSP_SETTINGS,
+    crossfadeSeconds,
+  };
+
+  const [dspDraft, setDspDraft] = useState<DspSettings>(effectiveDspSettings);
+
+  useEffect(() => {
+    if (dspSettings) {
+      setDspDraft(dspSettings);
+    }
+  }, [dspSettings]);
+
+  const commitDspSettings = (next: DspSettings) => {
+    setDspDraft(next);
+    updateDspMutation.mutate(next);
+  };
+
+  const patchDspSettings = (patch: Partial<DspSettings>) => {
+    commitDspSettings({
+      ...dspDraft,
+      ...patch,
+    });
+  };
+
+  const handleSelectEqPreset = (preset: Exclude<EqPreset, 'custom'>) => {
+    const gains = [...EQ_PRESET_GAINS[preset]];
+    commitDspSettings({
+      ...dspDraft,
+      eqEnabled: preset === 'flat' ? dspDraft.eqEnabled : true,
+      eqPreset: preset,
+      eqBandsDb: gains,
+    });
+  };
+
+  const handleBandChange = (index: number, gainDb: number) => {
+    const nextBands = [...(dspDraft.eqBandsDb.length === 7 ? dspDraft.eqBandsDb : DEFAULT_DSP_SETTINGS.eqBandsDb)];
+    nextBands[index] = gainDb;
+    const isAllFlat = nextBands.every((g) => Math.abs(g) < 0.01);
+    commitDspSettings({
+      ...dspDraft,
+      eqEnabled: true,
+      eqPreset: isAllFlat ? 'flat' : 'custom',
+      eqBandsDb: nextBands,
+    });
+  };
+
+  const activeCrossfade = dspSettings ? dspDraft.crossfadeSeconds : crossfadeSeconds;
+  const hasActiveEq = dspDraft.eqEnabled && dspDraft.eqBandsDb.some((g) => Math.abs(g) > 0.01);
+  const isZeroTouchBypass =
+    activeCrossfade === 0 &&
+    !dspDraft.loudnessNormalizationEnabled &&
+    !dspDraft.skipSilenceEnabled &&
+    Math.abs(dspDraft.balance) < 0.005 &&
+    !hasActiveEq;
+
+  const formatBalanceLabel = (bal: number) => {
+    if (Math.abs(bal) < 0.01) return 'Center';
+    const pct = Math.round(Math.abs(bal) * 100);
+    return bal < 0 ? `${pct}% L` : `${pct}% R`;
   };
 
   useEffect(() => {
@@ -367,40 +457,380 @@ export function SettingsView() {
 
       {/* Audio Pipeline */}
       <section className="space-y-3">
-        <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
-          Audio Playback &amp; DSP
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+            Audio Playback &amp; DSP
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+              isZeroTouchBypass
+                ? 'bg-[#30d158]/15 text-[#30d158]'
+                : 'bg-[var(--keyColor)]/15 text-[var(--keyColor)]'
+            }`}
+          >
+            <span
+              className={`size-1.5 rounded-full ${
+                isZeroTouchBypass ? 'bg-[#30d158]' : 'bg-[var(--keyColor)]'
+              }`}
+            />
+            <span>{isZeroTouchBypass ? 'Bit-Exact Zero-Touch Bypass' : 'DSP Active'}</span>
+          </span>
         </div>
-        <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-5 space-y-4">
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <Sliders className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
-              <div>
-                <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
-                  Equal-Power Crossfade
+
+        <div className="divide-y divide-[var(--labelDivider)] rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]">
+          {/* Output Device (WASAPI) */}
+          <div className="space-y-3 p-5">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <Speaker className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+                <div>
+                  <label
+                    htmlFor="audio-output-device-select"
+                    className="text-[14px] font-semibold text-[var(--systemPrimary)]"
+                  >
+                    Output Device
+                  </label>
+                  <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                    Select an active Windows WASAPI output endpoint dynamically without restarting.
+                  </p>
                 </div>
-                <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
-                  Smooth constant-power transition between tracks (0s = bit-exact gapless bypass).
+              </div>
+              <button
+                type="button"
+                onClick={() => refetchOutputDevices()}
+                disabled={isRefreshingDevices}
+                title="Refresh audio devices"
+                aria-label="Refresh audio output devices"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--labelDivider)] px-2.5 py-1 text-[11px] font-semibold text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)] disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${isRefreshingDevices ? 'animate-spin' : ''}`}
+                />
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            <div className="relative">
+              <select
+                id="audio-output-device-select"
+                value={dspDraft.outputDeviceName ?? ''}
+                disabled={setOutputDeviceMutation.isPending}
+                onChange={(e) => {
+                  const nextName = e.target.value === '' ? null : e.target.value;
+                  setDspDraft((prev) => ({ ...prev, outputDeviceName: nextName }));
+                  setOutputDeviceMutation.mutate(nextName);
+                }}
+                className="w-full appearance-none rounded-[10px] border border-[var(--labelDivider)] bg-black/20 px-3.5 py-2.5 pr-9 text-[13px] font-medium text-[var(--systemPrimary)] focus:border-[var(--keyColor)] focus:outline-none disabled:opacity-50"
+              >
+                <option value="" className="bg-[#1c1c1e] text-white">
+                  System Default (Windows)
+                </option>
+                {outputDevices.map((dev) => {
+                  const rateLabel = dev.sampleRateHz
+                    ? `${(dev.sampleRateHz / 1000).toFixed(dev.sampleRateHz % 1000 === 0 ? 0 : 1)}kHz`
+                    : null;
+                  const chLabel = dev.channels ? `${dev.channels}ch` : null;
+                  const meta = [dev.isDefault ? 'Default' : null, rateLabel, chLabel]
+                    .filter(Boolean)
+                    .join(' · ');
+                  return (
+                    <option key={dev.name} value={dev.name} className="bg-[#1c1c1e] text-white">
+                      {meta ? `${dev.name} (${meta})` : dev.name}
+                    </option>
+                  );
+                })}
+                {dspDraft.outputDeviceName &&
+                  !outputDevices.some((d) => d.name === dspDraft.outputDeviceName) && (
+                    <option
+                      value={dspDraft.outputDeviceName}
+                      className="bg-[#1c1c1e] text-white"
+                    >
+                      {dspDraft.outputDeviceName} (Disconnected)
+                    </option>
+                  )}
+              </select>
+              <ChevronDown className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-[var(--systemSecondary)]" />
+            </div>
+
+            {setOutputDeviceMutation.isError && (
+              <p className="text-[11px] text-[#ff6961]">
+                {extractErrorMessage(setOutputDeviceMutation.error)}
+              </p>
+            )}
+          </div>
+
+          {/* Equal-Power Crossfade */}
+          <div className="space-y-3 p-5">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <Sliders className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+                <div>
+                  <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                    Equal-Power Crossfade
+                  </div>
+                  <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                    Smooth constant-power transition between tracks (0s = bit-exact gapless bypass).
+                  </p>
+                </div>
+              </div>
+              <span className="tabular-nums shrink-0 rounded-full bg-[var(--systemQuaternary)] px-2.5 py-1 text-[12px] font-semibold text-[var(--systemPrimary)]">
+                {activeCrossfade === 0 ? 'Off' : `${activeCrossfade.toFixed(1)}s`}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3 pt-1">
+              <span className="tabular-nums text-[11px] text-[var(--systemTertiary)]">0s</span>
+              <input
+                type="range"
+                min={0}
+                max={12}
+                step={0.5}
+                value={activeCrossfade}
+                onChange={(e) => {
+                  const secs = parseFloat(e.target.value);
+                  changeCrossfade(secs);
+                  setDspDraft((prev) => ({ ...prev, crossfadeSeconds: secs }));
+                }}
+                aria-label="Equal-Power Crossfade duration in seconds"
+                className="h-1.5 flex-1 cursor-pointer accent-[var(--keyColor)]"
+              />
+              <span className="tabular-nums text-[11px] text-[var(--systemTertiary)]">12s</span>
+            </div>
+          </div>
+
+          {/* Loudness Normalization */}
+          <div className="flex items-center justify-between gap-4 px-5 py-4">
+            <div className="flex items-start gap-3">
+              <Volume2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+              <div>
+                <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
+                  Loudness normalization
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
+                  Automatically level track volume using YouTube Music&apos;s{' '}
+                  <code className="font-mono text-[11px]">loudnessDb</code> stream metadata.
                 </p>
               </div>
             </div>
-            <span className="tabular-nums shrink-0 rounded-full bg-[var(--systemQuaternary)] px-2.5 py-1 text-[12px] font-semibold text-[var(--systemPrimary)]">
-              {crossfadeSeconds === 0 ? 'Off' : `${crossfadeSeconds.toFixed(1)}s`}
-            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={dspDraft.loudnessNormalizationEnabled}
+              aria-label="Loudness normalization"
+              onClick={() =>
+                patchDspSettings({
+                  loudnessNormalizationEnabled: !dspDraft.loudnessNormalizationEnabled,
+                })
+              }
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                dspDraft.loudnessNormalizationEnabled
+                  ? 'bg-[var(--keyColor)]'
+                  : 'bg-[var(--systemQuaternary)]'
+              }`}
+            >
+              <span
+                className={`inline-block size-5 transform rounded-full bg-white shadow transition-transform ${
+                  dspDraft.loudnessNormalizationEnabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
           </div>
 
-          <div className="flex items-center gap-3 pt-1">
-            <span className="tabular-nums text-[11px] text-[var(--systemTertiary)]">0s</span>
-            <input
-              type="range"
-              min={0}
-              max={12}
-              step={0.5}
-              value={crossfadeSeconds}
-              onChange={(e) => changeCrossfade(parseFloat(e.target.value))}
-              aria-label="Equal-Power Crossfade duration in seconds"
-              className="h-1.5 flex-1 cursor-pointer accent-[var(--keyColor)]"
-            />
-            <span className="tabular-nums text-[11px] text-[var(--systemTertiary)]">12s</span>
+          {/* Skip Silence */}
+          <div className="flex items-center justify-between gap-4 px-5 py-4">
+            <div className="flex items-start gap-3">
+              <AudioLines className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+              <div>
+                <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
+                  Skip silence
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
+                  Automatically skip extended silent passages (&lt; -60 dB for more than 1 second).
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={dspDraft.skipSilenceEnabled}
+              aria-label="Skip silence"
+              onClick={() =>
+                patchDspSettings({ skipSilenceEnabled: !dspDraft.skipSilenceEnabled })
+              }
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                dspDraft.skipSilenceEnabled
+                  ? 'bg-[var(--keyColor)]'
+                  : 'bg-[var(--systemQuaternary)]'
+              }`}
+            >
+              <span
+                className={`inline-block size-5 transform rounded-full bg-white shadow transition-transform ${
+                  dspDraft.skipSilenceEnabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+
+          {/* Stereo Balance */}
+          <div className="space-y-3 p-5">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">
+                  Balance
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">
+                  Adjust stereo Left / Right channel balance.
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <span className="tabular-nums rounded-full bg-[var(--systemQuaternary)] px-2.5 py-1 text-[12px] font-semibold text-[var(--systemPrimary)]">
+                  {formatBalanceLabel(dspDraft.balance)}
+                </span>
+                {Math.abs(dspDraft.balance) >= 0.01 && (
+                  <button
+                    type="button"
+                    onClick={() => patchDspSettings({ balance: 0 })}
+                    title="Reset balance to Center"
+                    aria-label="Reset stereo balance to center"
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--labelDivider)] px-2 py-1 text-[11px] font-semibold text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)]"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Center</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 pt-0.5">
+              <span className="text-[11px] font-semibold text-[var(--systemTertiary)]">L</span>
+              <input
+                type="range"
+                min={-1}
+                max={1}
+                step={0.05}
+                value={dspDraft.balance}
+                onChange={(e) => patchDspSettings({ balance: parseFloat(e.target.value) })}
+                aria-label="Stereo left right balance"
+                className="h-1.5 flex-1 cursor-pointer accent-[var(--keyColor)]"
+              />
+              <span className="text-[11px] font-semibold text-[var(--systemTertiary)]">R</span>
+            </div>
+          </div>
+
+          {/* 7-Band Equalizer */}
+          <div className="space-y-4 p-5">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                    7-Band Equalizer
+                  </span>
+                  {dspDraft.eqEnabled && dspDraft.eqPreset === 'custom' && (
+                    <span className="rounded-full bg-[var(--keyColor)]/15 px-2 py-0.5 text-[10.5px] font-semibold text-[var(--keyColor)]">
+                      Custom
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-[12px] text-[var(--systemSecondary)]">
+                  Real-time 7-band IIR biquad EQ (-12 dB to +12 dB) with zero-allocation processing.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={dspDraft.eqEnabled}
+                aria-label="Enable 7-Band Equalizer"
+                onClick={() => patchDspSettings({ eqEnabled: !dspDraft.eqEnabled })}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                  dspDraft.eqEnabled ? 'bg-[var(--keyColor)]' : 'bg-[var(--systemQuaternary)]'
+                }`}
+              >
+                <span
+                  className={`inline-block size-5 transform rounded-full bg-white shadow transition-transform ${
+                    dspDraft.eqEnabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Preset Selector */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {EQ_PRESET_OPTIONS.map((preset) => {
+                  const active = dspDraft.eqPreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => handleSelectEqPreset(preset.id)}
+                      className={`rounded-full border px-3 py-1 text-[12px] font-semibold transition-colors ${
+                        active
+                          ? 'border-[var(--keyColor)] bg-[var(--keyColor)]/15 text-[var(--systemPrimary)]'
+                          : 'border-[var(--labelDivider)] bg-transparent text-[var(--systemSecondary)] hover:bg-[var(--systemQuaternary)]/50 hover:text-[var(--systemPrimary)]'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => handleSelectEqPreset('flat')}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--labelDivider)] px-2.5 py-1 text-[11px] font-semibold text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)]/60 hover:text-[var(--systemPrimary)]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Reset</span>
+              </button>
+            </div>
+
+            {/* 7-Band Sliders */}
+            <div
+              className={`grid grid-cols-7 gap-2 rounded-[12px] border border-[var(--labelDivider)] bg-black/15 px-3 py-4 transition-opacity ${
+                dspDraft.eqEnabled ? 'opacity-100' : 'opacity-55'
+              }`}
+            >
+              {EQ_BAND_LABELS.map((label, idx) => {
+                const gain = dspDraft.eqBandsDb[idx] ?? 0;
+                const formatted =
+                  Math.abs(gain) < 0.05
+                    ? '0dB'
+                    : `${gain > 0 ? '+' : ''}${gain.toFixed(gain % 1 === 0 ? 0 : 1)}`;
+                return (
+                  <div key={label} className="flex flex-col items-center gap-2.5">
+                    <span className="tabular-nums text-[10.5px] font-semibold text-[var(--systemPrimary)]">
+                      {formatted}
+                    </span>
+                    <div className="flex h-32 items-center justify-center">
+                      <input
+                        type="range"
+                        min={-12}
+                        max={12}
+                        step={0.5}
+                        value={gain}
+                        onChange={(e) => handleBandChange(idx, parseFloat(e.target.value))}
+                        aria-label={`${label} equalizer band gain in dB`}
+                        style={{
+                          writingMode: 'vertical-lr',
+                          direction: 'rtl',
+                        }}
+                        className="h-28 w-1.5 cursor-pointer accent-[var(--keyColor)]"
+                      />
+                    </div>
+                    <span className="tabular-nums text-[10.5px] font-medium text-[var(--systemSecondary)]">
+                      {label}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {updateDspMutation.isError && (
+              <p className="text-[11px] text-[#ff6961]">
+                {extractErrorMessage(updateDspMutation.error)}
+              </p>
+            )}
           </div>
         </div>
       </section>

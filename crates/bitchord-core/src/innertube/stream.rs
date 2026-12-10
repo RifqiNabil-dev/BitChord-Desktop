@@ -220,6 +220,8 @@ pub struct ResolvedInnerTubeStream {
     pub bitrate_kbps: u32,
     pub sample_rate_hz: Option<u32>,
     pub content_length: Option<u64>,
+    #[serde(default)]
+    pub loudness_db: Option<f32>,
     pub client: PlayerClientKind,
     pub headers: HashMap<String, String>,
 }
@@ -690,6 +692,18 @@ fn check_playability_status(
     Some(ClientAttemptError::SoftFailure(format!("{status}: {reason}")))
 }
 
+fn extract_loudness_db(payload: &Value, fmt: &Value) -> Option<f32> {
+    fmt.get("loudnessDb")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            payload
+                .pointer("/playerConfig/audioConfig/loudnessDb")
+                .and_then(Value::as_f64)
+        })
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite())
+}
+
 /// Selects the highest-priority Symphonia-decodable MP4/AAC audio format (`itag 141`/`140`).
 pub fn select_best_symphonia_audio_format(
     payload: &Value,
@@ -727,6 +741,7 @@ pub fn select_best_symphonia_audio_format(
                 .and_then(|s| s.parse::<u64>().ok())
                 .or_else(|| v.as_u64())
         });
+        let loudness_db = extract_loudness_db(payload, fmt);
         let priority = match itag {
             141 => 100,
             140 => 90,
@@ -744,6 +759,7 @@ pub fn select_best_symphonia_audio_format(
                 bitrate_kbps,
                 sample_rate_hz,
                 content_length,
+                loudness_db,
                 client,
                 headers: client.media_headers(),
             },
@@ -827,6 +843,8 @@ pub fn select_best_audio_format(
             _ => 40,
         };
 
+        let loudness_db = extract_loudness_db(payload, fmt);
+
         candidates.push((
             rank,
             bitrate_kbps,
@@ -839,6 +857,7 @@ pub fn select_best_audio_format(
                 bitrate_kbps,
                 sample_rate_hz,
                 content_length,
+                loudness_db,
                 client,
                 headers: client.media_headers(),
             },
@@ -1053,6 +1072,7 @@ mod tests {
                     bitrate_kbps: 160,
                     sample_rate_hz: Some(48000),
                     content_length: None,
+                    loudness_db: None,
                     client: PlayerClientKind::VisionOs,
                     headers: HashMap::new(),
                 },
@@ -1061,5 +1081,30 @@ mod tests {
         assert_eq!(st.url_cache.len(), URL_CACHE_CAPACITY);
         assert!(st.get_cached("v0").is_none());
         assert!(st.get_cached(&format!("v{}", URL_CACHE_CAPACITY + 4)).is_some());
+    }
+
+    #[test]
+    fn test_select_best_audio_format_extracts_loudness_db() {
+        let payload = json!({
+            "playerConfig": {
+                "audioConfig": {
+                    "loudnessDb": 3.45
+                }
+            },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "url": "https://example.com/audio.webm",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000,
+                        "audioSampleRate": "48000"
+                    }
+                ]
+            }
+        });
+        let stream =
+            select_best_audio_format(&payload, "vid1", PlayerClientKind::VisionOs).unwrap();
+        assert!((stream.loudness_db.unwrap() - 3.45).abs() < 1e-4);
     }
 }

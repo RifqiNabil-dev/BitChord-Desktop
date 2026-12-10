@@ -14,12 +14,17 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 
 pub use decoder::DecodedDeck;
-pub use dsp::{CrossfadeConfig, DspChain, MAX_CROSSFADE_SECONDS};
-pub use output::{OutputDeviceInfo, RealtimeAudioAtomics, WasapiOutputHandle};
+pub use dsp::{
+    CrossfadeConfig, DspChain, EQ_BAND_FREQUENCIES_HZ, EQ_MAX_GAIN_DB, EQ_MIN_GAIN_DB,
+    MAX_CROSSFADE_SECONDS, SKIP_SILENCE_MIN_DURATION_SECS, SKIP_SILENCE_THRESHOLD_DB,
+};
+pub use output::{list_output_devices, OutputDeviceInfo, RealtimeAudioAtomics, WasapiOutputHandle};
 pub use source::AudioSourceSpec;
 
 use crate::error::{CoreError, CoreResult};
-use crate::models::{AudioFormatInfo, PlaybackState, PlaybackStatus, Track};
+use crate::models::{
+    AudioFormatInfo, AudioOutputDevice, DspSettings, PlaybackState, PlaybackStatus, Track,
+};
 
 /// Default lock-free ring buffer capacity in interleaved f32 samples (~2s @ 48kHz stereo).
 pub const DEFAULT_RING_BUFFER_SAMPLES: usize = 48_000 * 2 * 2;
@@ -94,6 +99,7 @@ enum DecoderCommand {
         reply: Sender<CoreResult<u64>>,
     },
     SetCrossfade(f32),
+    UpdateDsp(DspSettings),
     SwapOutput {
         producer: ringbuf::HeapProd<f32>,
         device: OutputDeviceInfo,
@@ -105,7 +111,7 @@ enum DecoderCommand {
 struct ActiveRuntime {
     cmd_tx: Sender<DecoderCommand>,
     decoder_thread: Option<JoinHandle<()>>,
-    _wasapi: WasapiOutputHandle,
+    wasapi: WasapiOutputHandle,
     device_info: OutputDeviceInfo,
 }
 
@@ -122,6 +128,7 @@ impl Drop for ActiveRuntime {
 /// lock-free `ringbuf`, and `cpal` WASAPI output.
 pub struct AudioEngine {
     state: Arc<RwLock<PlaybackState>>,
+    dsp_settings: Arc<RwLock<DspSettings>>,
     atomics: Arc<RealtimeAudioAtomics>,
     seek_base_ms: Arc<AtomicU64>,
     output_sample_rate: Arc<AtomicU64>,
@@ -134,6 +141,7 @@ impl AudioEngine {
     pub fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(PlaybackState::default())),
+            dsp_settings: Arc::new(RwLock::new(DspSettings::default())),
             atomics: Arc::new(RealtimeAudioAtomics::new()),
             seek_base_ms: Arc::new(AtomicU64::new(0)),
             output_sample_rate: Arc::new(AtomicU64::new(48_000)),
@@ -141,6 +149,74 @@ impl AudioEngine {
             runtime: Mutex::new(None),
             event_callback: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Lists all active WASAPI / system audio output devices available on this host.
+    pub fn list_output_devices() -> CoreResult<Vec<AudioOutputDevice>> {
+        output::list_output_devices()
+    }
+
+    /// Returns a snapshot of the active `DspSettings`.
+    pub fn dsp_settings(&self) -> DspSettings {
+        self.dsp_settings
+            .read()
+            .expect("dsp_settings lock poisoned")
+            .clone()
+    }
+
+    /// Updates live `DspSettings` (crossfade, loudness normalization, skip silence, 7-band EQ, balance)
+    /// and forwards them to the decoder/DSP thread without interrupting playback.
+    pub fn update_dsp_settings(&self, settings: DspSettings) -> DspSettings {
+        let mut normalized = settings.normalized();
+        {
+            let mut guard = self
+                .dsp_settings
+                .write()
+                .expect("dsp_settings lock poisoned");
+            // Preserve the current output_device_name if unchanged via this path;
+            // explicit device switches go through `set_output_device`.
+            if normalized.output_device_name.is_none() && settings.output_device_name.is_none() {
+                normalized.output_device_name = guard.output_device_name.clone();
+            }
+            *guard = normalized.clone();
+        }
+        {
+            let mut st = self.state.write().expect("playback state lock poisoned");
+            st.crossfade_seconds = normalized.crossfade_seconds;
+        }
+        if let Some(rt) = self.runtime.lock().expect("audio runtime lock poisoned").as_ref() {
+            let _ = rt.cmd_tx.send(DecoderCommand::UpdateDsp(normalized.clone()));
+        }
+        normalized
+    }
+
+    /// Switches the active WASAPI output device dynamically without restarting the application.
+    /// Passing `None` selects the Windows System Default output device.
+    pub fn set_output_device(&self, device_name: Option<String>) -> CoreResult<Option<String>> {
+        let normalized = device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        {
+            let mut guard = self.runtime.lock().expect("audio runtime lock poisoned");
+            if let Some(rt) = guard.as_mut() {
+                let new_info = rt.wasapi.set_output_device(normalized.clone())?;
+                rt.device_info = new_info;
+                self.output_sample_rate
+                    .store(new_info.sample_rate as u64, Ordering::Relaxed);
+            }
+        }
+
+        {
+            let mut dsp_guard = self
+                .dsp_settings
+                .write()
+                .expect("dsp_settings lock poisoned");
+            dsp_guard.output_device_name = normalized.clone();
+        }
+        Ok(normalized)
     }
 
     /// Enables or disables seamless single-track looping when the active deck reaches EOF.
@@ -169,12 +245,14 @@ impl AudioEngine {
         let rb = AudioRingBuffer::new(DEFAULT_RING_BUFFER_SAMPLES);
         let (producer, consumer) = rb.split();
 
+        let initial_dsp_settings = self.dsp_settings();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let cmd_tx_for_rebuild = cmd_tx.clone();
         let wasapi = WasapiOutputHandle::start(
             consumer,
             Arc::clone(&self.atomics),
             DEFAULT_RING_BUFFER_SAMPLES,
+            initial_dsp_settings.output_device_name.clone(),
             move |new_producer, new_device| {
                 let _ = cmd_tx_for_rebuild.send(DecoderCommand::SwapOutput {
                     producer: new_producer,
@@ -192,7 +270,6 @@ impl AudioEngine {
         let output_sample_rate = Arc::clone(&self.output_sample_rate);
         let repeat_one = Arc::clone(&self.repeat_one);
         let event_cb = Arc::clone(&self.event_callback);
-        let initial_crossfade = self.playback_state().crossfade_seconds;
 
         let decoder_thread = thread::Builder::new()
             .name("bitchord-decoder".to_string())
@@ -207,7 +284,7 @@ impl AudioEngine {
                     output_sample_rate,
                     repeat_one,
                     event_cb,
-                    initial_crossfade,
+                    initial_dsp_settings,
                 );
             })
             .map_err(|e| {
@@ -217,7 +294,7 @@ impl AudioEngine {
         *guard = Some(ActiveRuntime {
             cmd_tx,
             decoder_thread: Some(decoder_thread),
-            _wasapi: wasapi,
+            wasapi,
             device_info,
         });
         Ok(device_info)
@@ -413,6 +490,13 @@ impl AudioEngine {
 
     pub fn set_crossfade_seconds(&self, seconds: f32) -> PlaybackState {
         let clamped = CrossfadeConfig::new(seconds).seconds;
+        {
+            let mut dsp_guard = self
+                .dsp_settings
+                .write()
+                .expect("dsp_settings lock poisoned");
+            dsp_guard.crossfade_seconds = clamped;
+        }
         if let Some(rt) = self.runtime.lock().expect("audio runtime lock poisoned").as_ref() {
             let _ = rt.cmd_tx.send(DecoderCommand::SetCrossfade(clamped));
         }
@@ -497,11 +581,11 @@ fn run_dual_deck_decoder_loop(
     output_sample_rate: Arc<AtomicU64>,
     repeat_one: Arc<AtomicBool>,
     event_cb: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
-    initial_crossfade: f32,
+    initial_dsp_settings: DspSettings,
 ) {
     let mut active_deck: Option<DecodedDeck> = None;
     let mut standby_deck: Option<DecodedDeck> = None;
-    let mut dsp = DspChain::new(initial_crossfade);
+    let mut dsp = DspChain::from_settings(&initial_dsp_settings, device.sample_rate);
     let mut crossfade_active = false;
     let mut crossfade_progress = 0.0_f32;
 
@@ -532,11 +616,15 @@ fn run_dual_deck_decoder_loop(
                         Ok(deck) => {
                             let info = deck.format_info.clone();
                             let dur = deck.duration_ms().unwrap_or(0);
+                            dsp.reset_state();
+                            dsp.set_track_loudness_db(deck.loudness_db);
                             active_deck = Some(deck);
                             let _ = reply.send(Ok((info, dur)));
                         }
                         Err(e) => {
                             active_deck = None;
+                            dsp.reset_state();
+                            dsp.set_track_loudness_db(None);
                             let _ = reply.send(Err(e));
                         }
                     }
@@ -560,6 +648,7 @@ fn run_dual_deck_decoder_loop(
                     if let Some(deck) = active_deck.as_mut() {
                         crossfade_active = false;
                         crossfade_progress = 0.0;
+                        dsp.reset_state();
                         let _ = reply.send(deck.seek_ms(position_ms));
                     } else {
                         let _ = reply.send(Err(CoreError::InvalidInput(
@@ -569,6 +658,9 @@ fn run_dual_deck_decoder_loop(
                 }
                 DecoderCommand::SetCrossfade(secs) => {
                     dsp.crossfade = CrossfadeConfig::new(secs);
+                }
+                DecoderCommand::UpdateDsp(new_settings) => {
+                    dsp.apply_settings(&new_settings);
                 }
                 DecoderCommand::SwapOutput {
                     producer: new_prod,
@@ -581,6 +673,7 @@ fn run_dual_deck_decoder_loop(
                     let elapsed_ms = prev_base.saturating_add((frames.saturating_mul(1000)) / old_sr);
                     seek_base_ms.store(elapsed_ms, Ordering::Relaxed);
                     output_sample_rate.store(new_dev.sample_rate as u64, Ordering::Relaxed);
+                    dsp.set_sample_rate(new_dev.sample_rate);
                     producer = new_prod;
                     device = new_dev;
                 }
@@ -589,6 +682,8 @@ fn run_dual_deck_decoder_loop(
                     standby_deck = None;
                     crossfade_active = false;
                     crossfade_progress = 0.0;
+                    dsp.reset_state();
+                    dsp.set_track_loudness_db(None);
                 }
                 DecoderCommand::Shutdown => return,
             }
@@ -613,6 +708,8 @@ fn run_dual_deck_decoder_loop(
                                 Ok(deck) => {
                                     let info = deck.format_info.clone();
                                     let dur = deck.duration_ms().unwrap_or(0);
+                                    dsp.reset_state();
+                                    dsp.set_track_loudness_db(deck.loudness_db);
                                     active_deck = Some(deck);
                                     let _ = reply.send(Ok((info, dur)));
                                 }
@@ -639,11 +736,15 @@ fn run_dual_deck_decoder_loop(
                         DecoderCommand::SetCrossfade(secs) => {
                             dsp.crossfade = CrossfadeConfig::new(secs);
                         }
+                        DecoderCommand::UpdateDsp(new_settings) => {
+                            dsp.apply_settings(&new_settings);
+                        }
                         DecoderCommand::SwapOutput {
                             producer: new_prod,
                             device: new_dev,
                         } => {
                             output_sample_rate.store(new_dev.sample_rate as u64, Ordering::Relaxed);
+                            dsp.set_sample_rate(new_dev.sample_rate);
                             producer = new_prod;
                             device = new_dev;
                         }
@@ -695,6 +796,8 @@ fn run_dual_deck_decoder_loop(
                     let next_track = next_deck.track.clone();
                     let next_format = next_deck.format_info.clone();
                     let next_dur = next_deck.duration_ms().unwrap_or(0);
+                    dsp.reset_state();
+                    dsp.set_track_loudness_db(next_deck.loudness_db);
                     active_deck = Some(next_deck);
                     crossfade_active = false;
                     crossfade_progress = 0.0;
@@ -789,8 +892,17 @@ fn run_dual_deck_decoder_loop(
                     &mixed_buf
                 } else {
                     // Zero-Touch Bypass when no DSP stage is active.
-                    dsp.process_in_place(&mut active_buf);
-                    &active_buf
+                    let (kept_samples, skipped_frames) =
+                        dsp.process_buffer_in_place(&mut active_buf, device.channels);
+                    if skipped_frames > 0 {
+                        atomics
+                            .played_frames
+                            .fetch_add(skipped_frames, Ordering::Relaxed);
+                    }
+                    if kept_samples == 0 {
+                        continue;
+                    }
+                    &active_buf[..kept_samples]
                 };
 
                 let mut pushed = 0usize;

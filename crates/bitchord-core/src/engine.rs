@@ -13,10 +13,11 @@ use crate::error::{CoreError, CoreResult};
 use crate::innertube::{extract_sapisid, CatalogItem, InnerTubeAuth, InnerTubeClient};
 use crate::lyrics::{LyricsManager, LyricsQuery};
 use crate::models::{
-    AddonConfig, AddonResolutionMode, AudioFormatInfo, BackupImportSummary, DiscordRpcSettings,
-    DiscordRpcStatus, LyricDocument, PaletteColors, PlaybackHistoryEntry, PlaybackState,
-    PlaybackStatus, QueueTier, QueueTimeline, RepeatMode, ReplayStats, StoredAuthSession, Track,
-    YouTubeAccountSummary, YouTubeAuthStatus, MIN_HISTORY_LISTEN_MS,
+    AddonConfig, AddonResolutionMode, AudioFormatInfo, AudioOutputDevice, BackupImportSummary,
+    DiscordRpcSettings, DiscordRpcStatus, DspSettings, LyricDocument, PaletteColors,
+    PlaybackHistoryEntry, PlaybackState, PlaybackStatus, QueueTier, QueueTimeline, RepeatMode,
+    ReplayStats, StoredAuthSession, Track, YouTubeAccountSummary, YouTubeAuthStatus,
+    MIN_HISTORY_LISTEN_MS,
 };
 use crate::palette::extract_palette_from_url;
 use crate::storage::Database;
@@ -236,6 +237,9 @@ impl PlayerEngine {
         let addons = AddonManager::new(Arc::clone(&db));
         let source_resolver = SourceResolver::new(Arc::clone(&db), innertube.clone())?;
         let audio = AudioEngine::new();
+        if let Ok(saved_dsp) = db.get_dsp_settings() {
+            audio.update_dsp_settings(saved_dsp);
+        }
         let lyrics = LyricsManager::with_context(Arc::clone(&db), innertube.clone());
         let queue = Arc::new(RwLock::new(QueueTimeline::new()));
         let (events, _) = broadcast::channel(64);
@@ -453,8 +457,47 @@ impl PlayerEngine {
 
     pub fn set_crossfade_seconds(&self, seconds: f32) -> PlaybackState {
         let state = self.audio.set_crossfade_seconds(seconds);
+        if let Ok(mut saved) = self.db.get_dsp_settings() {
+            saved.crossfade_seconds = state.crossfade_seconds;
+            let _ = self.db.set_dsp_settings(&saved);
+        }
         let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
         state
+    }
+
+    /// Lists all active WASAPI / system audio output devices on this machine.
+    pub fn list_audio_output_devices(&self) -> CoreResult<Vec<AudioOutputDevice>> {
+        AudioEngine::list_output_devices()
+    }
+
+    /// Dynamically switches the active WASAPI output device (`None` = Windows System Default)
+    /// and persists the selection to SQLite `app_settings`.
+    pub fn set_audio_output_device(
+        &self,
+        device_name: Option<String>,
+    ) -> CoreResult<Option<String>> {
+        let applied = self.audio.set_output_device(device_name)?;
+        self.db.set_audio_output_device(applied.as_deref())
+    }
+
+    /// Returns the persisted Playback & Audio DSP settings from SQLite `app_settings`.
+    pub fn get_dsp_settings(&self) -> CoreResult<DspSettings> {
+        self.db.get_dsp_settings()
+    }
+
+    /// Updates and persists `DspSettings` to SQLite `app_settings` and applies them live to `DspChain`.
+    pub fn update_dsp_settings(&self, mut settings: DspSettings) -> CoreResult<DspSettings> {
+        // Keep output_device_name aligned with the currently selected device unless explicitly set.
+        if settings.output_device_name.is_none() {
+            if let Ok(current) = self.db.get_dsp_settings() {
+                settings.output_device_name = current.output_device_name;
+            }
+        }
+        let saved = self.db.set_dsp_settings(&settings)?;
+        let applied = self.audio.update_dsp_settings(saved);
+        let state = self.audio.playback_state();
+        let _ = self.events.send(EngineEvent::StateChanged(state));
+        Ok(applied)
     }
 
     pub fn queue_snapshot(&self) -> QueueTimeline {
@@ -1004,6 +1047,7 @@ impl PlayerEngine {
                     } else {
                         Some(ext)
                     },
+                    loudness_db: None,
                 })
             }
             ResolvedSource::InnerTube(stream) => {
@@ -1028,6 +1072,7 @@ impl PlayerEngine {
                     source_name,
                     claimed_bitrate_kbps: Some(stream.bitrate_kbps),
                     hint_extension: ext,
+                    loudness_db: stream.loudness_db,
                 })
             }
         }
@@ -1432,6 +1477,12 @@ impl PlayerEngine {
         if let Ok(settings) = self.db.get_discord_rpc_settings() {
             self.discord.update_settings(settings);
         }
+        if let Ok(dsp_settings) = self.db.get_dsp_settings() {
+            let _ = self
+                .audio
+                .set_output_device(dsp_settings.output_device_name.clone());
+            self.audio.update_dsp_settings(dsp_settings);
+        }
         Ok(summary)
     }
 }
@@ -1566,5 +1617,51 @@ mod tests {
         let summary = engine2.import_backup_json(&backup).unwrap();
         assert_eq!(summary.playback_history_count, 1);
         assert_eq!(engine2.get_replay_stats(None).unwrap().total_plays, 1);
+    }
+
+    #[test]
+    fn test_dsp_settings_and_output_device_persistence() {
+        use crate::models::EqPreset;
+
+        let engine = PlayerEngine::new_in_memory().unwrap();
+        let defaults = engine.get_dsp_settings().unwrap();
+        assert!(!defaults.loudness_normalization_enabled);
+        assert!(!defaults.skip_silence_enabled);
+        assert!(!defaults.eq_enabled);
+        assert_eq!(defaults.balance, 0.0);
+        assert_eq!(defaults.output_device_name, None);
+
+        let updated = engine
+            .update_dsp_settings(DspSettings {
+                crossfade_seconds: 5.5,
+                loudness_normalization_enabled: true,
+                skip_silence_enabled: true,
+                balance: -0.35,
+                eq_enabled: true,
+                eq_preset: EqPreset::BassBoost,
+                eq_bands_db: EqPreset::BassBoost.gains_db().unwrap(),
+                output_device_name: None,
+            })
+            .unwrap();
+        assert!(updated.loudness_normalization_enabled);
+        assert!(updated.skip_silence_enabled);
+        assert!((updated.balance + 0.35).abs() < 1e-6);
+        assert_eq!(updated.eq_preset, EqPreset::BassBoost);
+
+        let saved_dev = engine
+            .set_audio_output_device(Some("Headphones (WASAPI)".to_string()))
+            .unwrap();
+        assert_eq!(saved_dev.as_deref(), Some("Headphones (WASAPI)"));
+
+        let reloaded = engine.get_dsp_settings().unwrap();
+        assert_eq!(
+            reloaded.output_device_name.as_deref(),
+            Some("Headphones (WASAPI)")
+        );
+        assert!((reloaded.crossfade_seconds - 5.5).abs() < 1e-6);
+
+        let reset_dev = engine.set_audio_output_device(None).unwrap();
+        assert_eq!(reset_dev, None);
+        assert_eq!(engine.get_dsp_settings().unwrap().output_device_name, None);
     }
 }

@@ -8,7 +8,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::{
     AddonCapabilityFlags, AddonConfig, AddonResolutionMode, BackupAddonRecord,
     BackupAppSettingRecord, BackupImportSummary, BackupPayload, BackupPlaylistRecord,
-    BackupPlaylistTrackRecord, DiscordRpcSettings, LyricDocument, LyricSyncType,
+    BackupPlaylistTrackRecord, DiscordRpcSettings, DspSettings, LyricDocument, LyricSyncType,
     PlaybackHistoryEntry, ReplayAlbumStat, ReplayArtistStat, ReplaySongStat, ReplayStats,
     StoredAuthSession, BACKUP_FORMAT_VERSION,
 };
@@ -19,6 +19,8 @@ pub const SETTING_DISCORD_RPC_ENABLED: &str = "discord_rpc_enabled";
 pub const SETTING_DISCORD_SHOW_LOSSLESS_BADGE: &str = "discord_show_lossless_badge";
 pub const SETTING_DISCORD_CLEAR_ON_PAUSE: &str = "discord_clear_on_pause";
 pub const SETTING_DISCORD_CLIENT_ID: &str = "discord_client_id";
+pub const SETTING_AUDIO_DSP_SETTINGS: &str = "audio_dsp_settings";
+pub const SETTING_AUDIO_OUTPUT_DEVICE: &str = "audio_output_device";
 
 /// Thread-safe SQLite persistence layer backed by `rusqlite` (`bundled`).
 pub struct Database {
@@ -571,6 +573,56 @@ impl Database {
         })?;
         self.set_setting(SETTING_DISCORD_CLIENT_ID, &client_id_json)?;
         Ok(normalized)
+    }
+
+    /// Reads persisted `DspSettings` (including selected output device) from `app_settings`.
+    pub fn get_dsp_settings(&self) -> CoreResult<DspSettings> {
+        let mut settings = self
+            .get_setting(SETTING_AUDIO_DSP_SETTINGS)?
+            .and_then(|raw| serde_json::from_str::<DspSettings>(&raw).ok())
+            .unwrap_or_default();
+
+        if let Some(raw_dev) = self.get_setting(SETTING_AUDIO_OUTPUT_DEVICE)? {
+            if let Ok(dev) = serde_json::from_str::<Option<String>>(&raw_dev) {
+                settings.output_device_name = dev;
+            }
+        }
+
+        Ok(settings.normalized())
+    }
+
+    /// Persists `DspSettings` and selected `output_device_name` into `app_settings`.
+    pub fn set_dsp_settings(&self, settings: &DspSettings) -> CoreResult<DspSettings> {
+        let normalized = settings.normalized();
+        let dsp_json = serde_json::to_string(&normalized).map_err(|e| {
+            crate::error::CoreError::InvalidInput(format!(
+                "Failed to serialize audio_dsp_settings: {e}"
+            ))
+        })?;
+        self.set_setting(SETTING_AUDIO_DSP_SETTINGS, &dsp_json)?;
+        let dev_json = serde_json::to_string(&normalized.output_device_name).map_err(|e| {
+            crate::error::CoreError::InvalidInput(format!(
+                "Failed to serialize audio_output_device: {e}"
+            ))
+        })?;
+        self.set_setting(SETTING_AUDIO_OUTPUT_DEVICE, &dev_json)?;
+        Ok(normalized)
+    }
+
+    /// Reads the persisted WASAPI output device name (`None` = Windows System Default).
+    pub fn get_audio_output_device(&self) -> CoreResult<Option<String>> {
+        Ok(self.get_dsp_settings()?.output_device_name)
+    }
+
+    /// Persists the selected WASAPI output device name into `app_settings`.
+    pub fn set_audio_output_device(&self, device_name: Option<&str>) -> CoreResult<Option<String>> {
+        let mut settings = self.get_dsp_settings()?;
+        settings.output_device_name = device_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let saved = self.set_dsp_settings(&settings)?;
+        Ok(saved.output_device_name)
     }
 
     /// Reads a non-expired `LyricDocument` from `lyrics_cache`.

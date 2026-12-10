@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -5,17 +6,98 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
+use cpal::{Device, SampleFormat, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Split};
 use ringbuf::HeapRb;
 
 use crate::error::{CoreError, CoreResult};
+use crate::models::AudioOutputDevice;
+
+/// Lists all active WASAPI / system audio output devices available via `cpal`.
+pub fn list_output_devices() -> CoreResult<Vec<AudioOutputDevice>> {
+    let host = cpal::default_host();
+    let default_name = host.default_output_device().and_then(|d| d.name().ok());
+
+    let devices_iter = host.output_devices().map_err(|e| {
+        CoreError::AudioOutput(format!("Failed to enumerate audio output devices: {e}"))
+    })?;
+
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for device in devices_iter {
+        let Ok(name) = device.name() else {
+            continue;
+        };
+        let trimmed = name.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        let cfg = device.default_output_config().ok();
+        let is_default = default_name.as_deref() == Some(trimmed);
+        // Skip endpoints that cannot provide an output config unless marked default.
+        if cfg.is_none() && !is_default {
+            continue;
+        }
+        result.push(AudioOutputDevice {
+            name: trimmed.to_string(),
+            is_default,
+            sample_rate_hz: cfg.as_ref().map(|c| c.sample_rate().0),
+            channels: cfg.as_ref().map(|c| c.channels()),
+        });
+    }
+
+    // Put the Windows default device first, followed by alphabetical order.
+    result.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    Ok(result)
+}
+
+fn find_cpal_output_device(
+    host: &cpal::Host,
+    preferred_name: Option<&str>,
+    allow_fallback_to_default: bool,
+) -> CoreResult<Device> {
+    if let Some(target) = preferred_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(devices) = host.output_devices() {
+            for dev in devices {
+                if dev.name().ok().as_deref().map(str::trim) == Some(target) {
+                    return Ok(dev);
+                }
+            }
+        }
+        if !allow_fallback_to_default {
+            return Err(CoreError::AudioOutput(format!(
+                "Audio output device not found: {target}"
+            )));
+        }
+        tracing::warn!(
+            device = %target,
+            "Saved audio output device not found; falling back to Windows default output device"
+        );
+    }
+
+    host.default_output_device().ok_or_else(|| {
+        CoreError::AudioOutput("No default audio output device available".to_string())
+    })
+}
 
 /// Negotiated WASAPI / default audio device output parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct OutputDeviceInfo {
     pub sample_rate: u32,
     pub channels: usize,
+}
+
+enum OutputControlCommand {
+    SwitchDevice {
+        device_name: Option<String>,
+        reply: mpsc::Sender<CoreResult<OutputDeviceInfo>>,
+    },
+    Shutdown,
 }
 
 /// Shared lock-free atomics read directly inside the real-time `cpal` audio callback.
@@ -65,7 +147,7 @@ impl Default for RealtimeAudioAtomics {
 /// Owns the `cpal::Stream` on a dedicated OS thread so `AudioEngine` stays `Send + Sync`.
 pub struct WasapiOutputHandle {
     pub info: OutputDeviceInfo,
-    shutdown_tx: Option<mpsc::Sender<()>>,
+    cmd_tx: Option<mpsc::Sender<OutputControlCommand>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -77,25 +159,36 @@ impl WasapiOutputHandle {
         consumer: ringbuf::HeapCons<f32>,
         atomics: Arc<RealtimeAudioAtomics>,
         ring_capacity_samples: usize,
+        preferred_device_name: Option<String>,
         on_rebuilt: F,
     ) -> CoreResult<Self>
     where
         F: Fn(ringbuf::HeapProd<f32>, OutputDeviceInfo) + Send + 'static,
     {
         let (init_tx, init_rx) = mpsc::channel::<CoreResult<OutputDeviceInfo>>();
-        let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<OutputControlCommand>();
 
         let thread = thread::Builder::new()
             .name("bitchord-wasapi-out".to_string())
             .spawn(move || {
-                let (mut stream, mut info, mut active_device_name) =
-                    match build_cpal_stream(consumer, Arc::clone(&atomics)) {
-                        Ok(triple) => triple,
-                        Err(e) => {
-                            let _ = init_tx.send(Err(e));
-                            return;
-                        }
-                    };
+                let mut preferred_device = preferred_device_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+
+                let (mut stream, mut info, mut active_device_name) = match build_cpal_stream(
+                    consumer,
+                    Arc::clone(&atomics),
+                    preferred_device.as_deref(),
+                    true,
+                ) {
+                    Ok(triple) => triple,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
                 if let Err(e) = stream.play() {
                     let _ = init_tx.send(Err(CoreError::AudioOutput(format!(
                         "Failed to start WASAPI output stream: {e}"
@@ -110,29 +203,125 @@ impl WasapiOutputHandle {
                 );
                 let _ = init_tx.send(Ok(info));
 
-                // Supervise the stream: wake immediately on shutdown, poll every 120ms for
-                // lock-free WASAPI invalidation events, and check every ~600ms if the Windows
-                // default output device changed (e.g. FxSound enabled or headset switched).
+                // Supervise the stream: wake immediately on control commands (SwitchDevice /
+                // Shutdown), poll every 120ms for lock-free WASAPI invalidation events, and
+                // check every ~600ms if the Windows default output device changed when using
+                // System Default (`preferred_device.is_none()`).
                 let mut poll_ticks: u32 = 0;
                 loop {
-                    match shutdown_rx.recv_timeout(Duration::from_millis(120)) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    match cmd_rx.recv_timeout(Duration::from_millis(120)) {
+                        Ok(OutputControlCommand::Shutdown)
+                        | Err(mpsc::RecvTimeoutError::Disconnected) => {
                             drop(stream);
                             return;
+                        }
+                        Ok(OutputControlCommand::SwitchDevice { device_name, reply }) => {
+                            let next_preferred = device_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+
+                            // Validate that the requested device exists BEFORE dropping the active stream.
+                            let host = cpal::default_host();
+                            if let Err(err) =
+                                find_cpal_output_device(&host, next_preferred.as_deref(), false)
+                            {
+                                let _ = reply.send(Err(err));
+                                continue;
+                            }
+
+                            tracing::info!(
+                                from = %active_device_name,
+                                to = %next_preferred.as_deref().unwrap_or("<Windows Default>"),
+                                "Switching WASAPI output device dynamically..."
+                            );
+                            drop(stream);
+
+                            let rb = HeapRb::<f32>::new(ring_capacity_samples.max(1024));
+                            let (new_prod, new_cons) = rb.split();
+                            match build_cpal_stream(
+                                new_cons,
+                                Arc::clone(&atomics),
+                                next_preferred.as_deref(),
+                                false,
+                            ) {
+                                Ok((new_stream, new_info, new_name)) => {
+                                    if let Err(e) = new_stream.play() {
+                                        let err = CoreError::AudioOutput(format!(
+                                            "Failed to start switched WASAPI stream: {e}"
+                                        ));
+                                        let _ = reply.send(Err(err));
+                                        // Attempt to restore previous device stream so playback isn't dead.
+                                        let rb_fb =
+                                            HeapRb::<f32>::new(ring_capacity_samples.max(1024));
+                                        let (fb_prod, fb_cons) = rb_fb.split();
+                                        if let Ok((fb_stream, fb_info, fb_name)) =
+                                            build_cpal_stream(
+                                                fb_cons,
+                                                Arc::clone(&atomics),
+                                                preferred_device.as_deref(),
+                                                true,
+                                            )
+                                        {
+                                            let _ = fb_stream.play();
+                                            on_rebuilt(fb_prod, fb_info);
+                                            stream = fb_stream;
+                                            info = fb_info;
+                                            active_device_name = fb_name;
+                                            continue;
+                                        }
+                                        return;
+                                    }
+                                    on_rebuilt(new_prod, new_info);
+                                    tracing::info!(
+                                        device = %new_name,
+                                        sample_rate = new_info.sample_rate,
+                                        channels = new_info.channels,
+                                        "Switched WASAPI output device seamlessly"
+                                    );
+                                    stream = new_stream;
+                                    info = new_info;
+                                    active_device_name = new_name;
+                                    preferred_device = next_preferred;
+                                    let _ = reply.send(Ok(new_info));
+                                }
+                                Err(err) => {
+                                    let _ = reply.send(Err(err));
+                                    let rb_fb = HeapRb::<f32>::new(ring_capacity_samples.max(1024));
+                                    let (fb_prod, fb_cons) = rb_fb.split();
+                                    if let Ok((fb_stream, fb_info, fb_name)) = build_cpal_stream(
+                                        fb_cons,
+                                        Arc::clone(&atomics),
+                                        preferred_device.as_deref(),
+                                        true,
+                                    ) {
+                                        let _ = fb_stream.play();
+                                        on_rebuilt(fb_prod, fb_info);
+                                        stream = fb_stream;
+                                        info = fb_info;
+                                        active_device_name = fb_name;
+                                        continue;
+                                    }
+                                    return;
+                                }
+                            }
+                            continue;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
 
                     poll_ticks = poll_ticks.wrapping_add(1);
                     let invalidated = atomics.device_invalidated.swap(false, Ordering::AcqRel);
-                    let default_changed = if !invalidated && poll_ticks % 5 == 0 {
-                        cpal::default_host()
-                            .default_output_device()
-                            .and_then(|d| d.name().ok())
-                            .is_some_and(|name| name != active_device_name)
-                    } else {
-                        false
-                    };
+                    let default_changed =
+                        if !invalidated && preferred_device.is_none() && poll_ticks % 5 == 0 {
+                            cpal::default_host()
+                                .default_output_device()
+                                .and_then(|d| d.name().ok())
+                                .is_some_and(|name| name != active_device_name)
+                        } else {
+                            false
+                        };
 
                     if !invalidated && !default_changed {
                         continue;
@@ -162,14 +351,25 @@ impl WasapiOutputHandle {
                     let mut rebuilt: Option<(Stream, OutputDeviceInfo, String)> = None;
                     for attempt in 0u32..12 {
                         if attempt > 0 {
-                            match shutdown_rx.recv_timeout(Duration::from_millis(180)) {
-                                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                            match cmd_rx.recv_timeout(Duration::from_millis(180)) {
+                                Ok(OutputControlCommand::Shutdown)
+                                | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                                Ok(OutputControlCommand::SwitchDevice { reply, .. }) => {
+                                    let _ = reply.send(Err(CoreError::AudioOutput(
+                                        "Audio device is currently recovering; please retry".to_string(),
+                                    )));
+                                }
                                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                             }
                         }
                         let rb = HeapRb::<f32>::new(ring_capacity_samples.max(1024));
                         let (new_prod, new_cons) = rb.split();
-                        match build_cpal_stream(new_cons, Arc::clone(&atomics)) {
+                        match build_cpal_stream(
+                            new_cons,
+                            Arc::clone(&atomics),
+                            preferred_device.as_deref(),
+                            true,
+                        ) {
                             Ok((new_stream, new_info, new_name)) => {
                                 if let Err(e) = new_stream.play() {
                                     tracing::warn!(%e, attempt, "Failed to start rebuilt WASAPI stream");
@@ -214,16 +414,37 @@ impl WasapiOutputHandle {
 
         Ok(Self {
             info,
-            shutdown_tx: Some(shutdown_tx),
+            cmd_tx: Some(cmd_tx),
             thread: Some(thread),
         })
+    }
+
+    /// Dynamically switches the active WASAPI output device without restarting the app.
+    /// Passing `None` switches back to the Windows System Default output device.
+    pub fn set_output_device(&mut self, device_name: Option<String>) -> CoreResult<OutputDeviceInfo> {
+        let tx = self.cmd_tx.as_ref().ok_or_else(|| {
+            CoreError::AudioOutput("Audio output supervisor thread is not running".to_string())
+        })?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(OutputControlCommand::SwitchDevice {
+            device_name,
+            reply: reply_tx,
+        })
+        .map_err(|_| {
+            CoreError::AudioOutput("Audio output supervisor channel closed".to_string())
+        })?;
+        let new_info = reply_rx.recv().map_err(|_| {
+            CoreError::AudioOutput("Audio output supervisor dropped switch reply".to_string())
+        })??;
+        self.info = new_info;
+        Ok(new_info)
     }
 }
 
 impl Drop for WasapiOutputHandle {
     fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(OutputControlCommand::Shutdown);
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -234,11 +455,11 @@ impl Drop for WasapiOutputHandle {
 fn build_cpal_stream(
     mut consumer: ringbuf::HeapCons<f32>,
     atomics: Arc<RealtimeAudioAtomics>,
+    preferred_device_name: Option<&str>,
+    allow_fallback_to_default: bool,
 ) -> CoreResult<(Stream, OutputDeviceInfo, String)> {
     let host = cpal::default_host();
-    let device = host.default_output_device().ok_or_else(|| {
-        CoreError::AudioOutput("No default audio output device available".to_string())
-    })?;
+    let device = find_cpal_output_device(&host, preferred_device_name, allow_fallback_to_default)?;
     let device_name = device
         .name()
         .unwrap_or_else(|_| "Default Output".to_string());

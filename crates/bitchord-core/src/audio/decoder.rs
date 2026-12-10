@@ -115,6 +115,7 @@ pub fn measure_audio_format(
 pub struct DecodedDeck {
     pub track: Track,
     pub format_info: AudioFormatInfo,
+    pub loudness_db: Option<f32>,
     format_reader: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
@@ -200,6 +201,7 @@ impl DecodedDeck {
         Ok(Self {
             track,
             format_info,
+            loudness_db: spec.loudness_db(),
             format_reader,
             decoder,
             track_id,

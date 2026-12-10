@@ -22,6 +22,7 @@ pub enum AudioSourceSpec {
         source_name: String,
         claimed_bitrate_kbps: Option<u32>,
         hint_extension: Option<String>,
+        loudness_db: Option<f32>,
     },
     File {
         path: PathBuf,
@@ -58,6 +59,13 @@ impl AudioSourceSpec {
                 claimed_bitrate_kbps,
                 ..
             } => *claimed_bitrate_kbps,
+            _ => None,
+        }
+    }
+
+    pub fn loudness_db(&self) -> Option<f32> {
+        match self {
+            Self::Http { loudness_db, .. } => *loudness_db,
             _ => None,
         }
     }

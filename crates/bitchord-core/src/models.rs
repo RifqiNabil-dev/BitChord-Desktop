@@ -1029,3 +1029,121 @@ pub struct BackupImportSummary {
     pub addons_count: usize,
     pub app_settings_count: usize,
 }
+
+/// Active WASAPI / system audio output device descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioOutputDevice {
+    pub name: String,
+    pub is_default: bool,
+    pub sample_rate_hz: Option<u32>,
+    pub channels: Option<u16>,
+}
+
+/// Built-in 7-band equalizer presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EqPreset {
+    #[default]
+    Flat,
+    BassBoost,
+    Vocal,
+    Treble,
+    Custom,
+}
+
+impl EqPreset {
+    /// Returns the 7-band gain curve in dB (`[60Hz, 150Hz, 400Hz, 1kHz, 2.4kHz, 6kHz, 15kHz]`)
+    /// for built-in presets, or `None` for `Custom`.
+    pub const fn gains_db(self) -> Option<[f32; 7]> {
+        match self {
+            Self::Flat => Some([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            Self::BassBoost => Some([6.0, 4.5, 2.0, 0.0, -0.5, 0.5, 1.0]),
+            Self::Vocal => Some([-2.0, -1.0, 2.0, 4.0, 3.5, 1.5, -1.0]),
+            Self::Treble => Some([-1.0, -0.5, 0.0, 1.0, 3.0, 5.0, 6.0]),
+            Self::Custom => None,
+        }
+    }
+}
+
+/// Persisted Playback & Audio DSP pipeline configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DspSettings {
+    #[serde(default)]
+    pub crossfade_seconds: f32,
+    #[serde(default)]
+    pub loudness_normalization_enabled: bool,
+    #[serde(default)]
+    pub skip_silence_enabled: bool,
+    /// Stereo left/right balance (`-1.0` = full left, `0.0` = center, `+1.0` = full right).
+    #[serde(default)]
+    pub balance: f32,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default)]
+    pub eq_preset: EqPreset,
+    /// 7-band gains in dB (`60Hz`, `150Hz`, `400Hz`, `1kHz`, `2.4kHz`, `6kHz`, `15kHz`), `-12..=+12 dB`.
+    #[serde(default)]
+    pub eq_bands_db: [f32; 7],
+    /// Selected WASAPI output device name (`None` = Windows System Default).
+    #[serde(default)]
+    pub output_device_name: Option<String>,
+}
+
+impl Default for DspSettings {
+    fn default() -> Self {
+        Self {
+            crossfade_seconds: 0.0,
+            loudness_normalization_enabled: false,
+            skip_silence_enabled: false,
+            balance: 0.0,
+            eq_enabled: false,
+            eq_preset: EqPreset::Flat,
+            eq_bands_db: [0.0; 7],
+            output_device_name: None,
+        }
+    }
+}
+
+impl DspSettings {
+    /// Clamps all numeric values into valid real-time DSP bounds and trims `output_device_name`.
+    pub fn normalized(&self) -> Self {
+        let mut bands = self.eq_bands_db;
+        for g in &mut bands {
+            if !g.is_finite() {
+                *g = 0.0;
+            } else {
+                *g = g.clamp(-12.0, 12.0);
+            }
+        }
+        let crossfade = if self.crossfade_seconds.is_finite() {
+            self.crossfade_seconds.clamp(0.0, 12.0)
+        } else {
+            0.0
+        };
+        let balance = if self.balance.is_finite() {
+            let b = self.balance.clamp(-1.0, 1.0);
+            if b.abs() < 1e-4 { 0.0 } else { b }
+        } else {
+            0.0
+        };
+        let output_device_name = self
+            .output_device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        Self {
+            crossfade_seconds: crossfade,
+            loudness_normalization_enabled: self.loudness_normalization_enabled,
+            skip_silence_enabled: self.skip_silence_enabled,
+            balance,
+            eq_enabled: self.eq_enabled,
+            eq_preset: self.eq_preset,
+            eq_bands_db: bands,
+            output_device_name,
+        }
+    }
+}

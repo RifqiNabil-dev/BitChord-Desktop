@@ -11,9 +11,9 @@ use bitchord_core::innertube::{
 };
 use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
-    AddonConfig, AddonResolutionMode, AudioFormatInfo, BackupImportSummary, DiscordRpcSettings,
-    DiscordRpcStatus, LyricDocument, PaletteColors, PlaybackState, QueueTimeline, RepeatMode,
-    ReplayStats, Track, YouTubeAccountSummary, YouTubeAuthStatus,
+    AddonConfig, AddonResolutionMode, AudioFormatInfo, AudioOutputDevice, BackupImportSummary,
+    DiscordRpcSettings, DiscordRpcStatus, DspSettings, LyricDocument, PaletteColors, PlaybackState,
+    QueueTimeline, RepeatMode, ReplayStats, Track, YouTubeAccountSummary, YouTubeAuthStatus,
 };
 use bitchord_core::CORE_VERSION;
 
@@ -261,6 +261,43 @@ pub fn set_muted(state: State<'_, AppState>, muted: bool) -> PlaybackState {
 #[tauri::command]
 pub fn set_crossfade_seconds(state: State<'_, AppState>, seconds: f32) -> PlaybackState {
     state.engine.set_crossfade_seconds(seconds)
+}
+
+#[tauri::command]
+pub fn list_audio_output_devices(
+    state: State<'_, AppState>,
+) -> Result<Vec<AudioOutputDevice>, IpcError> {
+    state
+        .engine
+        .list_audio_output_devices()
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn set_audio_output_device(
+    state: State<'_, AppState>,
+    device_name: Option<String>,
+) -> Result<Option<String>, IpcError> {
+    state
+        .engine
+        .set_audio_output_device(device_name)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_dsp_settings(state: State<'_, AppState>) -> Result<DspSettings, IpcError> {
+    state.engine.get_dsp_settings().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn update_dsp_settings(
+    state: State<'_, AppState>,
+    settings: DspSettings,
+) -> Result<DspSettings, IpcError> {
+    state
+        .engine
+        .update_dsp_settings(settings)
+        .map_err(Into::into)
 }
 
 #[tauri::command]

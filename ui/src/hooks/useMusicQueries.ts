@@ -10,6 +10,7 @@ import {
   getBrowseCategory,
   getDiscordRpcSettings,
   getDiscordRpcStatus,
+  getDspSettings,
   getExploreFeed,
   getHomeFeed,
   getLibraryAlbums,
@@ -24,6 +25,7 @@ import {
   importBackupData,
   installAddon,
   listAddons,
+  listAudioOutputDevices,
   listYouTubeAccounts,
   logoutYouTube,
   openYouTubeLogin,
@@ -34,12 +36,15 @@ import {
   searchTracks,
   setAddonQuality,
   setAddonResolutionMode,
+  setAudioOutputDevice,
   setTrackLiked,
   switchYouTubeAccount,
   toggleAddon,
   updateDiscordRpcSettings,
+  updateDspSettings,
   type AddonResolutionMode,
   type DiscordRpcSettings,
+  type DspSettings,
   type SearchFilter,
   type Track,
 } from '@/lib/tauri';
@@ -437,6 +442,47 @@ export function useImportBackupMutation() {
       qc.invalidateQueries({ queryKey: ['addon-resolution-mode'] });
       qc.invalidateQueries({ queryKey: ['discord-rpc-settings'] });
       qc.invalidateQueries({ queryKey: ['discord-rpc-status'] });
+      qc.invalidateQueries({ queryKey: ['dsp-settings'] });
+      qc.invalidateQueries({ queryKey: ['audio-output-devices'] });
+    },
+  });
+}
+
+export function useAudioOutputDevicesQuery() {
+  return useQuery({
+    queryKey: ['audio-output-devices'],
+    queryFn: listAudioOutputDevices,
+    staleTime: 15_000,
+  });
+}
+
+export function useSetAudioOutputDeviceMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (deviceName: string | null) => setAudioOutputDevice(deviceName),
+    onSuccess: (savedDeviceName) => {
+      qc.setQueryData<DspSettings | undefined>(['dsp-settings'], (prev) =>
+        prev ? { ...prev, outputDeviceName: savedDeviceName } : prev,
+      );
+      qc.invalidateQueries({ queryKey: ['audio-output-devices'] });
+    },
+  });
+}
+
+export function useDspSettingsQuery() {
+  return useQuery({
+    queryKey: ['dsp-settings'],
+    queryFn: getDspSettings,
+    staleTime: 60_000,
+  });
+}
+
+export function useUpdateDspSettingsMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (settings: DspSettings) => updateDspSettings(settings),
+    onSuccess: (saved) => {
+      qc.setQueryData(['dsp-settings'], saved);
     },
   });
 }
