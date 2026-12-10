@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 import {
   addLocalFolder,
@@ -15,6 +15,7 @@ import {
   getDspSettings,
   getExploreFeed,
   getHomeFeed,
+  getHomeFeedContinuation,
   getLibraryAlbums,
   getLibraryArtists,
   getLikedSongs,
@@ -74,9 +75,15 @@ export function useAppInfoQuery() {
 }
 
 export function useHomeFeedQuery() {
-  return useQuery({
+  return useInfiniteQuery({
     queryKey: ['home-feed'],
-    queryFn: getHomeFeed,
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam }) =>
+      pageParam ? getHomeFeedContinuation(pageParam) : getHomeFeed(),
+    getNextPageParam: (lastPage) =>
+      lastPage.continuation && lastPage.continuation.trim().length > 0
+        ? lastPage.continuation
+        : undefined,
     staleTime: 5 * 60_000,
     retry: 1,
   });

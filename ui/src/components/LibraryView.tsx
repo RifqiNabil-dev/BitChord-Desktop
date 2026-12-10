@@ -253,6 +253,10 @@ export function LibraryView({ section }: { section: NavSection }) {
   const setActiveSection = usePlayerStore((s) => s.setActiveSection);
   const openPlaylist = usePlayerStore((s) => s.openPlaylist);
   const { data: homeFeed } = useHomeFeedQuery();
+  const homeShelves = useMemo(
+    () => homeFeed?.pages.flatMap((page) => page.shelves) ?? [],
+    [homeFeed],
+  );
   const { data: authStatus } = useYouTubeAuthQuery();
   const { signIn } = useYouTubeAuthMutations();
   const signedIn = Boolean(authStatus?.signedIn);
@@ -562,9 +566,9 @@ export function LibraryView({ section }: { section: NavSection }) {
         ))}
 
       {section === 'library-made-for-you' &&
-        (homeFeed && homeFeed.shelves.length > 0 ? (
+        (homeShelves.length > 0 ? (
           <div>
-            {homeFeed.shelves.slice(0, 4).map((shelf, idx) => (
+            {homeShelves.slice(0, 4).map((shelf, idx) => (
               <CatalogShelfView
                 key={`mfy-${shelf.title}-${idx}`}
                 shelf={homeShelfToCatalog(shelf)}

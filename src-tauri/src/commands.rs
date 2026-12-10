@@ -74,6 +74,19 @@ pub async fn get_home_feed(state: State<'_, AppState>) -> Result<HomeFeed, IpcEr
 }
 
 #[tauri::command]
+pub async fn get_home_feed_continuation(
+    state: State<'_, AppState>,
+    continuation: String,
+) -> Result<HomeFeed, IpcError> {
+    state
+        .engine
+        .innertube
+        .browse_home_continuation(&continuation)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn get_moods_and_genres(
     state: State<'_, AppState>,
 ) -> Result<Vec<MoodCategoryGroup>, IpcError> {

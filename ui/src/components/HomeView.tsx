@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useRef } from 'react';
 import { ChevronRight, RefreshCw, Search, Sparkles } from 'lucide-react';
 import { CatalogShelfView } from '@/components/CatalogShelfView';
 import {
@@ -99,12 +100,23 @@ function recentToShelf(tracks: Track[]): CatalogShelf {
 }
 
 export function HomeView() {
-  const { data, isLoading, isError, error, refetch, isFetching } = useHomeFeedQuery();
+  const {
+    data,
+    isLoading,
+    isError,
+    error,
+    refetch,
+    isFetching,
+    fetchNextPage,
+    hasNextPage,
+    isFetchingNextPage,
+  } = useHomeFeedQuery();
   const { data: prefs } = useUiContentPreferencesQuery();
   const { t } = useI18n();
   const recentTracks = usePlayerStore((s) => s.recentTracks);
   const setActiveSection = usePlayerStore((s) => s.setActiveSection);
   const setReplayModalOpen = usePlayerStore((s) => s.setReplayModalOpen);
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
 
   const hideRecents = Boolean(prefs?.hideRecents);
   const hideVideosFromHome = Boolean(prefs?.hideVideosFromHome);
@@ -117,7 +129,40 @@ export function HomeView() {
   const { data: replayStats } = useReplayStatsQuery(currentYear, isDecember);
   const showReplayBanner = isDecember && Boolean(replayStats?.hasHistory);
 
-  const shelves = (data?.shelves ?? [])
+  const mergedHomeShelves = useMemo(() => {
+    const seenTitles = new Set<string>();
+    const merged: HomeShelf[] = [];
+    for (const page of data?.pages ?? []) {
+      for (const shelf of page.shelves) {
+        const normalizedTitle = shelf.title.trim().toLowerCase();
+        if (!normalizedTitle || seenTitles.has(normalizedTitle)) {
+          continue;
+        }
+        seenTitles.add(normalizedTitle);
+        merged.push(shelf);
+      }
+    }
+    return merged;
+  }, [data?.pages]);
+
+  useEffect(() => {
+    const sentinel = loadMoreRef.current;
+    if (!sentinel || !hasNextPage) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting) && hasNextPage && !isFetchingNextPage) {
+          void fetchNextPage();
+        }
+      },
+      { rootMargin: '400px 0px' },
+    );
+
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
+
+  const shelves = mergedHomeShelves
     .map((shelf) => {
       if (!hideVideosFromHome) return toCatalogShelf(shelf);
       const filteredTracks = shelf.tracks.filter((track) => !track.isVideo);
@@ -153,10 +198,10 @@ export function HomeView() {
         <button
           type="button"
           onClick={() => refetch()}
-          disabled={isFetching}
+          disabled={isFetching && !isFetchingNextPage}
           className="inline-flex items-center gap-1.5 rounded-full bg-[var(--systemQuinary)] px-3 py-1.5 type-callout-emphasized text-[var(--systemSecondary)] transition-colors hover:bg-[var(--systemQuaternary)] hover:text-[var(--systemPrimary)] disabled:opacity-50"
         >
-          <RefreshCw size={13} className={isFetching ? 'animate-spin' : ''} />
+          <RefreshCw size={13} className={isFetching && !isFetchingNextPage ? 'animate-spin' : ''} />
           <span>{t('homeRefresh')}</span>
         </button>
       </div>
@@ -278,6 +323,23 @@ export function HomeView() {
           {shelves.map((shelf, idx) => (
             <CatalogShelfView key={`${shelf.title}-${idx}`} shelf={shelf} />
           ))}
+
+          {isFetchingNextPage && (
+            <div className="space-y-3.5 px-[var(--body-gutter)] pt-9">
+              <div className="h-[22px] w-44 animate-pulse rounded-[4px] bg-[var(--skeleton-fill)]" />
+              <div className="grid grid-cols-4 gap-5 lg:grid-cols-5 xl:grid-cols-6">
+                {Array.from({ length: 6 }).map((_, card) => (
+                  <div key={card} className="space-y-2">
+                    <div className="aspect-square w-full animate-pulse rounded-[7px] bg-[var(--skeleton-fill)]" />
+                    <div className="h-3 w-3/4 animate-pulse rounded-[3px] bg-[var(--skeleton-fill)]" />
+                    <div className="h-3 w-1/2 animate-pulse rounded-[3px] bg-[var(--skeleton-fill)]" />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {hasNextPage && <div ref={loadMoreRef} className="h-6" aria-hidden="true" />}
         </div>
       )}
     </div>

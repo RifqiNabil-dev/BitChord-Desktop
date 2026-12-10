@@ -410,6 +410,7 @@ pub fn run() {
             commands::get_playlist_tracks,
             commands::set_track_liked,
             commands::get_home_feed,
+            commands::get_home_feed_continuation,
             commands::get_moods_and_genres,
             commands::get_explore_feed,
             commands::get_browse_category,

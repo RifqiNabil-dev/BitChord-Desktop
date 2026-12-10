@@ -601,6 +601,13 @@ export async function getHomeFeed(): Promise<HomeFeed> {
   return invoke<HomeFeed>('get_home_feed');
 }
 
+export async function getHomeFeedContinuation(continuation: string): Promise<HomeFeed> {
+  if (!isTauriRuntime() || !continuation.trim()) {
+    return { shelves: [], continuation: null };
+  }
+  return invoke<HomeFeed>('get_home_feed_continuation', { continuation });
+}
+
 export async function getMoodsAndGenres(): Promise<MoodCategoryGroup[]> {
   if (!isTauriRuntime()) {
     return [];

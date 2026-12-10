@@ -418,6 +418,26 @@ pub fn parse_two_row_item(item: &Value) -> Option<Track> {
         .collect::<Vec<_>>()
         .join(", ");
 
+    let video_type = item
+        .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+        .or_else(|| {
+            item.pointer("/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+        })
+        .and_then(Value::as_str);
+    let is_video = matches!(
+        video_type,
+        Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC")
+    ) || item
+        .pointer("/subtitle/runs")
+        .and_then(Value::as_array)
+        .is_some_and(|runs| {
+            runs.iter().any(|r| {
+                r.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("Video"))
+            })
+        });
+
     let thumbnail_url = item
         .get("thumbnailRenderer")
         .and_then(extract_best_thumbnail);
@@ -431,7 +451,7 @@ pub fn parse_two_row_item(item: &Value) -> Option<Track> {
         album_name: None,
         duration_ms: None,
         thumbnail_url,
-        is_video: false,
+        is_video,
         is_explicit: has_explicit_badge(item),
         queue_tier: QueueTier::Context,
         queue_entry_id: None,
@@ -554,7 +574,10 @@ fn classify_browse_kind(page_type: Option<&str>, browse_id: &str) -> Option<Cata
                 Some(CatalogItemKind::Album)
             } else if browse_id.starts_with("UC") {
                 Some(CatalogItemKind::Artist)
-            } else if browse_id.starts_with("VL") || browse_id.starts_with("PL") {
+            } else if browse_id.starts_with("VL")
+                || browse_id.starts_with("PL")
+                || browse_id.starts_with("RD")
+            {
                 Some(CatalogItemKind::Playlist)
             } else {
                 None
@@ -745,7 +768,7 @@ pub fn parse_home_feed(root: &Value) -> HomeFeed {
                     .and_then(extract_text)
                     .unwrap_or_else(|| "Recommended".to_string());
                 let lower = title.to_ascii_lowercase();
-                if lower.contains("video") || lower.contains("podcast") {
+                if lower.contains("podcast") {
                     continue;
                 }
                 let mut tracks = Vec::new();
@@ -758,22 +781,29 @@ pub fn parse_home_feed(root: &Value) -> HomeFeed {
                     for item in items {
                         if let Some(resp) = item.get("musicResponsiveListItemRenderer") {
                             if let Some(t) = parse_responsive_list_item(resp) {
-                                if !t.is_video {
-                                    catalog_items.push(track_to_catalog_item(&t));
-                                    tracks.push(t);
-                                }
+                                catalog_items.push(track_to_catalog_item(&t));
+                                tracks.push(t);
                             } else if let Some(ci) = parse_responsive_catalog_item(resp) {
-                                catalog_items.push(ci);
+                                if matches!(
+                                    ci.kind,
+                                    CatalogItemKind::Album
+                                        | CatalogItemKind::Artist
+                                        | CatalogItemKind::Playlist
+                                ) {
+                                    catalog_items.push(ci);
+                                }
                             }
                         } else if let Some(two_row) = item.get("musicTwoRowItemRenderer") {
                             if let Some(t) = parse_two_row_item(two_row) {
-                                if !t.is_video {
-                                    catalog_items.push(track_to_catalog_item(&t));
-                                    tracks.push(t);
-                                }
+                                catalog_items.push(track_to_catalog_item(&t));
+                                tracks.push(t);
                             } else if let Some(ci) = parse_two_row_catalog_item(two_row) {
-                                if matches!(ci.kind, CatalogItemKind::Album | CatalogItemKind::Artist)
-                                {
+                                if matches!(
+                                    ci.kind,
+                                    CatalogItemKind::Album
+                                        | CatalogItemKind::Artist
+                                        | CatalogItemKind::Playlist
+                                ) {
                                     catalog_items.push(ci);
                                 }
                             }
@@ -794,26 +824,37 @@ pub fn parse_home_feed(root: &Value) -> HomeFeed {
                     .get("title")
                     .and_then(extract_text)
                     .unwrap_or_else(|| "Tracks".to_string());
+                if title.to_ascii_lowercase().contains("podcast") {
+                    continue;
+                }
                 let mut tracks = Vec::new();
                 let mut catalog_items = Vec::new();
                 if let Some(items) = shelf.get("contents").and_then(Value::as_array) {
                     for item in items {
                         if let Some(resp) = item.get("musicResponsiveListItemRenderer") {
                             if let Some(t) = parse_responsive_list_item(resp) {
-                                if !t.is_video {
-                                    catalog_items.push(track_to_catalog_item(&t));
-                                    tracks.push(t);
+                                catalog_items.push(track_to_catalog_item(&t));
+                                tracks.push(t);
+                            } else if let Some(ci) = parse_responsive_catalog_item(resp) {
+                                if matches!(
+                                    ci.kind,
+                                    CatalogItemKind::Album
+                                        | CatalogItemKind::Artist
+                                        | CatalogItemKind::Playlist
+                                ) {
+                                    catalog_items.push(ci);
                                 }
                             }
                         }
                     }
                 }
-                if !tracks.is_empty() {
+                if !tracks.is_empty() || !catalog_items.is_empty() {
+                    let layout = infer_shelf_layout(&catalog_items, true);
                     shelves.push(HomeShelf {
                         title,
                         tracks,
                         items: catalog_items,
-                        layout: "tracks".to_string(),
+                        layout,
                     });
                 }
             }
@@ -2443,5 +2484,166 @@ mod tests {
         assert_eq!(item.browse_id, "FEmusic_moods_and_genres_category");
         assert_eq!(item.params.as_deref(), Some("ggMPOg1uX1JOQWZFeDByc2Jm"));
         assert_eq!(item.thumbnail_url, None);
+    }
+
+    #[test]
+    fn test_parse_home_feed_playlists_videos_and_continuation() {
+        let initial_home = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Mixed for you" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "My Supermix" }] },
+                                                        "subtitle": { "runs": [{ "text": "Radiohead, Coldplay and more" }] },
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "VLRDTMAK5uy_supermix",
+                                                                "browseEndpointContextSupportedConfigs": {
+                                                                    "browseEndpointContextMusicConfig": {
+                                                                        "pageType": "MUSIC_PAGE_TYPE_PLAYLIST"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Music videos for you" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Paranoid Android" }] },
+                                                        "subtitle": { "runs": [{ "text": "Radiohead" }, { "text": " • " }, { "text": "Video" }] },
+                                                        "navigationEndpoint": {
+                                                            "watchEndpoint": {
+                                                                "videoId": "fHiGbolFFGw",
+                                                                "watchEndpointMusicSupportedConfigs": {
+                                                                    "watchEndpointMusicConfig": {
+                                                                        "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Popular podcasts" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Tech Talk" }] },
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "VLPL_podcast",
+                                                                "browseEndpointContextSupportedConfigs": {
+                                                                    "browseEndpointContextMusicConfig": {
+                                                                        "pageType": "MUSIC_PAGE_TYPE_PLAYLIST"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ],
+                                    "continuations": [{
+                                        "nextContinuationData": { "continuation": "CONT_PAGE_2" }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let feed = parse_home_feed(&initial_home);
+        assert_eq!(feed.continuation.as_deref(), Some("CONT_PAGE_2"));
+        // Podcasts shelf must remain filtered out, while playlists and videos pass through.
+        assert_eq!(feed.shelves.len(), 2);
+        assert_eq!(feed.shelves[0].title, "Mixed for you");
+        assert_eq!(feed.shelves[0].items.len(), 1);
+        assert_eq!(feed.shelves[0].items[0].kind, CatalogItemKind::Playlist);
+        assert_eq!(feed.shelves[0].items[0].id, "VLRDTMAK5uy_supermix");
+        assert_eq!(feed.shelves[0].items[0].title, "My Supermix");
+
+        assert_eq!(feed.shelves[1].title, "Music videos for you");
+        assert_eq!(feed.shelves[1].tracks.len(), 1);
+        assert_eq!(feed.shelves[1].tracks[0].video_id, "fHiGbolFFGw");
+        assert!(feed.shelves[1].tracks[0].is_video);
+
+        // Continuation response (`continuationContents.sectionListContinuation`)
+        let continuation_resp = json!({
+            "continuationContents": {
+                "sectionListContinuation": {
+                    "contents": [
+                        {
+                            "musicCarouselShelfRenderer": {
+                                "header": {
+                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                        "title": { "runs": [{ "text": "Featured playlists" }] }
+                                    }
+                                },
+                                "contents": [{
+                                    "musicResponsiveListItemRenderer": {
+                                        "navigationEndpoint": {
+                                            "browseEndpoint": {
+                                                "browseId": "VLPL_featured_1",
+                                                "browseEndpointContextSupportedConfigs": {
+                                                    "browseEndpointContextMusicConfig": {
+                                                        "pageType": "MUSIC_PAGE_TYPE_PLAYLIST"
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        "flexColumns": [
+                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Indie Essentials" }] } } },
+                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "YouTube Music" }] } } }
+                                        ]
+                                    }
+                                }]
+                            }
+                        }
+                    ],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "CONT_PAGE_3" }
+                    }]
+                }
+            }
+        });
+
+        let next_feed = parse_home_feed(&continuation_resp);
+        assert_eq!(next_feed.continuation.as_deref(), Some("CONT_PAGE_3"));
+        assert_eq!(next_feed.shelves.len(), 1);
+        assert_eq!(next_feed.shelves[0].title, "Featured playlists");
+        assert_eq!(next_feed.shelves[0].items.len(), 1);
+        assert_eq!(next_feed.shelves[0].items[0].kind, CatalogItemKind::Playlist);
+        assert_eq!(next_feed.shelves[0].items[0].id, "VLPL_featured_1");
+        assert_eq!(next_feed.shelves[0].items[0].title, "Indie Essentials");
     }
 }

@@ -245,19 +245,39 @@ impl InnerTubeClient {
     async fn post_music(
         &self,
         endpoint: &str,
+        extra_body: serde_json::Map<String, Value>,
+        anonymous: bool,
+        omit_gl_for_search: bool,
+    ) -> CoreResult<Value> {
+        self.post_music_with_query(endpoint, &[], extra_body, anonymous, omit_gl_for_search)
+            .await
+    }
+
+    /// Executes a `POST https://music.youtube.com/youtubei/v1/<endpoint>` request with optional
+    /// additional URL query parameters (e.g. `ctoken`, `continuation`, `type=next`).
+    async fn post_music_with_query(
+        &self,
+        endpoint: &str,
+        extra_query: &[(&str, &str)],
         mut extra_body: serde_json::Map<String, Value>,
         anonymous: bool,
         omit_gl_for_search: bool,
     ) -> CoreResult<Value> {
-        let url = format!("{MUSIC_BASE}/{endpoint}?prettyPrint=false&hl={}", self.hl);
+        let url = format!("{MUSIC_BASE}/{endpoint}");
         extra_body.insert(
             "context".to_string(),
             self.build_web_remix_context(omit_gl_for_search),
         );
 
+        let mut query_params: Vec<(&str, &str)> = Vec::with_capacity(2 + extra_query.len());
+        query_params.push(("prettyPrint", "false"));
+        query_params.push(("hl", self.hl.as_str()));
+        query_params.extend_from_slice(extra_query);
+
         let mut req = self
             .http
             .post(&url)
+            .query(&query_params)
             .header(USER_AGENT, WEB_USER_AGENT)
             .header("X-YouTube-Client-Name", WEB_REMIX_CLIENT_ID)
             .header("X-YouTube-Client-Version", &self.client_version)
@@ -321,6 +341,25 @@ impl InnerTubeClient {
             body.insert("params".to_string(), json!(p));
         }
         self.post_music("browse", body, false, false).await
+    }
+
+    /// Calls `POST /youtubei/v1/browse` for pagination continuations (`ctoken`, `continuation`, `type=next`).
+    pub async fn browse_continuation(&self, continuation: &str) -> CoreResult<Value> {
+        let trimmed = continuation.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "continuation token cannot be empty".to_string(),
+            ));
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("continuation".to_string(), json!(trimmed));
+        let extra_query = [
+            ("ctoken", trimmed),
+            ("continuation", trimmed),
+            ("type", "next"),
+        ];
+        self.post_music_with_query("browse", &extra_query, body, false, false)
+            .await
     }
 
     /// Calls `POST /youtubei/v1/account/account_menu` (signed-in `WEB_REMIX`).
@@ -406,6 +445,12 @@ impl InnerTubeClient {
     /// Fetches and parses YouTube Music's Home Feed (`FEmusic_home`).
     pub async fn browse_home(&self) -> CoreResult<HomeFeed> {
         let raw = self.browse(BROWSE_HOME_ID, None).await?;
+        Ok(parse_home_feed(&raw))
+    }
+
+    /// Fetches and parses a continuation page of YouTube Music's Home Feed (`FEmusic_home`).
+    pub async fn browse_home_continuation(&self, continuation: &str) -> CoreResult<HomeFeed> {
+        let raw = self.browse_continuation(continuation).await?;
         Ok(parse_home_feed(&raw))
     }
 
