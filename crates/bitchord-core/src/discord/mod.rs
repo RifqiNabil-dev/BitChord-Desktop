@@ -15,6 +15,9 @@ use crate::models::{
 };
 
 const MAX_DISCORD_FIELD_LEN: usize = 128;
+/// Discord RPC `status_display_type = 2` (`Details`) displays the song title (`details`)
+/// in compact user status lines (member list / friend list) instead of the app name.
+const STATUS_DISPLAY_TYPE_DETAILS: u8 = 2;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(15);
 const WORKER_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -26,7 +29,7 @@ pub struct DiscordPresenceSnapshot {
     pub details: String,
     pub state: String,
     pub large_image: Option<String>,
-    pub large_text: String,
+    pub large_text: Option<String>,
     pub small_image: Option<String>,
     pub small_text: String,
     pub start_timestamp: Option<i64>,
@@ -63,23 +66,34 @@ fn resolve_artwork_url(raw: Option<&str>) -> Option<String> {
 }
 
 /// Formats `assets.large_text` for Discord Rich Presence.
+///
+/// Discord renders `large_text` as the third line in Listening cards, so we omit it when the
+/// album name duplicates the track title (common on singles) or is absent.
 pub fn format_large_text(
     track: &Track,
     audio_format: Option<&AudioFormatInfo>,
     show_lossless_badge: bool,
-) -> String {
+) -> Option<String> {
     if show_lossless_badge {
         if let Some(fmt) = audio_format {
             if fmt.is_lossless {
                 let label = format!("{} • BitChord", fmt.badge_label());
-                return normalize_discord_field(&label, "BitChord");
+                return Some(normalize_discord_field(&label, "BitChord"));
             }
         }
     }
-    if let Some(album) = track.album_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        return normalize_discord_field(album, "BitChord");
+    let title = track.title.trim();
+    if let Some(album) = track
+        .album_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !album.eq_ignore_ascii_case(title) {
+            return Some(normalize_discord_field(album, "BitChord"));
+        }
     }
-    "BitChord".to_string()
+    None
 }
 
 /// Computes the desired Discord Rich Presence snapshot for a given playback state and settings.
@@ -324,15 +338,13 @@ fn presence_dedup_key(playback: &PlaybackState, settings: &DiscordRpcSettings) -
     )
 }
 
-fn push_snapshot(
-    client: &mut DiscordIpcClient,
-    snapshot: &DiscordPresenceSnapshot,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut assets = Assets::new()
-        .large_text(&snapshot.large_text)
-        .small_text(&snapshot.small_text);
+fn build_set_activity_payload(snapshot: &DiscordPresenceSnapshot) -> serde_json::Value {
+    let mut assets = Assets::new().small_text(&snapshot.small_text);
     if let Some(ref large_img) = snapshot.large_image {
         assets = assets.large_image(large_img);
+    }
+    if let Some(ref large_txt) = snapshot.large_text {
+        assets = assets.large_text(large_txt);
     }
     if let Some(ref small_img) = snapshot.small_image {
         assets = assets.small_image(small_img);
@@ -355,7 +367,31 @@ fn push_snapshot(
         activity = activity.timestamps(ts);
     }
 
-    client.set_activity(activity)
+    let mut activity_json =
+        serde_json::to_value(activity).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = activity_json.as_object_mut() {
+        obj.insert(
+            "status_display_type".to_string(),
+            serde_json::json!(STATUS_DISPLAY_TYPE_DETAILS),
+        );
+    }
+
+    serde_json::json!({
+        "cmd": "SET_ACTIVITY",
+        "args": {
+            "pid": std::process::id(),
+            "activity": activity_json,
+        },
+        "nonce": uuid::Uuid::new_v4().to_string(),
+    })
+}
+
+fn push_snapshot(
+    client: &mut DiscordIpcClient,
+    snapshot: &DiscordPresenceSnapshot,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = build_set_activity_payload(snapshot);
+    client.send(payload, 1)
 }
 
 fn disconnect_client(client: &mut Option<DiscordIpcClient>, clear_first: bool) {
@@ -653,7 +689,10 @@ mod tests {
             snap.large_image.as_deref(),
             Some("https://lh3.googleusercontent.com/cover=w512-h512")
         );
-        assert_eq!(snap.large_text, "FLAC 24-bit/96kHz • BitChord");
+        assert_eq!(
+            snap.large_text.as_deref(),
+            Some("FLAC 24-bit/96kHz • BitChord")
+        );
         assert_eq!(snap.small_text, "Playing on BitChord");
         assert_eq!(snap.start_timestamp, Some(now - 65));
         assert_eq!(snap.end_timestamp, Some((now - 65) + 354));
@@ -664,7 +703,27 @@ mod tests {
         let settings = DiscordRpcSettings::default();
         let state = playback(PlaybackStatus::Playing, 10_000, 354_000, Some(lossy_format()));
         let snap = build_presence_snapshot(&state, &settings, 1_700_000_000).unwrap();
-        assert_eq!(snap.large_text, "A Night at the Opera");
+        assert_eq!(snap.large_text.as_deref(), Some("A Night at the Opera"));
+    }
+
+    #[test]
+    fn test_single_with_same_album_and_title_omits_large_text() {
+        let settings = DiscordRpcSettings::default();
+        let mut state = playback(PlaybackStatus::Playing, 33_000, 312_000, Some(lossy_format()));
+        if let Some(ref mut track) = state.current_track {
+            track.title = "Negoro Angin".to_string();
+            track.artist = "Denny Caknan".to_string();
+            track.album_name = Some("Negoro Angin".to_string());
+        }
+        let snap = build_presence_snapshot(&state, &settings, 1_700_000_000).unwrap();
+        assert_eq!(snap.details, "Negoro Angin");
+        assert_eq!(snap.state, "Denny Caknan");
+        assert_eq!(snap.large_text, None);
+
+        let payload = build_set_activity_payload(&snap);
+        assert!(payload["args"]["activity"]["assets"]
+            .get("large_text")
+            .is_none());
     }
 
     #[test]
@@ -710,5 +769,19 @@ mod tests {
         let norm = normalize_discord_field(&long, "Fallback");
         assert_eq!(norm.chars().count(), MAX_DISCORD_FIELD_LEN);
         assert!(norm.ends_with('…'));
+    }
+
+    #[test]
+    fn test_set_activity_payload_uses_details_status_display_type() {
+        let settings = DiscordRpcSettings::default();
+        let state = playback(PlaybackStatus::Playing, 15_000, 354_000, Some(lossless_format()));
+        let snap = build_presence_snapshot(&state, &settings, 1_700_000_000).unwrap();
+        let payload = build_set_activity_payload(&snap);
+
+        assert_eq!(payload["cmd"], "SET_ACTIVITY");
+        assert_eq!(payload["args"]["activity"]["type"], 2);
+        assert_eq!(payload["args"]["activity"]["status_display_type"], 2);
+        assert_eq!(payload["args"]["activity"]["details"], "Bohemian Rhapsody");
+        assert_eq!(payload["args"]["activity"]["state"], "Queen");
     }
 }
