@@ -341,6 +341,61 @@ impl PlaybackHistoryTracker {
     }
 }
 
+/// Converts a resolved add-on or InnerTube stream into an `AudioSourceSpec` ready for `AudioEngine`.
+fn resolved_source_to_audio_spec(resolved: ResolvedSource) -> AudioSourceSpec {
+    match resolved {
+        ResolvedSource::Addon {
+            addon_name,
+            stream_url,
+            audio_format,
+            mut headers,
+            ..
+        } => {
+            headers
+                .entry("User-Agent".to_string())
+                .or_insert_with(|| "BitChord/0.1".to_string());
+            let ext = audio_format.codec.to_ascii_lowercase();
+            AudioSourceSpec::Http {
+                url: stream_url,
+                headers,
+                content_length: None,
+                source_name: addon_name,
+                claimed_bitrate_kbps: audio_format.bitrate_kbps,
+                hint_extension: if ext.is_empty() || ext == "unknown" {
+                    None
+                } else {
+                    Some(ext)
+                },
+                loudness_db: None,
+            }
+        }
+        ResolvedSource::InnerTube(stream) => {
+            // Both WebM/Opus 48 kHz (`mkv` + pure-Rust Opus decoder) and MP4/AAC
+            // (`isomp4` + `aac`) are decoded natively by `DecodedDeck`.
+            let lower_mime = stream.mime_type.to_ascii_lowercase();
+            let ext = if lower_mime.contains("webm") || stream.codec.eq_ignore_ascii_case("opus") {
+                Some("webm".to_string())
+            } else if lower_mime.contains("mp4") || stream.codec.eq_ignore_ascii_case("aac") {
+                Some("m4a".to_string())
+            } else {
+                None
+            };
+
+            let source_name = stream.telemetry_source_label();
+
+            AudioSourceSpec::Http {
+                url: stream.url,
+                headers: stream.headers,
+                content_length: stream.content_length,
+                source_name,
+                claimed_bitrate_kbps: Some(stream.bitrate_kbps),
+                hint_extension: ext,
+                loudness_db: stream.loudness_db,
+            }
+        }
+    }
+}
+
 /// Push events emitted by `PlayerEngine` for UI / SMTC / CLI subscribers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "camelCase")]
@@ -348,6 +403,7 @@ pub enum EngineEvent {
     StateChanged(PlaybackState),
     TrackChanged(Option<Track>),
     TrackEnded(PlaybackState),
+    PlaybackError { message: String, state: PlaybackState },
     Progress { position_ms: u64, duration_ms: u64 },
     VolumeChanged { volume: f32, muted: bool },
     AudioFormatChanged(Option<AudioFormatInfo>),
@@ -413,6 +469,7 @@ pub struct PlayerEngine {
     played_session_ids: Arc<Mutex<HashSet<String>>>,
     autoplay_fetch_gen: Arc<AtomicU64>,
     play_request_gen: Arc<AtomicU64>,
+    playback_session_id: Arc<AtomicU64>,
     prebuffered_entry_key: Arc<Mutex<Option<String>>>,
     prebuffer_in_flight_key: Arc<Mutex<Option<String>>>,
     runtime_handle: Arc<RwLock<Option<tokio::runtime::Handle>>>,
@@ -477,6 +534,8 @@ impl PlayerEngine {
         let played_session_ids = Arc::new(Mutex::new(HashSet::new()));
         let autoplay_fetch_gen = Arc::new(AtomicU64::new(0));
         let play_request_gen = Arc::new(AtomicU64::new(0));
+        let playback_session_id = Arc::new(AtomicU64::new(1));
+        let recovered_session_id = Arc::new(AtomicU64::new(0));
         let prebuffered_entry_key = Arc::new(Mutex::new(None));
         let prebuffer_in_flight_key = Arc::new(Mutex::new(None));
         let runtime_handle: Arc<RwLock<Option<tokio::runtime::Handle>>> =
@@ -501,11 +560,17 @@ impl PlayerEngine {
         let history_cb = Arc::clone(&history_tracker);
         let played_cb = Arc::clone(&played_session_ids);
         let autoplay_gen_cb = Arc::clone(&autoplay_fetch_gen);
+        let play_gen_cb = Arc::clone(&play_request_gen);
+        let session_id_cb = Arc::clone(&playback_session_id);
+        let recovered_session_cb = Arc::clone(&recovered_session_id);
         let prebuf_key_cb = Arc::clone(&prebuffered_entry_key);
         let rt_cb = Arc::clone(&runtime_handle);
         let innertube_cb = innertube.clone();
+        let source_resolver_cb = source_resolver.clone();
+        let weak_audio_cb = audio.downgrade();
         audio.set_event_callback(move |ev| match ev {
             AudioPipelineEvent::TrackPromoted { track, format } => {
+                session_id_cb.fetch_add(1, Ordering::AcqRel);
                 if let Ok(mut key) = prebuf_key_cb.lock() {
                     *key = None;
                 }
@@ -564,6 +629,7 @@ impl PlayerEngine {
                 }
             }
             AudioPipelineEvent::TrackReplayed(state) => {
+                session_id_cb.fetch_add(1, Ordering::AcqRel);
                 if let Some(ref track) = state.current_track {
                     if let Ok(mut tracker) = history_cb.lock() {
                         let source_name = state
@@ -594,13 +660,178 @@ impl PlayerEngine {
                 });
                 let _ = events_cb.send(EngineEvent::TrackEnded(state));
             }
-            AudioPipelineEvent::Error { message, state } => {
+            AudioPipelineEvent::Error {
+                message,
+                state,
+                recoverable,
+            } => {
+                let last_pos_ms = state.position_ms;
+                let recovery_track = state
+                    .current_track
+                    .clone()
+                    .filter(|t| !t.video_id.trim().is_empty() && !is_local_track_id(&t.video_id));
+                let cur_session = session_id_cb.load(Ordering::Acquire);
+                let can_attempt_recovery = recoverable && last_pos_ms > 0 && recovery_track.is_some();
+
+                let runtime_opt = if can_attempt_recovery {
+                    rt_cb.read().ok().and_then(|g| g.clone())
+                } else {
+                    None
+                };
+                let audio_opt = if runtime_opt.is_some() {
+                    weak_audio_cb.upgrade()
+                } else {
+                    None
+                };
+
+                if let (Some(track), Some(rt_handle), Some(audio_engine)) =
+                    (recovery_track, runtime_opt, audio_opt)
+                {
+                    let prev_recovered = recovered_session_cb.swap(cur_session, Ordering::AcqRel);
+                    if prev_recovered != cur_session {
+                        tracing::warn!(
+                            video_id = %track.video_id,
+                            last_pos_ms,
+                            %message,
+                            "Mid-playback stream error detected; attempting single transparent auto-recovery"
+                        );
+                        let expected_play_gen = play_gen_cb.load(Ordering::Acquire);
+                        let was_lossless = state
+                            .audio_format
+                            .as_ref()
+                            .is_some_and(|f| f.is_lossless);
+
+                        // Show Buffering at the exact interrupted position instead of Stopped/Error.
+                        let buffering_state = audio_engine.mark_buffering_at(last_pos_ms);
+                        let _ = events_cb.send(EngineEvent::StateChanged(buffering_state));
+
+                        let it = innertube_cb.clone();
+                        let resolver = source_resolver_cb.clone();
+                        let ev_tx = events_cb.clone();
+                        let discord = Arc::clone(&discord_cb);
+                        let db_rec = Arc::clone(&db_cb);
+                        let history = Arc::clone(&history_cb);
+                        let play_gen_arc = Arc::clone(&play_gen_cb);
+                        let session_arc = Arc::clone(&session_id_cb);
+                        let rt_for_deck = rt_handle.clone();
+
+                        rt_handle.spawn(async move {
+                            // Invalidate stale cached stream URL so StreamResolver fetches a fresh URL.
+                            it.stream_resolver.invalidate_video(&track.video_id);
+
+                            let resolved_res = if was_lossless {
+                                match resolver.resolve_addons_only(&track, true, true).await {
+                                    Ok(Some(addon_src)) => Ok(addon_src),
+                                    _ => resolver.resolve_innertube_only(&track).await,
+                                }
+                            } else {
+                                resolver.resolve_innertube_only(&track).await
+                            };
+
+                            let is_stale = || {
+                                play_gen_arc.load(Ordering::Acquire) != expected_play_gen
+                                    || session_arc.load(Ordering::Acquire) != cur_session
+                            };
+
+                            if is_stale() {
+                                return;
+                            }
+
+                            let recovery_result: CoreResult<AudioFormatInfo> = match resolved_res {
+                                Ok(resolved) => {
+                                    let spec = resolved_source_to_audio_spec(resolved);
+                                    let start_paused = audio_engine.playback_state().status
+                                        == PlaybackStatus::Paused;
+                                    match run_blocking_audio(|| {
+                                        audio_engine.load_and_play_at(
+                                            spec,
+                                            track.clone(),
+                                            Some(rt_for_deck),
+                                            Some(last_pos_ms),
+                                            start_paused,
+                                        )
+                                    }) {
+                                        Ok(format_info) => {
+                                            // Ensure playback did not silently restart from 0ms.
+                                            let st_after = audio_engine.playback_state();
+                                            if last_pos_ms > 1_000 && st_after.position_ms == 0 {
+                                                run_blocking_audio(|| {
+                                                    audio_engine.seek_to(last_pos_ms)
+                                                })
+                                                .map(|_| format_info)
+                                            } else {
+                                                Ok(format_info)
+                                            }
+                                        }
+                                        Err(err) => Err(err),
+                                    }
+                                }
+                                Err(err) => Err(err),
+                            };
+
+                            if is_stale() {
+                                return;
+                            }
+
+                            match recovery_result {
+                                Ok(format_info) => {
+                                    let recovered_state = audio_engine.playback_state();
+                                    tracing::info!(
+                                        video_id = %track.video_id,
+                                        resumed_position_ms = recovered_state.position_ms,
+                                        source = %format_info.source_name,
+                                        "Mid-playback stream auto-recovery succeeded"
+                                    );
+                                    if recovered_state.status == PlaybackStatus::Playing {
+                                        if let Ok(mut tracker) = history.lock() {
+                                            tracker.resume();
+                                        }
+                                    }
+                                    discord.notify_seek(recovered_state.clone());
+                                    let _ = ev_tx.send(EngineEvent::AudioFormatChanged(Some(
+                                        format_info,
+                                    )));
+                                    let _ = ev_tx.send(EngineEvent::Progress {
+                                        position_ms: recovered_state.position_ms,
+                                        duration_ms: recovered_state.duration_ms,
+                                    });
+                                    let _ = ev_tx.send(EngineEvent::StateChanged(recovered_state));
+                                }
+                                Err(rec_err) => {
+                                    tracing::warn!(
+                                        video_id = %track.video_id,
+                                        last_pos_ms,
+                                        %rec_err,
+                                        original_error = %message,
+                                        "Mid-playback stream auto-recovery failed; emitting PlaybackError"
+                                    );
+                                    if let Ok(mut tracker) = history.lock() {
+                                        tracker.pause(&db_rec);
+                                    }
+                                    let failed_state = audio_engine.mark_stopped_at(last_pos_ms);
+                                    discord.update_playback(failed_state.clone());
+                                    let _ = ev_tx
+                                        .send(EngineEvent::StateChanged(failed_state.clone()));
+                                    let _ = ev_tx.send(EngineEvent::PlaybackError {
+                                        message: format!(
+                                            "{rec_err} (after mid-stream error: {message})"
+                                        ),
+                                        state: failed_state,
+                                    });
+                                }
+                            }
+                        });
+                        return;
+                    }
+                }
+
                 if let Ok(mut tracker) = history_cb.lock() {
                     tracker.pause(&db_cb);
                 }
                 tracing::warn!(%message, "Audio pipeline reported playback error");
                 discord_cb.update_playback(state.clone());
-                let _ = events_cb.send(EngineEvent::StateChanged(state));
+                let _ = events_cb.send(EngineEvent::StateChanged(state.clone()));
+                let _ = events_cb.send(EngineEvent::PlaybackError { message, state });
             }
         });
 
@@ -619,6 +850,7 @@ impl PlayerEngine {
             played_session_ids,
             autoplay_fetch_gen,
             play_request_gen,
+            playback_session_id,
             prebuffered_entry_key,
             prebuffer_in_flight_key,
             runtime_handle,
@@ -661,6 +893,8 @@ impl PlayerEngine {
     }
 
     pub fn stop(&self) -> PlaybackState {
+        self.play_request_gen.fetch_add(1, Ordering::AcqRel);
+        self.playback_session_id.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut key) = self.prebuffered_entry_key.lock() {
             *key = None;
         }
@@ -991,6 +1225,7 @@ impl PlayerEngine {
         force_refresh_autoplay: bool,
     ) -> CoreResult<AudioFormatInfo> {
         let req_gen = self.play_request_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.playback_session_id.fetch_add(1, Ordering::AcqRel);
 
         // Capture the active Tokio runtime handle so decoder-thread callbacks
         // (gapless TrackPromoted) can spawn async AutoPlay top-ups.
@@ -1469,6 +1704,7 @@ impl PlayerEngine {
         let was_paused = latest_state.status == PlaybackStatus::Paused;
 
         let rt_handle = tokio::runtime::Handle::current();
+        self.playback_session_id.fetch_add(1, Ordering::AcqRel);
         let format_info = run_blocking_audio(|| {
             self.audio.load_and_play_at(
                 spec,
@@ -1531,6 +1767,7 @@ impl PlayerEngine {
         let was_paused = latest_state.status == PlaybackStatus::Paused;
 
         let rt_handle = tokio::runtime::Handle::current();
+        self.playback_session_id.fetch_add(1, Ordering::AcqRel);
         let format_info = run_blocking_audio(|| {
             self.audio.load_and_play_at(
                 spec,
@@ -1592,58 +1829,7 @@ impl PlayerEngine {
         _track: &Track,
         resolved: ResolvedSource,
     ) -> CoreResult<AudioSourceSpec> {
-        match resolved {
-            ResolvedSource::Addon {
-                addon_name,
-                stream_url,
-                audio_format,
-                mut headers,
-                ..
-            } => {
-                headers
-                    .entry("User-Agent".to_string())
-                    .or_insert_with(|| "BitChord/0.1".to_string());
-                let ext = audio_format.codec.to_ascii_lowercase();
-                Ok(AudioSourceSpec::Http {
-                    url: stream_url,
-                    headers,
-                    content_length: None,
-                    source_name: addon_name,
-                    claimed_bitrate_kbps: audio_format.bitrate_kbps,
-                    hint_extension: if ext.is_empty() || ext == "unknown" {
-                        None
-                    } else {
-                        Some(ext)
-                    },
-                    loudness_db: None,
-                })
-            }
-            ResolvedSource::InnerTube(stream) => {
-                // Both WebM/Opus 48 kHz (`mkv` + pure-Rust Opus decoder) and MP4/AAC
-                // (`isomp4` + `aac`) are decoded natively by `DecodedDeck`.
-                let lower_mime = stream.mime_type.to_ascii_lowercase();
-                let ext = if lower_mime.contains("webm") || stream.codec.eq_ignore_ascii_case("opus")
-                {
-                    Some("webm".to_string())
-                } else if lower_mime.contains("mp4") || stream.codec.eq_ignore_ascii_case("aac") {
-                    Some("m4a".to_string())
-                } else {
-                    None
-                };
-
-                let source_name = stream.telemetry_source_label();
-
-                Ok(AudioSourceSpec::Http {
-                    url: stream.url,
-                    headers: stream.headers,
-                    content_length: stream.content_length,
-                    source_name,
-                    claimed_bitrate_kbps: Some(stream.bitrate_kbps),
-                    hint_extension: ext,
-                    loudness_db: stream.loudness_db,
-                })
-            }
-        }
+        Ok(resolved_source_to_audio_spec(resolved))
     }
 
     /// Fetches synced lyrics for a track using the multi-provider race + 12h SQLite cache.

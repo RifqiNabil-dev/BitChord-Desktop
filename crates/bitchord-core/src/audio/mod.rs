@@ -6,7 +6,7 @@ pub mod source;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -78,6 +78,9 @@ pub enum AudioPipelineEvent {
     Error {
         message: String,
         state: PlaybackState,
+        /// True when the error originated from a stream/decode/network failure (`AudioDecode` / `Network`)
+        /// that may be transparently recovered by re-resolving the stream URL and seeking back.
+        recoverable: bool,
     },
 }
 
@@ -132,13 +135,40 @@ impl Drop for ActiveRuntime {
 
 /// Pure Rust audio engine coordinating Symphonia Dual-Deck decoding, `DspChain`,
 /// lock-free `ringbuf`, and `cpal` WASAPI output.
+#[derive(Clone)]
 pub struct AudioEngine {
     state: Arc<RwLock<PlaybackState>>,
     dsp_settings: Arc<RwLock<DspSettings>>,
     atomics: Arc<RealtimeAudioAtomics>,
     repeat_one: Arc<AtomicBool>,
-    runtime: Mutex<Option<ActiveRuntime>>,
+    runtime: Arc<Mutex<Option<ActiveRuntime>>>,
     event_callback: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
+}
+
+/// Non-owning handle to `AudioEngine` used inside `event_callback` closures so background
+/// recovery tasks can control playback without creating an `Arc` cycle with `ActiveRuntime`.
+#[derive(Clone)]
+pub struct WeakAudioEngine {
+    state: Arc<RwLock<PlaybackState>>,
+    dsp_settings: Arc<RwLock<DspSettings>>,
+    atomics: Arc<RealtimeAudioAtomics>,
+    repeat_one: Arc<AtomicBool>,
+    runtime: Weak<Mutex<Option<ActiveRuntime>>>,
+    event_callback: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
+}
+
+impl WeakAudioEngine {
+    pub fn upgrade(&self) -> Option<AudioEngine> {
+        let runtime = self.runtime.upgrade()?;
+        Some(AudioEngine {
+            state: Arc::clone(&self.state),
+            dsp_settings: Arc::clone(&self.dsp_settings),
+            atomics: Arc::clone(&self.atomics),
+            repeat_one: Arc::clone(&self.repeat_one),
+            runtime,
+            event_callback: Arc::clone(&self.event_callback),
+        })
+    }
 }
 
 impl AudioEngine {
@@ -148,8 +178,20 @@ impl AudioEngine {
             dsp_settings: Arc::new(RwLock::new(DspSettings::default())),
             atomics: Arc::new(RealtimeAudioAtomics::new()),
             repeat_one: Arc::new(AtomicBool::new(false)),
-            runtime: Mutex::new(None),
+            runtime: Arc::new(Mutex::new(None)),
             event_callback: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Creates a non-owning `WeakAudioEngine` handle that does not prevent `ActiveRuntime` shutdown.
+    pub fn downgrade(&self) -> WeakAudioEngine {
+        WeakAudioEngine {
+            state: Arc::clone(&self.state),
+            dsp_settings: Arc::clone(&self.dsp_settings),
+            atomics: Arc::clone(&self.atomics),
+            repeat_one: Arc::clone(&self.repeat_one),
+            runtime: Arc::downgrade(&self.runtime),
+            event_callback: Arc::clone(&self.event_callback),
         }
     }
 
@@ -662,6 +704,33 @@ impl AudioEngine {
         guard.status = PlaybackStatus::Buffering;
         let sr = self.atomics.active_sample_rate.load(Ordering::Acquire).max(1);
         self.atomics.reset_clock(0, sr);
+        guard.clone()
+    }
+
+    /// Marks the active playback state as `Buffering` at `position_ms` (used during transparent
+    /// mid-playback stream auto-recovery so the UI stays at the interrupted timestamp).
+    pub fn mark_buffering_at(&self, position_ms: u64) -> PlaybackState {
+        self.atomics.is_paused.store(true, Ordering::Release);
+        let mut guard = self.state.write().expect("playback state lock poisoned");
+        guard.status = PlaybackStatus::Buffering;
+        guard.position_ms = if guard.duration_ms > 0 {
+            position_ms.min(guard.duration_ms)
+        } else {
+            position_ms
+        };
+        guard.clone()
+    }
+
+    /// Marks the active playback state as `Stopped` at `position_ms` (e.g. when auto-recovery fails).
+    pub fn mark_stopped_at(&self, position_ms: u64) -> PlaybackState {
+        self.atomics.is_paused.store(true, Ordering::Release);
+        let mut guard = self.state.write().expect("playback state lock poisoned");
+        guard.status = PlaybackStatus::Stopped;
+        guard.position_ms = if guard.duration_ms > 0 {
+            position_ms.min(guard.duration_ms)
+        } else {
+            position_ms
+        };
         guard.clone()
     }
 }
@@ -1240,6 +1309,7 @@ fn run_dual_deck_decoder_loop(
             }
             Err(e) => {
                 let last_pos_ms = atomics.position_ms();
+                let recoverable = matches!(e, CoreError::AudioDecode(_) | CoreError::Network(_));
 
                 active_deck = None;
                 crossfade_active = false;
@@ -1261,6 +1331,7 @@ fn run_dual_deck_decoder_loop(
                 emit(AudioPipelineEvent::Error {
                     message: e.to_string(),
                     state: st_snapshot,
+                    recoverable,
                 });
             }
         }

@@ -91,6 +91,17 @@ fn spawn_event_bridge(
                             }
                         });
                     }
+                    EngineEvent::PlaybackError { message, state } => {
+                        #[cfg(target_os = "windows")]
+                        if let Some(ref ctrl) = smtc_controller {
+                            ctrl.update_status(state.status);
+                        }
+                        let _ = app_for_events.emit("player://state-changed", state);
+                        let _ = app_for_events.emit(
+                            "player://playback-error",
+                            serde_json::json!({ "message": message }),
+                        );
+                    }
                     EngineEvent::Progress {
                         position_ms,
                         duration_ms,

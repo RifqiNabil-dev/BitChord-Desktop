@@ -315,11 +315,12 @@ pub enum ResolvedSource {
 
 /// Resolves playable audio by querying installed add-ons in priority order,
 /// falling back automatically to YouTube Music (`InnerTubeClient`) on miss or failure.
+#[derive(Clone)]
 pub struct SourceResolver {
     db: Arc<Database>,
     innertube: InnerTubeClient,
     probe_http: reqwest::Client,
-    clients: Mutex<HashMap<String, AddonClient>>,
+    clients: Arc<Mutex<HashMap<String, AddonClient>>>,
     match_config: MatchConfig,
 }
 
@@ -332,7 +333,7 @@ impl SourceResolver {
             db,
             innertube,
             probe_http,
-            clients: Mutex::new(HashMap::new()),
+            clients: Arc::new(Mutex::new(HashMap::new())),
             match_config: MatchConfig::default(),
         })
     }

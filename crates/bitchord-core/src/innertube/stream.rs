@@ -364,6 +364,22 @@ impl StreamResolver {
         st.lru_order.clear();
     }
 
+    /// Invalidates all cached stream URLs and temporary unplayable markers for a single `video_id`
+    /// so the next resolution forces a fresh InnerTube `/player` + byte-probe lookup.
+    pub fn invalidate_video(&self, video_id: &str) {
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let prefix = format!("{trimmed}#");
+        let mut st = self.state.lock().expect("stream resolver mutex poisoned");
+        st.url_cache
+            .retain(|k, _| k != trimmed && !k.starts_with(&prefix));
+        st.lru_order
+            .retain(|k| k != trimmed && !k.starts_with(&prefix));
+        st.unplayable.remove(trimmed);
+    }
+
     /// Clears cached URLs, client exclusions, and unplayable verdicts when login state changes.
     pub fn on_session_changed(&self) {
         let mut st = self.state.lock().expect("stream resolver mutex poisoned");
@@ -1106,5 +1122,41 @@ mod tests {
         let stream =
             select_best_audio_format(&payload, "vid1", PlayerClientKind::VisionOs).unwrap();
         assert!((stream.loudness_db.unwrap() - 3.45).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_stream_resolver_invalidate_video_removes_all_variants() {
+        let resolver = StreamResolver::new().unwrap();
+        let make_stream = |vid: &str| ResolvedInnerTubeStream {
+            video_id: vid.to_string(),
+            url: format!("https://example.com/{vid}"),
+            itag: 251,
+            mime_type: "audio/webm".to_string(),
+            codec: "opus".to_string(),
+            bitrate_kbps: 160,
+            sample_rate_hz: Some(48000),
+            content_length: Some(3_000_000),
+            loudness_db: None,
+            client: PlayerClientKind::VisionOs,
+            headers: HashMap::new(),
+        };
+
+        {
+            let mut st = resolver.state.lock().unwrap();
+            st.insert_cached("abc123".to_string(), make_stream("abc123"));
+            st.insert_cached("abc123#auth".to_string(), make_stream("abc123"));
+            st.insert_cached("abc123#mp4#auth".to_string(), make_stream("abc123"));
+            st.insert_cached("other99".to_string(), make_stream("other99"));
+            st.mark_unplayable("abc123".to_string(), "temporary".to_string());
+        }
+
+        resolver.invalidate_video("abc123");
+
+        let mut st = resolver.state.lock().unwrap();
+        assert!(st.get_cached("abc123").is_none());
+        assert!(st.get_cached("abc123#auth").is_none());
+        assert!(st.get_cached("abc123#mp4#auth").is_none());
+        assert!(st.check_unplayable("abc123").is_none());
+        assert!(st.get_cached("other99").is_some());
     }
 }
