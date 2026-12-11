@@ -256,6 +256,9 @@ export interface UiContentPreferences {
   uiZoomPercent: number;
   blurUnfocusedLyrics: boolean;
   appLanguage: AppLanguage;
+  shareListeningActivity: boolean;
+  appleArtistArt: boolean;
+  appleAnimatedArtwork: boolean;
 }
 
 export const DEFAULT_UI_CONTENT_PREFERENCES: UiContentPreferences = {
@@ -267,7 +270,43 @@ export const DEFAULT_UI_CONTENT_PREFERENCES: UiContentPreferences = {
   uiZoomPercent: 100,
   blurUnfocusedLyrics: true,
   appLanguage: 'en',
+  shareListeningActivity: true,
+  appleArtistArt: true,
+  appleAnimatedArtwork: true,
 };
+
+/* Apple Music public metadata (editorial artist art + animated artwork) */
+
+export interface AppleArtistArt {
+  artistName: string;
+  appleUrl?: string | null;
+  photoUrl?: string | null;
+  logoUrl?: string | null;
+  accentColor?: string | null;
+}
+
+export interface AppleAlbumArtwork {
+  albumTitle: string;
+  artistName: string;
+  appleUrl?: string | null;
+  /** MP4 or HLS (.m3u8) motion cover. */
+  animatedVideoUrl?: string | null;
+  posterUrl?: string | null;
+  accentColor?: string | null;
+}
+
+/* Listen Together */
+
+export type ListenTogetherState =
+  | { status: 'disconnected'; error?: string | null }
+  | { status: 'connecting' }
+  | { status: 'hosting'; roomCode: string; participants: number }
+  | { status: 'joined'; roomCode: string; hostName: string; participants: number };
+
+export interface ListenTogetherRelayConfig {
+  customUrl: string | null;
+  effectiveUrl: string;
+}
 
 export const CANONICAL_LYRICS_SOURCE_IDS = [
   'LRC_RED',
@@ -1496,6 +1535,77 @@ export async function updateUiContentPreferences(
     return { ...previewUiContentPreferences };
   }
   return invoke<UiContentPreferences>('update_ui_content_preferences', { preferences });
+}
+
+/* ── Apple Music & Listen Together ───────────────────────────────────────── */
+
+export async function getAppleArtistArt(artistName: string): Promise<AppleArtistArt> {
+  if (!isTauriRuntime()) return { artistName };
+  return invoke<AppleArtistArt>('get_apple_artist_art', { artistName });
+}
+
+export async function getAppleAlbumArtwork(
+  albumTitle: string,
+  artistName: string,
+): Promise<AppleAlbumArtwork> {
+  if (!isTauriRuntime()) return { albumTitle, artistName };
+  return invoke<AppleAlbumArtwork>('get_apple_album_artwork', { albumTitle, artistName });
+}
+
+let previewListenTogetherRelayUrl: string | null = null;
+const PREVIEW_DEFAULT_RELAY_URL = 'wss://listen.example.com/ws';
+const DISCONNECTED_STATE: ListenTogetherState = { status: 'disconnected', error: null };
+
+export async function getListenTogetherState(): Promise<ListenTogetherState> {
+  if (!isTauriRuntime()) return DISCONNECTED_STATE;
+  return invoke<ListenTogetherState>('get_listen_together_state');
+}
+
+export async function getListenTogetherRelayConfig(): Promise<ListenTogetherRelayConfig> {
+  if (!isTauriRuntime()) {
+    return {
+      customUrl: previewListenTogetherRelayUrl,
+      effectiveUrl: previewListenTogetherRelayUrl ?? PREVIEW_DEFAULT_RELAY_URL,
+    };
+  }
+  return invoke<ListenTogetherRelayConfig>('get_listen_together_relay_config');
+}
+
+export async function createListenTogetherRoom(displayName?: string): Promise<ListenTogetherState> {
+  if (!isTauriRuntime()) return { status: 'hosting', roomCode: 'BC-DEMO', participants: 1 };
+  return invoke<ListenTogetherState>('create_listen_together_room', { displayName });
+}
+
+export async function joinListenTogetherRoom(
+  roomCode: string,
+  displayName?: string,
+): Promise<ListenTogetherState> {
+  if (!isTauriRuntime()) {
+    return { status: 'joined', roomCode, hostName: 'Preview', participants: 2 };
+  }
+  return invoke<ListenTogetherState>('join_listen_together_room', { roomCode, displayName });
+}
+
+export async function leaveListenTogetherRoom(): Promise<ListenTogetherState> {
+  if (!isTauriRuntime()) return DISCONNECTED_STATE;
+  return invoke<ListenTogetherState>('leave_listen_together_room');
+}
+
+export async function updateListenTogetherRelayUrl(
+  relayUrl: string | null,
+): Promise<ListenTogetherRelayConfig> {
+  if (!isTauriRuntime()) {
+    previewListenTogetherRelayUrl = relayUrl?.trim() || null;
+    return getListenTogetherRelayConfig();
+  }
+  return invoke<ListenTogetherRelayConfig>('update_listen_together_relay_url', { relayUrl });
+}
+
+export async function listenListenTogetherChanged(
+  handler: (state: ListenTogetherState) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<ListenTogetherState>('listen-together://changed', (e) => handler(e.payload));
 }
 
 export async function setUiZoomLevel(zoomPercent: number): Promise<number> {

@@ -7,9 +7,14 @@ import {
 } from 'lucide-react';
 import { CatalogShelfView, ClickableArtists } from '@/components/CatalogShelfView';
 import { ExplicitBadge, PauseIcon, PlayIcon } from '@/components/icons/Transport';
+import { MotionArtwork } from '@/components/MotionArtwork';
 import { PlayingIndicator } from '@/components/PlayingIndicator';
 import { TrackActionMenu } from '@/components/TrackActionMenu';
-import { useAlbumDetailQuery } from '@/hooks/useMusicQueries';
+import {
+  useAlbumDetailQuery,
+  useAppleAlbumArtworkQuery,
+  useUiContentPreferencesQuery,
+} from '@/hooks/useMusicQueries';
 import { highestArtwork, sizedArtwork } from '@/lib/artwork';
 import { useI18n } from '@/lib/i18n';
 import { formatTimeMs, type Track } from '@/lib/tauri';
@@ -33,7 +38,16 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
 
   const currentVideoId = usePlayerStore((s) => s.playback.currentTrack?.videoId);
   const status = usePlayerStore((s) => s.playback.status);
+  const nowPlayingOpen = usePlayerStore((s) => s.nowPlayingOpen);
   const isPlaying = status === 'playing' || status === 'buffering';
+
+  const { data: uiPrefs } = useUiContentPreferencesQuery();
+  const appleAnimatedArtwork = uiPrefs?.appleAnimatedArtwork ?? true;
+  const { data: appleArtwork } = useAppleAlbumArtworkQuery(
+    data?.title,
+    data?.artists.map((a) => a.name).join(', '),
+    appleAnimatedArtwork && Boolean(data?.title),
+  );
 
   const backButton = (
     <div className="mx-[var(--body-gutter)] pt-4">
@@ -150,6 +164,15 @@ export function AlbumView({ browseId, initialTitle, initialThumbnail }: AlbumVie
                 <Disc3 size={64} />
               </div>
             )}
+            <MotionArtwork
+              src={appleArtwork?.animatedVideoUrl}
+              poster={
+                appleArtwork?.posterUrl ??
+                (coverUrl ? (highestArtwork(coverUrl) ?? coverUrl) : null)
+              }
+              active={appleAnimatedArtwork && !nowPlayingOpen && status !== 'paused'}
+              className="absolute inset-0 size-full object-cover"
+            />
             {albumPlaying && (
               <PlayingIndicator
                 playing={isPlaying}

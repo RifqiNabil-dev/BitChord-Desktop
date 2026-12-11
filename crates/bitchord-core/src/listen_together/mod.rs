@@ -1,0 +1,732 @@
+//! Built-in "Listen Together": a lightweight WebSocket client that synchronizes playback
+//! between a host and guests through a relay server (see `relay-server/`).
+//!
+//! State machine: `Disconnected -> Connecting -> Hosting | Joined`, with light auto-reconnect.
+//! Guests only issue a corrective `seek_to` when drift exceeds [`DRIFT_THRESHOLD_MS`].
+
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use futures_util::{Sink, SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, Notify};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::engine::{EngineEvent, PlayerEngine};
+use crate::error::{CoreError, CoreResult};
+use crate::models::{PlaybackState, PlaybackStatus, Track};
+
+/// Default relay used when the user has not configured a custom URL.
+/// Replace with your own host (see `relay-server/README.md`).
+pub const DEFAULT_LISTEN_TOGETHER_RELAY_URL: &str = "wss://listen.example.com/ws";
+/// Guests only correct playback position when drift exceeds this many milliseconds.
+pub const DRIFT_THRESHOLD_MS: u64 = 1200;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_RECONNECT_ATTEMPTS: u32 = 6;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_SYNC_QUEUE: usize = 30;
+
+/// Observable Listen Together connection state (emitted via `EngineEvent::ListenTogetherChanged`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ListenTogetherState {
+    Disconnected { error: Option<String> },
+    Connecting,
+    Hosting { room_code: String, participants: u32 },
+    Joined { room_code: String, host_name: String, participants: u32 },
+}
+
+impl Default for ListenTogetherState {
+    fn default() -> Self {
+        Self::Disconnected { error: None }
+    }
+}
+
+/// Playback sync events relayed from host to guests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SyncEvent {
+    TrackChanged { track: Track, position_ms: u64, playing: bool },
+    Play { position_ms: u64 },
+    Pause { position_ms: u64 },
+    Seek { position_ms: u64, playing: bool },
+    Heartbeat { position_ms: u64, playing: bool },
+    QueueChanged { tracks: Vec<Track> },
+}
+
+/// Normalizes user input (`bc-ab12`, `BCAB12`, `BC-AB12`) to `BC-XXXX`.
+pub fn normalize_room_code(input: &str) -> Option<String> {
+    let cleaned: String = input
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let rest = cleaned.strip_prefix("BC").unwrap_or(&cleaned);
+    if rest.len() == 4 {
+        Some(format!("BC-{rest}"))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `current_ms` deviates from `target_ms` beyond the drift threshold.
+pub fn needs_seek_correction(current_ms: u64, target_ms: u64) -> bool {
+    current_ms.abs_diff(target_ms) > DRIFT_THRESHOLD_MS
+}
+
+fn is_playing(state: &PlaybackState) -> bool {
+    matches!(
+        state.status,
+        PlaybackStatus::Playing | PlaybackStatus::Buffering
+    )
+}
+
+fn upcoming_queue(engine: &PlayerEngine) -> Vec<Track> {
+    let q = engine.queue_snapshot();
+    let start = q.current_index.map(|i| i + 1).unwrap_or(0);
+    q.tracks
+        .into_iter()
+        .skip(start)
+        .take(MAX_SYNC_QUEUE)
+        .collect()
+}
+
+fn queue_key(tracks: &[Track]) -> Vec<String> {
+    tracks.iter().map(|t| t.video_id.clone()).collect()
+}
+
+struct Ctx {
+    engine: Arc<PlayerEngine>,
+    state: Arc<RwLock<ListenTogetherState>>,
+}
+
+impl Ctx {
+    fn set_state(&self, next: ListenTogetherState) {
+        if let Ok(mut guard) = self.state.write() {
+            if *guard == next {
+                return;
+            }
+            *guard = next.clone();
+        }
+        self.engine
+            .publish_event(EngineEvent::ListenTogetherChanged(next));
+    }
+
+    fn update_participants(&self, count: u32) {
+        let next = match self.state.read().map(|g| g.clone()) {
+            Ok(ListenTogetherState::Hosting { room_code, .. }) => {
+                ListenTogetherState::Hosting { room_code, participants: count }
+            }
+            Ok(ListenTogetherState::Joined { room_code, host_name, .. }) => {
+                ListenTogetherState::Joined { room_code, host_name, participants: count }
+            }
+            _ => return,
+        };
+        self.set_state(next);
+    }
+}
+
+#[derive(Clone)]
+enum Role {
+    Host,
+    Guest { code: String },
+}
+
+enum ConnEnd {
+    Dropped,
+    Ended,
+    Fatal(String),
+}
+
+type ApplyItem = (SyncEvent, u64, Instant);
+
+struct Session {
+    handle: tokio::task::JoinHandle<()>,
+    leave: Arc<Notify>,
+}
+
+/// Owns the Listen Together session lifecycle on top of a `PlayerEngine`.
+pub struct ListenTogetherManager {
+    ctx: Arc<Ctx>,
+    session: Mutex<Option<Session>>,
+}
+
+impl ListenTogetherManager {
+    pub fn new(engine: Arc<PlayerEngine>) -> Self {
+        Self {
+            ctx: Arc::new(Ctx {
+                engine,
+                state: Arc::new(RwLock::new(ListenTogetherState::default())),
+            }),
+            session: Mutex::new(None),
+        }
+    }
+
+    pub fn state(&self) -> ListenTogetherState {
+        self.ctx
+            .state
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Custom relay URL override (`None` = use the built-in default).
+    pub fn custom_relay_url(&self) -> CoreResult<Option<String>> {
+        self.ctx.engine.db.get_listen_together_relay_url()
+    }
+
+    /// Effective relay URL (custom override or [`DEFAULT_LISTEN_TOGETHER_RELAY_URL`]).
+    pub fn effective_relay_url(&self) -> CoreResult<String> {
+        Ok(self
+            .custom_relay_url()?
+            .unwrap_or_else(|| DEFAULT_LISTEN_TOGETHER_RELAY_URL.to_string()))
+    }
+
+    /// Saves (or clears with `None`/blank) the custom relay URL after validating its scheme.
+    pub fn update_relay_url(&self, url: Option<String>) -> CoreResult<Option<String>> {
+        let cleaned = url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        if let Some(ref u) = cleaned {
+            if !(u.starts_with("ws://") || u.starts_with("wss://")) {
+                return Err(CoreError::InvalidInput(
+                    "Relay URL must start with ws:// or wss://".to_string(),
+                ));
+            }
+        }
+        self.ctx
+            .engine
+            .db
+            .set_listen_together_relay_url(cleaned.as_deref())?;
+        Ok(cleaned)
+    }
+
+    /// Creates a room as host and waits until the relay confirms the room code.
+    pub async fn create_room(&self, display_name: Option<String>) -> CoreResult<ListenTogetherState> {
+        self.start(Role::Host, display_name).await
+    }
+
+    /// Joins an existing room by code (`BC-XXXX`).
+    pub async fn join_room(
+        &self,
+        code: &str,
+        display_name: Option<String>,
+    ) -> CoreResult<ListenTogetherState> {
+        let code = normalize_room_code(code).ok_or_else(|| {
+            CoreError::InvalidInput("Room code must look like BC-XXXX".to_string())
+        })?;
+        self.start(Role::Guest { code }, display_name).await
+    }
+
+    /// Leaves the current room / stops hosting.
+    pub fn leave_room(&self) -> ListenTogetherState {
+        self.stop_session();
+        self.ctx.set_state(ListenTogetherState::default());
+        self.state()
+    }
+
+    fn stop_session(&self) {
+        let prev = self.session.lock().ok().and_then(|mut s| s.take());
+        if let Some(sess) = prev {
+            sess.leave.notify_one();
+            // Give the task a moment to say goodbye, then hard-abort.
+            let handle = sess.handle;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                handle.abort();
+            });
+        }
+    }
+
+    async fn start(&self, role: Role, name: Option<String>) -> CoreResult<ListenTogetherState> {
+        self.stop_session();
+        let url = self.effective_relay_url()?;
+        let name = name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "BitChord".to_string());
+        self.ctx.set_state(ListenTogetherState::Connecting);
+
+        let leave = Arc::new(Notify::new());
+        let ctx = Arc::clone(&self.ctx);
+        let leave_task = Arc::clone(&leave);
+        let handle = tokio::spawn(async move {
+            session_main(ctx, role, url, name, leave_task).await;
+        });
+        if let Ok(mut slot) = self.session.lock() {
+            *slot = Some(Session { handle, leave });
+        }
+
+        let deadline = Instant::now() + CONNECT_TIMEOUT + Duration::from_secs(3);
+        loop {
+            match self.state() {
+                ListenTogetherState::Connecting => {}
+                ListenTogetherState::Disconnected { error } => {
+                    return Err(CoreError::InvalidInput(
+                        error.unwrap_or_else(|| "Listen Together connection closed".to_string()),
+                    ));
+                }
+                s => return Ok(s),
+            }
+            if Instant::now() > deadline {
+                self.leave_room();
+                return Err(CoreError::InvalidInput(
+                    "Timed out connecting to the Listen Together relay".to_string(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+}
+
+async fn send_json<S>(sink: &mut S, value: Value) -> bool
+where
+    S: Sink<Message> + Unpin,
+{
+    sink.send(Message::Text(value.to_string())).await.is_ok()
+}
+
+async fn session_main(
+    ctx: Arc<Ctx>,
+    role: Role,
+    url: String,
+    name: String,
+    leave: Arc<Notify>,
+) {
+    let (apply_tx, apply_rx) = mpsc::unbounded_channel::<ApplyItem>();
+    let worker = if matches!(role, Role::Guest { .. }) {
+        Some(tokio::spawn(apply_worker(Arc::clone(&ctx.engine), apply_rx)))
+    } else {
+        None
+    };
+
+    let mut room_code: Option<String> = match &role {
+        Role::Guest { code } => Some(code.clone()),
+        Role::Host => None,
+    };
+    let mut attempt: u32 = 0;
+    let mut ever_registered = false;
+
+    let final_state = loop {
+        let connect = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async(url.as_str()),
+        )
+        .await;
+        let mut failure: Option<String> = None;
+        match connect {
+            Ok(Ok((ws, _))) => {
+                match run_connection(
+                    &ctx,
+                    &role,
+                    &mut room_code,
+                    &name,
+                    ws,
+                    &apply_tx,
+                    &leave,
+                    &mut ever_registered,
+                )
+                .await
+                {
+                    ConnEnd::Ended => break ListenTogetherState::default(),
+                    ConnEnd::Fatal(msg) => {
+                        break ListenTogetherState::Disconnected { error: Some(msg) }
+                    }
+                    ConnEnd::Dropped => {
+                        if ever_registered {
+                            attempt = 0;
+                        }
+                    }
+                }
+            }
+            Ok(Err(err)) => failure = Some(err.to_string()),
+            Err(_) => failure = Some("connection timed out".to_string()),
+        }
+        if let Some(msg) = failure {
+            if !ever_registered {
+                break ListenTogetherState::Disconnected {
+                    error: Some(format!("Could not reach relay server: {msg}")),
+                };
+            }
+        }
+        attempt += 1;
+        if attempt > MAX_RECONNECT_ATTEMPTS {
+            break ListenTogetherState::Disconnected {
+                error: Some("Connection to relay lost".to_string()),
+            };
+        }
+        ctx.set_state(ListenTogetherState::Connecting);
+        let backoff = Duration::from_secs((1u64 << attempt.min(4)).min(10));
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = leave.notified() => break ListenTogetherState::default(),
+        }
+    };
+
+    if let Some(w) = worker {
+        w.abort();
+    }
+    ctx.set_state(final_state);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_connection(
+    ctx: &Arc<Ctx>,
+    role: &Role,
+    room_code: &mut Option<String>,
+    name: &str,
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    apply_tx: &mpsc::UnboundedSender<ApplyItem>,
+    leave: &Arc<Notify>,
+    ever_registered: &mut bool,
+) -> ConnEnd {
+    let (mut sink, mut stream) = ws.split();
+    let is_host = matches!(role, Role::Host);
+
+    let hello = if is_host {
+        json!({"type": "create", "name": name, "room": room_code})
+    } else {
+        json!({"type": "join", "name": name, "room": room_code})
+    };
+    if !send_json(&mut sink, hello).await {
+        return ConnEnd::Dropped;
+    }
+
+    let mut events = ctx.engine.subscribe();
+    let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut registered = false;
+    // Host bookkeeping for status/seek detection.
+    let mut last_status_playing: Option<bool> = None;
+    let mut last_pos: Option<(u64, Instant, bool)> = None;
+    let mut last_queue_key: Vec<String> = Vec::new();
+
+    loop {
+        tokio::select! {
+            _ = leave.notified() => {
+                let _ = send_json(&mut sink, json!({"type": "leave"})).await;
+                let _ = sink.close().await;
+                return ConnEnd::Ended;
+            }
+            _ = ticker.tick() => {
+                let ok = if is_host && registered {
+                    let st = ctx.engine.playback_state();
+                    if st.current_track.is_some() {
+                        let playing = is_playing(&st);
+                        last_pos = Some((st.position_ms, Instant::now(), playing));
+                        send_sync(&mut sink, &SyncEvent::Heartbeat {
+                            position_ms: st.position_ms,
+                            playing,
+                        }).await
+                    } else {
+                        send_json(&mut sink, json!({"type": "ping"})).await
+                    }
+                } else {
+                    send_json(&mut sink, json!({"type": "ping"})).await
+                };
+                if !ok {
+                    return ConnEnd::Dropped;
+                }
+            }
+            ev = events.recv(), if is_host && registered => {
+                let outgoing = match ev {
+                    Ok(EngineEvent::TrackChanged(Some(track))) => {
+                        let st = ctx.engine.playback_state();
+                        let playing = is_playing(&st);
+                        last_status_playing = Some(playing);
+                        last_pos = Some((st.position_ms, Instant::now(), playing));
+                        vec![SyncEvent::TrackChanged { track, position_ms: st.position_ms, playing }]
+                    }
+                    Ok(EngineEvent::StateChanged(st)) if st.current_track.is_some() => {
+                        let playing = matches!(st.status, PlaybackStatus::Playing);
+                        let paused = matches!(st.status, PlaybackStatus::Paused);
+                        let mut out = Vec::new();
+                        if (playing || paused) && last_status_playing != Some(playing) {
+                            last_status_playing = Some(playing);
+                            out.push(if playing {
+                                SyncEvent::Play { position_ms: st.position_ms }
+                            } else {
+                                SyncEvent::Pause { position_ms: st.position_ms }
+                            });
+                        } else if let Some((pos, at, was_playing)) = last_pos {
+                            let expected = pos + if was_playing { at.elapsed().as_millis() as u64 } else { 0 };
+                            if needs_seek_correction(st.position_ms, expected) {
+                                out.push(SyncEvent::Seek {
+                                    position_ms: st.position_ms,
+                                    playing: is_playing(&st),
+                                });
+                            }
+                        }
+                        if !out.is_empty() {
+                            last_pos = Some((st.position_ms, Instant::now(), is_playing(&st)));
+                        }
+                        out
+                    }
+                    Ok(EngineEvent::QueueChanged(q)) => {
+                        let start = q.current_index.map(|i| i + 1).unwrap_or(0);
+                        let tracks: Vec<Track> =
+                            q.tracks.into_iter().skip(start).take(MAX_SYNC_QUEUE).collect();
+                        let key = queue_key(&tracks);
+                        if key == last_queue_key {
+                            Vec::new()
+                        } else {
+                            last_queue_key = key;
+                            vec![SyncEvent::QueueChanged { tracks }]
+                        }
+                    }
+                    Ok(_) => Vec::new(),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Vec::new(),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return ConnEnd::Ended;
+                    }
+                };
+                for e in outgoing {
+                    if !send_sync(&mut sink, &e).await {
+                        return ConnEnd::Dropped;
+                    }
+                }
+            }
+            msg = stream.next() => {
+                let Some(Ok(msg)) = msg else { return ConnEnd::Dropped; };
+                let text = match msg {
+                    Message::Text(t) => t,
+                    Message::Close(_) => return ConnEnd::Dropped,
+                    _ => continue,
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue; };
+                let participants = v.get("participants").and_then(Value::as_u64).map(|n| n as u32);
+                match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "created" => {
+                        let code = v.get("room").and_then(Value::as_str).unwrap_or_default().to_string();
+                        *room_code = Some(code.clone());
+                        registered = true;
+                        *ever_registered = true;
+                        ctx.set_state(ListenTogetherState::Hosting {
+                            room_code: code,
+                            participants: participants.unwrap_or(1),
+                        });
+                        // Push a full snapshot so (re)joining guests are immediately in sync.
+                        let st = ctx.engine.playback_state();
+                        if let Some(track) = st.current_track.clone() {
+                            let playing = is_playing(&st);
+                            last_status_playing = Some(playing);
+                            last_pos = Some((st.position_ms, Instant::now(), playing));
+                            if !send_sync(&mut sink, &SyncEvent::TrackChanged {
+                                track, position_ms: st.position_ms, playing,
+                            }).await {
+                                return ConnEnd::Dropped;
+                            }
+                        }
+                        let tracks = upcoming_queue(&ctx.engine);
+                        last_queue_key = queue_key(&tracks);
+                        if !tracks.is_empty()
+                            && !send_sync(&mut sink, &SyncEvent::QueueChanged { tracks }).await
+                        {
+                            return ConnEnd::Dropped;
+                        }
+                    }
+                    "joined" => {
+                        let code = v.get("room").and_then(Value::as_str).unwrap_or_default().to_string();
+                        let host_name = v.get("hostName").and_then(Value::as_str).unwrap_or("Host").to_string();
+                        *room_code = Some(code.clone());
+                        registered = true;
+                        *ever_registered = true;
+                        ctx.set_state(ListenTogetherState::Joined {
+                            room_code: code,
+                            host_name,
+                            participants: participants.unwrap_or(2),
+                        });
+                        if let Some(list) = v.get("snapshot").and_then(Value::as_array) {
+                            for item in list {
+                                queue_apply(apply_tx, item);
+                            }
+                        }
+                    }
+                    "event" => {
+                        if !is_host {
+                            if let Some(item) = v.get("event") {
+                                queue_apply(apply_tx, item);
+                            }
+                        }
+                    }
+                    "participants" => {
+                        if let Some(n) = participants {
+                            ctx.update_participants(n);
+                        }
+                    }
+                    "closed" => return ConnEnd::Fatal(if is_host {
+                        "Room closed".to_string()
+                    } else {
+                        "The host ended the session".to_string()
+                    }),
+                    "error" => {
+                        let message = v.get("message").and_then(Value::as_str).unwrap_or("Relay error").to_string();
+                        return ConnEnd::Fatal(message);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn send_sync<S>(sink: &mut S, event: &SyncEvent) -> bool
+where
+    S: Sink<Message> + Unpin,
+{
+    match serde_json::to_value(event) {
+        Ok(v) => send_json(sink, json!({"type": "sync", "event": v})).await,
+        Err(_) => true,
+    }
+}
+
+fn queue_apply(tx: &mpsc::UnboundedSender<ApplyItem>, item: &Value) {
+    let age = item.get("ageMs").and_then(Value::as_u64).unwrap_or(0);
+    if let Ok(ev) = serde_json::from_value::<SyncEvent>(item.clone()) {
+        let _ = tx.send((ev, age, Instant::now()));
+    }
+}
+
+async fn apply_worker(engine: Arc<PlayerEngine>, mut rx: mpsc::UnboundedReceiver<ApplyItem>) {
+    let mut last_queue: Vec<Track> = Vec::new();
+    let mut applied_queue_key: Vec<String> = Vec::new();
+    while let Some((event, age_ms, received)) = rx.recv().await {
+        match event {
+            SyncEvent::TrackChanged { track, position_ms, playing } => {
+                let current = engine
+                    .playback_state()
+                    .current_track
+                    .map(|t| t.video_id);
+                if current.as_deref() != Some(track.video_id.as_str()) {
+                    if let Err(err) = engine.play_track(track, true).await {
+                        tracing::warn!(%err, "Listen Together: failed to load host track");
+                        continue;
+                    }
+                    applied_queue_key.clear();
+                }
+                apply_queue(&engine, &last_queue, &mut applied_queue_key);
+                sync_playback(&engine, position_ms, playing, age_ms, received);
+            }
+            SyncEvent::Play { position_ms } => {
+                sync_playback(&engine, position_ms, true, age_ms, received)
+            }
+            SyncEvent::Pause { position_ms } => {
+                sync_playback(&engine, position_ms, false, age_ms, received)
+            }
+            SyncEvent::Seek { position_ms, playing }
+            | SyncEvent::Heartbeat { position_ms, playing } => {
+                sync_playback(&engine, position_ms, playing, age_ms, received)
+            }
+            SyncEvent::QueueChanged { tracks } => {
+                last_queue = tracks;
+                apply_queue(&engine, &last_queue, &mut applied_queue_key);
+            }
+        }
+    }
+}
+
+fn apply_queue(engine: &PlayerEngine, tracks: &[Track], applied_key: &mut Vec<String>) {
+    let key = queue_key(tracks);
+    if key == *applied_key {
+        return;
+    }
+    engine.clear_user_queue();
+    for t in tracks {
+        engine.add_to_queue(t.clone());
+    }
+    *applied_key = key;
+}
+
+/// Aligns play/pause and corrects position only when drift exceeds the threshold.
+fn sync_playback(
+    engine: &PlayerEngine,
+    host_position_ms: u64,
+    host_playing: bool,
+    age_ms: u64,
+    received: Instant,
+) {
+    let state = engine.playback_state();
+    if state.current_track.is_none() {
+        return;
+    }
+    let target = host_position_ms
+        + if host_playing {
+            age_ms + received.elapsed().as_millis() as u64
+        } else {
+            0
+        };
+    if needs_seek_correction(state.position_ms, target) {
+        let target = if state.duration_ms > 0 {
+            target.min(state.duration_ms.saturating_sub(250))
+        } else {
+            target
+        };
+        if let Err(err) = engine.seek_to(target) {
+            tracing::debug!(%err, "Listen Together drift seek failed");
+        }
+    }
+    let currently_playing = matches!(state.status, PlaybackStatus::Playing);
+    if host_playing && matches!(state.status, PlaybackStatus::Paused) {
+        engine.play();
+    } else if !host_playing && currently_playing {
+        engine.pause();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_room_code_normalization() {
+        assert_eq!(normalize_room_code("bc-ab12").as_deref(), Some("BC-AB12"));
+        assert_eq!(normalize_room_code(" BCAB12 ").as_deref(), Some("BC-AB12"));
+        assert_eq!(normalize_room_code("ab12").as_deref(), Some("BC-AB12"));
+        assert!(normalize_room_code("BC-12").is_none());
+        assert!(normalize_room_code("").is_none());
+    }
+
+    #[test]
+    fn test_drift_threshold() {
+        assert!(!needs_seek_correction(10_000, 11_200));
+        assert!(needs_seek_correction(10_000, 11_201));
+        assert!(needs_seek_correction(12_000, 10_000));
+    }
+
+    #[test]
+    fn test_state_and_event_serialization() {
+        let s = ListenTogetherState::Hosting { room_code: "BC-ABCD".into(), participants: 2 };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["status"], "hosting");
+        assert_eq!(v["roomCode"], "BC-ABCD");
+        let ev = SyncEvent::Seek { position_ms: 5, playing: true };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["kind"], "seek");
+        assert_eq!(v["positionMs"], 5);
+        let back: SyncEvent = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ev);
+    }
+
+    #[test]
+    fn test_relay_url_default_and_override() {
+        let engine = Arc::new(PlayerEngine::new_in_memory().unwrap());
+        let mgr = ListenTogetherManager::new(engine);
+        assert_eq!(mgr.effective_relay_url().unwrap(), DEFAULT_LISTEN_TOGETHER_RELAY_URL);
+        assert!(mgr.update_relay_url(Some("http://bad".into())).is_err());
+        mgr.update_relay_url(Some(" wss://my.host/ws ".into())).unwrap();
+        assert_eq!(mgr.effective_relay_url().unwrap(), "wss://my.host/ws");
+        mgr.update_relay_url(None).unwrap();
+        assert_eq!(mgr.effective_relay_url().unwrap(), DEFAULT_LISTEN_TOGETHER_RELAY_URL);
+    }
+}

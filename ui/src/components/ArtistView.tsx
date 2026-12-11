@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ChevronLeft, Disc3, RefreshCw, Shuffle } from 'lucide-react';
 import {
   CatalogShelfView,
@@ -7,7 +7,11 @@ import {
   useShelfScroll,
 } from '@/components/CatalogShelfView';
 import { ExplicitBadge, PlayIcon } from '@/components/icons/Transport';
-import { useArtistDetailQuery } from '@/hooks/useMusicQueries';
+import {
+  useAppleArtistArtQuery,
+  useArtistDetailQuery,
+  useUiContentPreferencesQuery,
+} from '@/hooks/useMusicQueries';
 import { highestArtwork, sizedArtwork } from '@/lib/artwork';
 import { useI18n } from '@/lib/i18n';
 import type { CatalogItem, CatalogShelf } from '@/lib/tauri';
@@ -43,6 +47,16 @@ function pickLatestRelease(shelves: CatalogShelf[]): CatalogItem | null {
 export function ArtistView({ browseId, initialName, initialThumbnail }: ArtistViewProps) {
   const { t } = useI18n();
   const { data, isLoading, isError, error, refetch } = useArtistDetailQuery(browseId);
+  const { data: uiPrefs } = useUiContentPreferencesQuery();
+  const appleArtistArt = uiPrefs?.appleArtistArt ?? true;
+  const { data: appleArt } = useAppleArtistArtQuery(
+    data?.name ?? initialName,
+    appleArtistArt && Boolean(data?.name ?? initialName),
+  );
+  const [logoFailed, setLogoFailed] = useState(false);
+  useEffect(() => {
+    setLogoFailed(false);
+  }, [appleArt?.logoUrl, browseId]);
   const goBackDetail = usePlayerStore((s) => s.goBackDetail);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
   const playContextNow = usePlayerStore((s) => s.playContextNow);
@@ -113,14 +127,20 @@ export function ArtistView({ browseId, initialName, initialThumbnail }: ArtistVi
     );
   }
 
-  const heroSrc = data.heroImage ?? initialThumbnail ?? null;
+  const heroSrc =
+    (appleArtistArt ? appleArt?.photoUrl : null) ?? data.heroImage ?? initialThumbnail ?? null;
+  const artistLogo = appleArtistArt && !logoFailed ? (appleArt?.logoUrl ?? null) : null;
+  const accentColor = appleArtistArt ? (appleArt?.accentColor ?? null) : null;
   const topSourceTitle = `${data.name}: Top Songs`;
   const hasTopSongs = data.topSongs.length > 0;
 
   return (
     <div>
       {/* Full-bleed upstream Artist Hero */}
-      <header className="relative flex min-h-[340px] max-h-[min(540px,65vh)] w-full items-end justify-center overflow-hidden bg-[var(--genericJoeColor)]">
+      <header
+        className="relative flex min-h-[340px] max-h-[min(540px,65vh)] w-full items-end justify-center overflow-hidden bg-[var(--genericJoeColor)]"
+        style={accentColor ? { backgroundColor: accentColor } : undefined}
+      >
         <button
           type="button"
           onClick={goBackDetail}
@@ -152,10 +172,33 @@ export function ArtistView({ browseId, initialName, initialThumbnail }: ArtistVi
           className="pointer-events-none absolute inset-0 z-10 bg-[linear-gradient(180deg,transparent_40%,color-mix(in_srgb,var(--pageBG)_72%,transparent)_78%,var(--pageBG)_100%)]"
         />
 
+        {accentColor && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-10 opacity-35"
+            style={{
+              background: `radial-gradient(ellipse 80% 60% at 50% 0%, ${accentColor}, transparent 75%)`,
+            }}
+          />
+        )}
+
         <div className="relative z-20 flex flex-col items-center gap-1.5 px-[var(--body-gutter)] pb-6 text-center">
-          <h1 className="text-[clamp(34px,5vw,64px)] leading-[1.05] font-bold tracking-[-0.02em] text-[var(--systemPrimary)] [text-shadow:0_2px_20px_#00000059]">
-            {data.name}
-          </h1>
+          {artistLogo ? (
+            <>
+              <h1 className="sr-only">{data.name}</h1>
+              <img
+                src={artistLogo}
+                alt={data.name}
+                referrerPolicy="no-referrer"
+                onError={() => setLogoFailed(true)}
+                className="max-h-[76px] max-w-[min(420px,78vw)] object-contain drop-shadow-[0_2px_20px_rgba(0,0,0,0.55)]"
+              />
+            </>
+          ) : (
+            <h1 className="text-[clamp(34px,5vw,64px)] leading-[1.05] font-bold tracking-[-0.02em] text-[var(--systemPrimary)] [text-shadow:0_2px_20px_#00000059]">
+              {data.name}
+            </h1>
+          )}
           {data.audience && (
             <p className="type-callout-emphasized text-[var(--systemSecondary)]">
               {data.audience}

@@ -3,11 +3,13 @@
 //! Strictly isolated from GUI, DOM, and OS windowing crates (`tauri`, `window-vibrancy`, `windows`).
 
 pub mod addons;
+pub mod apple_music;
 pub mod audio;
 pub mod discord;
 pub mod engine;
 pub mod error;
 pub mod innertube;
+pub mod listen_together;
 pub mod local_library;
 pub mod lyrics;
 pub mod models;

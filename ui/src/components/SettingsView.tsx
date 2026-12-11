@@ -30,6 +30,7 @@ import {
   Sparkles,
   Speaker,
   Sun,
+  Users,
   Trash2,
   Upload,
   User,
@@ -38,6 +39,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { SpotifyIcon } from '@/components/icons/NavIcons';
+import { ListenTogetherPanel } from '@/components/ListenTogetherModal';
 import {
   useAddonResolutionModeQuery,
   useAppInfoQuery,
@@ -88,6 +90,49 @@ import {
   type UiContentPreferences,
 } from '@/lib/tauri';
 import { usePlayerStore, type ThemeMode } from '@/stores/usePlayerStore';
+
+function PrefSwitchRow({
+  title,
+  description,
+  checked,
+  disabled,
+  onToggle,
+  icon: Icon,
+}: {
+  title: string;
+  description: string;
+  checked: boolean;
+  disabled?: boolean;
+  onToggle: () => void;
+  icon: typeof Music;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4 px-5 py-4">
+      <div className="flex items-start gap-3">
+        <Icon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--keyColor)]" />
+        <div>
+          <div className="text-[13.5px] font-semibold text-[var(--systemPrimary)]">{title}</div>
+          <p className="mt-0.5 text-[11.5px] text-[var(--systemSecondary)]">{description}</p>
+        </div>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={title}
+        disabled={disabled}
+        onClick={onToggle}
+        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:opacity-50 ${checked ? 'bg-[var(--keyColor)]' : 'bg-[var(--systemQuaternary)]'}`}
+      >
+        <span
+          className={`inline-block size-5 transform rounded-full bg-white shadow transition-transform ${
+            checked ? 'translate-x-5.5' : 'translate-x-0.5'
+          }`}
+        />
+      </button>
+    </div>
+  );
+}
 
 const EQ_PRESET_OPTIONS: Array<{
   id: Exclude<EqPreset, 'custom'>;
@@ -1679,6 +1724,12 @@ export function SettingsView() {
                 description: t('prefBlurLyricsDesc'),
                 Icon: Mic2,
               },
+              {
+                key: 'shareListeningActivity',
+                title: t('prefShareActivityTitle'),
+                description: t('prefShareActivityDesc'),
+                Icon: Globe,
+              },
             ] as const
           ).map(({ key, title, description, Icon }) => {
             const checked = effectiveUiPrefs[key];
@@ -1715,6 +1766,47 @@ export function SettingsView() {
               </div>
             );
           })}
+        </div>
+      </section>
+
+      {/* Apple Music */}
+      <section className="space-y-3">
+        <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+          {t('sectionAppleMusic')}
+        </div>
+        <div className="divide-y divide-[var(--labelDivider)] rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)]">
+          <PrefSwitchRow
+            icon={User}
+            title={t('prefAppleArtistArtTitle')}
+            description={t('prefAppleArtistArtDesc')}
+            checked={effectiveUiPrefs.appleArtistArt}
+            disabled={updateUiPrefsMutation.isPending}
+            onToggle={() => patchUiPrefs({ appleArtistArt: !effectiveUiPrefs.appleArtistArt })}
+          />
+          <PrefSwitchRow
+            icon={Sparkles}
+            title={t('prefAppleAnimatedTitle')}
+            description={t('prefAppleAnimatedDesc')}
+            checked={effectiveUiPrefs.appleAnimatedArtwork}
+            disabled={updateUiPrefsMutation.isPending}
+            onToggle={() =>
+              patchUiPrefs({ appleAnimatedArtwork: !effectiveUiPrefs.appleAnimatedArtwork })
+            }
+          />
+        </div>
+      </section>
+
+      {/* Listen Together */}
+      <section className="space-y-3">
+        <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+          {t('sectionListenTogether')}
+        </div>
+        <div className="rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-5 py-4">
+          <div className="mb-3 flex items-center gap-2 text-[13.5px] font-semibold text-[var(--systemPrimary)]">
+            <Users className="h-4 w-4 text-[var(--keyColor)]" />
+            <span>{t('sectionListenTogether')}</span>
+          </div>
+          <ListenTogetherPanel />
         </div>
       </section>
 

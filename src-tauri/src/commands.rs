@@ -9,6 +9,8 @@ use bitchord_core::innertube::{
     AlbumDetail, ArtistDetail, BrowseCategoryPage, CatalogItem, CatalogShelf, HomeFeed,
     MoodCategoryGroup, SearchCatalogResult, SearchFilter, SearchSuggestions, WEB_USER_AGENT,
 };
+use bitchord_core::apple_music::{AppleAlbumArtwork, AppleArtistArt};
+use bitchord_core::listen_together::ListenTogetherState;
 use bitchord_core::lyrics::LyricsQuery;
 use bitchord_core::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, AudioOutputDevice, BackupImportSummary,
@@ -1229,6 +1231,113 @@ pub fn update_ui_content_preferences(
         let _ = window.set_zoom(saved.ui_zoom_percent as f64 / 100.0);
     }
     Ok(saved)
+}
+
+/// Apple Music editorial artist art (photo, logo, accent). Returns an empty payload when disabled.
+#[tauri::command]
+pub async fn get_apple_artist_art(
+    state: State<'_, AppState>,
+    artist_name: String,
+) -> Result<AppleArtistArt, IpcError> {
+    let prefs = state.engine.get_ui_content_preferences()?;
+    if !prefs.apple_artist_art {
+        return Ok(AppleArtistArt {
+            artist_name,
+            ..Default::default()
+        });
+    }
+    state
+        .apple_music
+        .get_artist_art(&state.engine.db, &artist_name)
+        .await
+        .map_err(Into::into)
+}
+
+/// Apple Music animated (motion) album artwork. Returns an empty payload when disabled.
+#[tauri::command]
+pub async fn get_apple_album_artwork(
+    state: State<'_, AppState>,
+    album_title: String,
+    artist_name: String,
+) -> Result<AppleAlbumArtwork, IpcError> {
+    let prefs = state.engine.get_ui_content_preferences()?;
+    if !prefs.apple_animated_artwork {
+        return Ok(AppleAlbumArtwork {
+            album_title,
+            artist_name,
+            ..Default::default()
+        });
+    }
+    state
+        .apple_music
+        .get_album_artwork(&state.engine.db, &album_title, &artist_name)
+        .await
+        .map_err(Into::into)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListenTogetherRelayConfig {
+    pub custom_url: Option<String>,
+    pub effective_url: String,
+}
+
+fn relay_config(state: &AppState) -> Result<ListenTogetherRelayConfig, IpcError> {
+    Ok(ListenTogetherRelayConfig {
+        custom_url: state.listen_together.custom_relay_url()?,
+        effective_url: state.listen_together.effective_relay_url()?,
+    })
+}
+
+#[tauri::command]
+pub fn get_listen_together_state(state: State<'_, AppState>) -> ListenTogetherState {
+    state.listen_together.state()
+}
+
+#[tauri::command]
+pub fn get_listen_together_relay_config(
+    state: State<'_, AppState>,
+) -> Result<ListenTogetherRelayConfig, IpcError> {
+    relay_config(&state)
+}
+
+#[tauri::command]
+pub async fn create_listen_together_room(
+    state: State<'_, AppState>,
+    display_name: Option<String>,
+) -> Result<ListenTogetherState, IpcError> {
+    state
+        .listen_together
+        .create_room(display_name)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn join_listen_together_room(
+    state: State<'_, AppState>,
+    room_code: String,
+    display_name: Option<String>,
+) -> Result<ListenTogetherState, IpcError> {
+    state
+        .listen_together
+        .join_room(&room_code, display_name)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn leave_listen_together_room(state: State<'_, AppState>) -> ListenTogetherState {
+    state.listen_together.leave_room()
+}
+
+#[tauri::command]
+pub fn update_listen_together_relay_url(
+    state: State<'_, AppState>,
+    relay_url: Option<String>,
+) -> Result<ListenTogetherRelayConfig, IpcError> {
+    state.listen_together.update_relay_url(relay_url)?;
+    relay_config(&state)
 }
 
 #[tauri::command]

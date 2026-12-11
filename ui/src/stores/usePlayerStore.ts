@@ -305,6 +305,7 @@ interface PlayerStore {
   nowPlayingOpen: boolean;
   addonModalOpen: boolean;
   replayModalOpen: boolean;
+  listenTogetherModalOpen: boolean;
   statsOpen: boolean;
   theme: ThemeMode;
   playbackError: string | null;
@@ -347,6 +348,7 @@ interface PlayerStore {
   setNowPlayingOpen: (open: boolean) => void;
   setAddonModalOpen: (open: boolean) => void;
   setReplayModalOpen: (open: boolean) => void;
+  setListenTogetherModalOpen: (open: boolean) => void;
   setStatsOpen: (open: boolean) => void;
   setTheme: (theme: ThemeMode) => void;
   clearPlaybackError: () => void;
@@ -438,6 +440,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   nowPlayingOpen: false,
   addonModalOpen: false,
   replayModalOpen: false,
+  listenTogetherModalOpen: false,
   statsOpen: false,
   theme: readInitialTheme(),
   playbackError: null,
@@ -776,6 +779,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   setAddonModalOpen: (open) => set({ addonModalOpen: open }),
 
   setReplayModalOpen: (open) => set({ replayModalOpen: open }),
+  setListenTogetherModalOpen: (open) => set({ listenTogetherModalOpen: open }),
 
   setStatsOpen: (open) => set({ statsOpen: open }),
 

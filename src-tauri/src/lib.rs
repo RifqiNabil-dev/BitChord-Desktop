@@ -158,6 +158,9 @@ fn spawn_event_bridge(
                     EngineEvent::DiscordStatusChanged(payload) => {
                         let _ = app_for_events.emit("discord://status-changed", payload);
                     }
+                    EngineEvent::ListenTogetherChanged(payload) => {
+                        let _ = app_for_events.emit("listen-together://changed", payload);
+                    }
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::debug!(skipped, "Event bridge lagged behind EngineEvent channel");
@@ -491,7 +494,21 @@ pub fn run() {
                 }
             });
 
-            app.manage(AppState { engine });
+            let listen_together = Arc::new(bitchord_core::listen_together::ListenTogetherManager::new(
+                Arc::clone(&engine),
+            ));
+            let apple_music = match bitchord_core::apple_music::AppleMusicClient::new() {
+                Ok(client) => client,
+                Err(err) => {
+                    tracing::error!(%err, "Failed to initialize Apple Music client");
+                    return Err(Box::new(err));
+                }
+            };
+            app.manage(AppState {
+                engine,
+                listen_together,
+                apple_music,
+            });
             if let Err(err) = setup_tray(app) {
                 tracing::error!(%err, "Continuing startup without system tray icon");
             }
@@ -596,6 +613,14 @@ pub fn run() {
             commands::pick_local_folder,
             commands::get_ui_content_preferences,
             commands::update_ui_content_preferences,
+        commands::get_apple_artist_art,
+        commands::get_apple_album_artwork,
+        commands::get_listen_together_state,
+        commands::get_listen_together_relay_config,
+        commands::create_listen_together_room,
+        commands::join_listen_together_room,
+        commands::leave_listen_together_room,
+        commands::update_listen_together_relay_url,
             commands::set_ui_zoom_level,
             commands::get_lyrics_sources_config,
             commands::update_lyrics_sources_config,

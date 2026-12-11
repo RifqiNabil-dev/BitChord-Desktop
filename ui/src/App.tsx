@@ -13,6 +13,7 @@ import { NewView } from '@/components/NewView';
 import { NowPlayingView } from '@/components/NowPlayingView';
 import { PlayerBar } from '@/components/PlayerBar';
 import { PlaylistView } from '@/components/PlaylistView';
+import { ListenTogetherModal } from '@/components/ListenTogetherModal';
 import { ReplayModal } from '@/components/ReplayModal';
 import { RightSidePanel } from '@/components/RightSidePanel';
 import { SearchView } from '@/components/SearchView';
@@ -246,6 +247,8 @@ export function App() {
       if (e.key === 'Escape') {
         if (store.statsOpen) {
           store.setStatsOpen(false);
+        } else if (store.listenTogetherModalOpen) {
+          store.setListenTogetherModalOpen(false);
         } else if (store.replayModalOpen) {
           store.setReplayModalOpen(false);
         } else if (store.addonModalOpen) {
@@ -385,6 +388,7 @@ export function App() {
       <NowPlayingView />
       <AddonManagerModal />
       <ReplayModal />
+      <ListenTogetherModal />
       <StatsForNerdsPopover />
     </div>
   );

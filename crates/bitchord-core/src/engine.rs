@@ -222,6 +222,7 @@ struct ActiveListenSession {
     playing_since: Option<Instant>,
     started_at_unix: i64,
     persisted_row_id: Option<i64>,
+    activity_reported: bool,
 }
 
 impl ActiveListenSession {
@@ -272,6 +273,7 @@ impl PlaybackHistoryTracker {
             playing_since: Some(Instant::now()),
             started_at_unix: Utc::now().timestamp(),
             persisted_row_id: None,
+            activity_reported: false,
         });
     }
 
@@ -285,6 +287,21 @@ impl PlaybackHistoryTracker {
             }
             Self::persist_session(db, session, session.accumulated_ms, true);
         }
+    }
+
+    /// Returns `(video_id, listened_ms, duration_ms)` once per session after 10s of listening.
+    fn take_activity_report(&mut self) -> Option<(String, u64, Option<u64>)> {
+        let now = Instant::now();
+        let session = self.active.as_mut()?;
+        if session.activity_reported || session.playing_since.is_none() {
+            return None;
+        }
+        let ms = session.current_listened_ms(now);
+        if ms < crate::innertube::activity::SHARE_ACTIVITY_MIN_LISTEN_MS {
+            return None;
+        }
+        session.activity_reported = true;
+        Some((session.track.video_id.clone(), ms, session.track.duration_ms))
     }
 
     fn resume(&mut self) {
@@ -434,6 +451,7 @@ pub enum EngineEvent {
     SpotifyAuthChanged(SpotifyAuthStatus),
     SpotifySyncProgress(SpotifySyncProgress),
     DiscordStatusChanged(DiscordRpcStatus),
+    ListenTogetherChanged(crate::listen_together::ListenTogetherState),
 }
 
 fn derive_spotify_account_id(
@@ -884,6 +902,11 @@ impl PlayerEngine {
         })
     }
 
+    /// Publishes an event to all subscribers (used by auxiliary managers such as Listen Together).
+    pub fn publish_event(&self, event: EngineEvent) {
+        let _ = self.events.send(event);
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.events.subscribe()
     }
@@ -891,11 +914,53 @@ impl PlayerEngine {
     pub fn playback_state(&self) -> PlaybackState {
         let state = self.audio.playback_state();
         if state.status == PlaybackStatus::Playing {
-            if let Ok(mut tracker) = self.history_tracker.lock() {
+            let report = if let Ok(mut tracker) = self.history_tracker.lock() {
                 tracker.checkpoint_if_threshold_reached(&self.db, false);
+                tracker.take_activity_report()
+            } else {
+                None
+            };
+            if let Some((video_id, listened_ms, duration_ms)) = report {
+                self.spawn_share_listening_activity(video_id, listened_ms, duration_ms);
             }
         }
         state
+    }
+
+    /// Non-blocking background report of listening activity to YouTube Music history.
+    fn spawn_share_listening_activity(
+        &self,
+        video_id: String,
+        listened_ms: u64,
+        duration_ms: Option<u64>,
+    ) {
+        if !self.innertube.has_auth() {
+            return;
+        }
+        let enabled = self
+            .db
+            .get_ui_content_preferences()
+            .map(|p| p.share_listening_activity)
+            .unwrap_or(true);
+        if !enabled {
+            return;
+        }
+        let handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.runtime_handle.read().ok().and_then(|g| g.clone()));
+        let Some(handle) = handle else {
+            return;
+        };
+        let it = self.innertube.clone();
+        handle.spawn(async move {
+            match it
+                .report_listening_activity(&video_id, listened_ms, duration_ms)
+                .await
+            {
+                Ok(_) => {}
+                Err(err) => tracing::debug!(%err, "Share listening activity failed"),
+            }
+        });
     }
 
     pub fn play(&self) -> PlaybackState {
@@ -2962,6 +3027,7 @@ mod tests {
                 playing_since: None,
                 started_at_unix: Utc::now().timestamp(),
                 persisted_row_id: None,
+                activity_reported: false,
             });
             tracker.finalize_current(&engine.db);
         }
@@ -2977,6 +3043,7 @@ mod tests {
                 playing_since: None,
                 started_at_unix: Utc::now().timestamp(),
                 persisted_row_id: None,
+                activity_reported: false,
             });
             tracker.checkpoint_if_threshold_reached(&engine.db, false);
             assert!(tracker.active.as_ref().unwrap().persisted_row_id.is_some());

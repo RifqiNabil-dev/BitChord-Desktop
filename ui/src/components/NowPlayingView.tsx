@@ -17,7 +17,12 @@ import {
 } from 'lucide-react';
 import { ClickableArtists } from '@/components/CatalogShelfView';
 import { LyricsView } from '@/components/LyricsView';
+import { MotionArtwork } from '@/components/MotionArtwork';
 import { QueueListView } from '@/components/RightSidePanel';
+import {
+  useAppleAlbumArtworkQuery,
+  useUiContentPreferencesQuery,
+} from '@/hooks/useMusicQueries';
 import { useProgressRefs } from '@/hooks/useProgressRefs';
 import { highestArtwork } from '@/lib/artwork';
 import { useI18n } from '@/lib/i18n';
@@ -223,6 +228,14 @@ export function NowPlayingView() {
   const durationMs = playback.durationMs || track?.durationMs || 0;
   const qualityBadge = formatAudioBadge(playback.audioFormat);
 
+  const { data: uiPrefs } = useUiContentPreferencesQuery();
+  const appleAnimatedArtwork = uiPrefs?.appleAnimatedArtwork ?? true;
+  const { data: appleArtwork } = useAppleAlbumArtworkQuery(
+    track?.albumName ?? track?.title,
+    track?.artist,
+    nowPlayingOpen && appleAnimatedArtwork && Boolean(track),
+  );
+
   const { barRef, elapsedRef, remainingRef } = useProgressRefs({
     playing: isPlaying,
     enabled: nowPlayingOpen && Boolean(track),
@@ -323,6 +336,17 @@ export function NowPlayingView() {
                   <Disc3 className="h-20 w-20 text-white/40" />
                 </div>
               )}
+              <MotionArtwork
+                src={appleArtwork?.animatedVideoUrl}
+                poster={
+                  appleArtwork?.posterUrl ??
+                  (track?.thumbnailUrl
+                    ? (highestArtwork(track.thumbnailUrl) ?? track.thumbnailUrl)
+                    : null)
+                }
+                active={nowPlayingOpen && appleAnimatedArtwork && isPlaying}
+                className="absolute inset-0 h-full w-full object-cover"
+              />
             </div>
           </div>
 

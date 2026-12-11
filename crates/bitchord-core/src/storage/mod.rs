@@ -17,7 +17,7 @@ use crate::models::{
     VALID_UI_ZOOM_LEVELS, ArtistRef,
 };
 
-const CURRENT_SCHEMA_VERSION: i32 = 6;
+const CURRENT_SCHEMA_VERSION: i32 = 7;
 /// Default 24-hour TTL for cached Moods & Genres category cover URLs.
 pub const MOOD_COVER_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
 pub const SETTING_ADDON_RESOLUTION_MODE: &str = "addon_resolution_mode";
@@ -32,6 +32,9 @@ pub const SETTING_UI_CONTENT_PREFERENCES: &str = "ui_content_preferences";
 pub const SETTING_LYRICS_SOURCES_CONFIG: &str = "lyrics_sources_config";
 pub const SETTING_AUTOPLAY_ENABLED: &str = "autoplay_enabled";
 pub const SETTING_LAST_PLAYBACK_SESSION: &str = "last_playback_session";
+pub const SETTING_LISTEN_TOGETHER_RELAY_URL: &str = "listen_together_relay_url";
+/// 24-hour TTL for cached Apple Music artist/album metadata.
+pub const APPLE_MUSIC_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
 
 /// Thread-safe SQLite persistence layer backed by `rusqlite` (`bundled`).
 pub struct Database {
@@ -316,7 +319,7 @@ impl Database {
                 "#,
             )?;
         }
-        if version < CURRENT_SCHEMA_VERSION {
+        if version < 6 {
             // Safe v5 -> v6 migration adding persistent Moods & Genres category cover cache (24h TTL).
             conn.execute_batch(
                 r#"
@@ -328,6 +331,21 @@ impl Database {
                 );
 
                 PRAGMA user_version = 6;
+                "#,
+            )?;
+        }
+        if version < CURRENT_SCHEMA_VERSION {
+            // Safe v6 -> v7 migration adding Apple Music metadata cache (24h TTL).
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS apple_music_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    fetched_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
+
+                PRAGMA user_version = 7;
                 "#,
             )?;
         }
@@ -938,6 +956,56 @@ impl Database {
             params![key, url, now, expires_at],
         )?;
         Ok(())
+    }
+
+    /// Reads a non-expired Apple Music cache payload (JSON) by key.
+    pub fn get_apple_music_cache(&self, key: &str) -> CoreResult<Option<String>> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM apple_music_cache WHERE cache_key = ?1 AND expires_at > ?2",
+                params![key, now],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload)
+    }
+
+    /// Stores an Apple Music cache payload (JSON) with the given TTL in seconds.
+    pub fn put_apple_music_cache(&self, key: &str, payload_json: &str, ttl_secs: i64) -> CoreResult<()> {
+        let now = Utc::now().timestamp();
+        let expires_at = now + ttl_secs.max(60);
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO apple_music_cache (cache_key, payload_json, fetched_at, expires_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                fetched_at = excluded.fetched_at,
+                expires_at = excluded.expires_at
+            "#,
+            params![key, payload_json, now, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the optional custom Listen Together relay URL override.
+    pub fn get_listen_together_relay_url(&self) -> CoreResult<Option<String>> {
+        Ok(self
+            .get_setting(SETTING_LISTEN_TOGETHER_RELAY_URL)?
+            .and_then(|raw| serde_json::from_str::<Option<String>>(&raw).ok().flatten())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Persists (or clears, when `None`/blank) the custom Listen Together relay URL.
+    pub fn set_listen_together_relay_url(&self, url: Option<&str>) -> CoreResult<()> {
+        let value = url.map(str::trim).filter(|s| !s.is_empty());
+        let json = serde_json::to_string(&value)
+            .map_err(|e| crate::error::CoreError::InvalidInput(format!("Failed to serialize relay url: {e}")))?;
+        self.set_setting(SETTING_LISTEN_TOGETHER_RELAY_URL, &json)
     }
 
     fn map_auth_session_row(row: &Row<'_>) -> rusqlite::Result<StoredAuthSession> {
@@ -2448,6 +2516,7 @@ mod tests {
             "local_folders",
             "local_tracks",
             "mood_cover_cache",
+            "apple_music_cache",
         ];
         {
             let conn = db.conn.lock().unwrap();
@@ -2865,6 +2934,9 @@ mod tests {
                 ui_zoom_percent: 120,
                 blur_unfocused_lyrics: false,
                 app_language: "ID".to_string(),
+                share_listening_activity: false,
+                apple_artist_art: true,
+                apple_animated_artwork: true,
             })
             .unwrap();
         assert!(!updated.prefer_music_only);

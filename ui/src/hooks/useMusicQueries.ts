@@ -1,10 +1,20 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect } from 'react';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 import {
   addLocalFolder,
   addTrackToLocalPlaylist,
   addTrackToYouTubePlaylist,
   configureNetworkShare,
+  createListenTogetherRoom,
+  getAppleAlbumArtwork,
+  getAppleArtistArt,
+  getListenTogetherRelayConfig,
+  getListenTogetherState,
+  joinListenTogetherRoom,
+  leaveListenTogetherRoom,
+  listenListenTogetherChanged,
+  updateListenTogetherRelayUrl,
   createLocalPlaylist,
   createYouTubePlaylist,
   deleteLocalPlaylist,
@@ -818,4 +828,86 @@ export function useUpdateLyricsSourcesConfigMutation() {
       qc.invalidateQueries({ queryKey: ['lyrics'] });
     },
   });
+}
+
+/* ── Apple Music artwork & Listen Together ───────────────────────────────── */
+
+const APPLE_STALE_MS = 24 * 60 * 60 * 1000;
+
+export function useAppleArtistArtQuery(artistName: string | null | undefined, enabled: boolean) {
+  return useQuery({
+    queryKey: ['apple-artist-art', artistName?.trim().toLowerCase() ?? ''],
+    queryFn: () => getAppleArtistArt(artistName as string),
+    enabled: enabled && Boolean(artistName?.trim()),
+    staleTime: APPLE_STALE_MS,
+    gcTime: APPLE_STALE_MS,
+    retry: false,
+  });
+}
+
+export function useAppleAlbumArtworkQuery(
+  albumTitle: string | null | undefined,
+  artistName: string | null | undefined,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: [
+      'apple-album-artwork',
+      albumTitle?.trim().toLowerCase() ?? '',
+      artistName?.trim().toLowerCase() ?? '',
+    ],
+    queryFn: () => getAppleAlbumArtwork(albumTitle as string, artistName ?? ''),
+    enabled: enabled && Boolean(albumTitle?.trim()),
+    staleTime: APPLE_STALE_MS,
+    gcTime: APPLE_STALE_MS,
+    retry: false,
+  });
+}
+
+export function useListenTogetherState() {
+  const qc = useQueryClient();
+  const query = useQuery({
+    queryKey: ['listen-together-state'],
+    queryFn: getListenTogetherState,
+    staleTime: Infinity,
+  });
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listenListenTogetherChanged((state) => {
+      qc.setQueryData(['listen-together-state'], state);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [qc]);
+  return query;
+}
+
+export function useListenTogetherRelayConfigQuery() {
+  return useQuery({
+    queryKey: ['listen-together-relay-config'],
+    queryFn: getListenTogetherRelayConfig,
+    staleTime: Infinity,
+  });
+}
+
+export function useListenTogetherMutations() {
+  const qc = useQueryClient();
+  const setState = (state: unknown) => qc.setQueryData(['listen-together-state'], state);
+  const create = useMutation({ mutationFn: () => createListenTogetherRoom(), onSuccess: setState });
+  const join = useMutation({
+    mutationFn: (roomCode: string) => joinListenTogetherRoom(roomCode),
+    onSuccess: setState,
+  });
+  const leave = useMutation({ mutationFn: leaveListenTogetherRoom, onSuccess: setState });
+  const updateRelay = useMutation({
+    mutationFn: (relayUrl: string | null) => updateListenTogetherRelayUrl(relayUrl),
+    onSuccess: (cfg) => qc.setQueryData(['listen-together-relay-config'], cfg),
+  });
+  return { create, join, leave, updateRelay };
 }

@@ -5,6 +5,7 @@ import {
   Heart,
   Loader2,
   Maximize2,
+  Users,
   X,
 } from 'lucide-react';
 import { ClickableArtists } from '@/components/CatalogShelfView';
@@ -25,6 +26,7 @@ import {
 } from '@/components/icons/Transport';
 import {
   useLikedSongsQuery,
+  useListenTogetherState,
   useToggleLikedTrackMutation,
   useYouTubeAuthQuery,
 } from '@/hooks/useMusicQueries';
@@ -56,6 +58,10 @@ export function PlayerBar() {
   const toggleSidePanel = usePlayerStore((s) => s.toggleSidePanel);
   const setNowPlayingOpen = usePlayerStore((s) => s.setNowPlayingOpen);
   const setStatsOpen = usePlayerStore((s) => s.setStatsOpen);
+  const setListenTogetherModalOpen = usePlayerStore((s) => s.setListenTogetherModalOpen);
+  const { data: listenTogether } = useListenTogetherState();
+  const listenTogetherActive =
+    listenTogether?.status === 'hosting' || listenTogether?.status === 'joined';
   const playbackNotice = usePlayerStore((s) => s.playbackNotice);
   const clearPlaybackNotice = usePlayerStore((s) => s.clearPlaybackNotice);
   const favoriteTracks = usePlayerStore((s) => s.favoriteTracks);
@@ -570,6 +576,19 @@ export function PlayerBar() {
                   />
                 </>
               )}
+
+              <button
+                type="button"
+                onClick={() => setListenTogetherModalOpen(true)}
+                aria-label={t('ltOpen')}
+                title={t('ltOpen')}
+                aria-pressed={listenTogetherActive}
+                className={`hidden @[460px]:inline-flex ${actionBtnBase} ${fadeOnVolume} ${
+                  listenTogetherActive ? 'text-[var(--keyColor)] hover:text-[var(--keyColor)]' : ''
+                }`}
+              >
+                <Users size={16} strokeWidth={2} />
+              </button>
 
               <button
                 type="button"

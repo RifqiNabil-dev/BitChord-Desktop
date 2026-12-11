@@ -35,6 +35,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 rand = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", features = ["sink"] }
 
 [profile.dev.package.opuscule]
 opt-level = 3

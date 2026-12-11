@@ -1624,6 +1624,15 @@ pub struct UiContentPreferences {
     /// UI language code (`"en"` or `"id"`, defaults to `"en"`).
     #[serde(default = "default_app_language")]
     pub app_language: String,
+    /// Report listening activity to YouTube Music history when signed in.
+    #[serde(default = "default_true")]
+    pub share_listening_activity: bool,
+    /// Show Apple Music editorial artist photos/logos on Artist pages.
+    #[serde(default = "default_true")]
+    pub apple_artist_art: bool,
+    /// Play Apple Music animated (motion) cover artwork where available.
+    #[serde(default = "default_true")]
+    pub apple_animated_artwork: bool,
 }
 
 impl Default for UiContentPreferences {
@@ -1637,6 +1646,9 @@ impl Default for UiContentPreferences {
             ui_zoom_percent: DEFAULT_UI_ZOOM_PERCENT,
             blur_unfocused_lyrics: true,
             app_language: default_app_language(),
+            share_listening_activity: true,
+            apple_artist_art: true,
+            apple_animated_artwork: true,
         }
     }
 }
@@ -1652,6 +1664,9 @@ impl UiContentPreferences {
             ui_zoom_percent: normalize_ui_zoom_percent(self.ui_zoom_percent),
             blur_unfocused_lyrics: self.blur_unfocused_lyrics,
             app_language: normalize_app_language(&self.app_language),
+            share_listening_activity: self.share_listening_activity,
+            apple_artist_art: self.apple_artist_art,
+            apple_animated_artwork: self.apple_animated_artwork,
         }
     }
 }

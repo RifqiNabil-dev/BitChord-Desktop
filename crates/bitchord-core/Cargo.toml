@@ -27,3 +27,5 @@ uuid.workspace = true
 rand.workspace = true
 chrono.workspace = true
 discord-rich-presence = "0.2"
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
