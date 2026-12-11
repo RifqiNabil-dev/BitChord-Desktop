@@ -1,8 +1,13 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Mic2, Minus, Plus, Sparkles } from 'lucide-react';
 import { useTrackLyricsQuery, useUiContentPreferencesQuery } from '@/hooks/useMusicQueries';
 import { useI18n } from '@/lib/i18n';
-import { getPlaybackState, type LyricLine, type PlaybackState } from '@/lib/tauri';
+import {
+  getPlaybackState,
+  type LyricLine,
+  type LyricSyllable,
+  type PlaybackState,
+} from '@/lib/tauri';
 import {
   getLivePositionMs,
   subscribePlaybackClock,
@@ -80,6 +85,51 @@ function formatOffsetSeconds(offsetMs: number): string {
   return '0.0s';
 }
 
+const EMPTY_LINES: LyricLine[] = [];
+
+function buildEffectiveSyllables(lines: LyricLine[], index: number): LyricSyllable[] {
+  const line = lines[index];
+  if (!line) return [];
+  if (line.syllables.length > 0) {
+    return line.syllables;
+  }
+  if (line.startMs == null) {
+    return [];
+  }
+
+  const tokens = line.text.match(/\S+\s*/g);
+  if (!tokens || tokens.length <= 1) {
+    return [];
+  }
+
+  const startMs = line.startMs;
+  const nextStartMs = lines[index + 1]?.startMs;
+  const rawEndMs =
+    line.endMs != null && line.endMs > startMs
+      ? line.endMs
+      : nextStartMs != null && nextStartMs > startMs
+        ? nextStartMs
+        : startMs + Math.min(6000, Math.max(1800, line.text.length * 85));
+
+  const singDurationMs =
+    Math.min(rawEndMs - startMs, Math.max(1500, line.text.length * 110)) * 0.9;
+  const weights = tokens.map((token) => Math.max(1, token.trim().length));
+  const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+
+  let cursorMs = startMs;
+  return tokens.map((token, idx) => {
+    const spanMs = (singDurationMs * weights[idx]) / totalWeight;
+    const wordStartMs = cursorMs;
+    const wordEndMs = idx === tokens.length - 1 ? startMs + singDurationMs : cursorMs + spanMs;
+    cursorMs = wordEndMs;
+    return {
+      text: token,
+      startMs: wordStartMs,
+      endMs: wordEndMs,
+    };
+  });
+}
+
 function findActiveLineIndex(lines: LyricLine[], positionMs: number): number {
   let active = -1;
   for (let i = 0; i < lines.length; i++) {
@@ -93,11 +143,14 @@ function findActiveLineIndex(lines: LyricLine[], positionMs: number): number {
   return active;
 }
 
-function findActiveWordIndex(line: LyricLine | undefined, positionMs: number): number {
-  if (!line || line.syllables.length === 0) return -1;
+function findActiveWordIndex(
+  syllables: LyricSyllable[] | undefined,
+  positionMs: number,
+): number {
+  if (!syllables || syllables.length === 0) return -1;
   let active = -1;
-  for (let i = 0; i < line.syllables.length; i++) {
-    const syl = line.syllables[i];
+  for (let i = 0; i < syllables.length; i++) {
+    const syl = syllables[i];
     if (positionMs >= syl.startMs) {
       active = i;
     } else {
@@ -129,8 +182,9 @@ const INITIAL_SYNC: LyricSyncState = {
 
 function computeSyncState(
   lines: LyricLine[],
+  effectiveSyllablesByLine: LyricSyllable[][],
   isSynced: boolean,
-  isWordSynced: boolean,
+  hasWordTokens: boolean,
   status: PlaybackState['status'],
   positionMs: number,
 ): LyricSyncState {
@@ -139,7 +193,9 @@ function computeSyncState(
   }
   const activeLineIndex = findActiveLineIndex(lines, positionMs);
   const activeWordIndex =
-    isWordSynced && activeLineIndex >= 0 ? findActiveWordIndex(lines[activeLineIndex], positionMs) : -1;
+    hasWordTokens && activeLineIndex >= 0
+      ? findActiveWordIndex(effectiveSyllablesByLine[activeLineIndex], positionMs)
+      : -1;
   const showInterlude = isInterludeActive(lines, activeLineIndex, positionMs);
   return { activeLineIndex, activeWordIndex, showInterlude };
 }
@@ -150,6 +206,7 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
   const trackArtist = usePlayerStore((s) => s.playback.currentTrack?.artist ?? '');
   const trackAlbum = usePlayerStore((s) => s.playback.currentTrack?.albumName ?? null);
   const trackDurationMs = usePlayerStore((s) => s.playback.currentTrack?.durationMs ?? null);
+  const isMusicVideo = usePlayerStore((s) => Boolean(s.playback.currentTrack?.isVideo));
   const status = usePlayerStore((s) => s.playback.status);
   const seek = usePlayerStore((s) => s.seek);
   const isLyricsOpen = usePlayerStore((s) =>
@@ -157,7 +214,7 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
   );
 
   const { data: doc, isLoading } = useTrackLyricsQuery(
-    trackId,
+    isMusicVideo ? null : trackId,
     trackTitle,
     trackArtist,
     trackAlbum,
@@ -173,9 +230,17 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
   const isAutoScrollingRef = useRef(false);
   const hasInitialScrolledRef = useRef(false);
 
-  const lines = doc?.lines ?? [];
+  const lines = doc?.lines ?? EMPTY_LINES;
   const isWordSynced = doc?.syncType === 'wordSynced';
   const isSynced = isWordSynced || doc?.syncType === 'lineSynced';
+  const effectiveSyllablesByLine = useMemo(
+    () => lines.map((_, idx) => buildEffectiveSyllables(lines, idx)),
+    [lines],
+  );
+  const hasWordTokens = useMemo(
+    () => isSynced && effectiveSyllablesByLine.some((syls) => syls.length > 0),
+    [isSynced, effectiveSyllablesByLine],
+  );
 
   // Per-track lyrics sync offset (persisted in localStorage).
   const [offsetState, setOffsetState] = useState<{ trackId: string | null; ms: number }>(() => ({
@@ -201,8 +266,9 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
   const [syncState, setSyncState] = useState<LyricSyncState>(() =>
     computeSyncState(
       lines,
+      effectiveSyllablesByLine,
       isSynced,
-      isWordSynced,
+      hasWordTokens,
       status,
       Math.max(0, getLivePositionMs() + offsetMs),
     ),
@@ -295,8 +361,9 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
     const evaluate = () => {
       const next = computeSyncState(
         lines,
+        effectiveSyllablesByLine,
         isSynced,
-        isWordSynced,
+        hasWordTokens,
         status,
         Math.max(0, getLivePositionMs() + offsetMs),
       );
@@ -315,9 +382,9 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
     evaluate();
     const unsubscribe = subscribePlaybackClock(evaluate);
 
-    // Low-frequency polling (50ms for word-sync, 100ms for line-sync), strictly stopped when not playing.
+    // Low-frequency polling (50ms when word tokens exist, 100ms for plain line-sync), strictly stopped when not playing.
     let timerId: number | null = null;
-    const intervalMs = isWordSynced ? 50 : 100;
+    const intervalMs = hasWordTokens ? 50 : 100;
 
     const stopTimer = () => {
       if (timerId !== null) {
@@ -348,15 +415,16 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
       unsubscribe();
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isSynced, isWordSynced, lines, status, offsetMs]);
+  }, [isSynced, hasWordTokens, effectiveSyllablesByLine, lines, status, offsetMs]);
 
   // Synchronous active state on the very first render after lyrics load (before effect runs).
   const effectiveSync =
     isSynced && lines.length > 0 && syncState.activeLineIndex === -1 && !hasInitialScrolledRef.current
       ? computeSyncState(
           lines,
+          effectiveSyllablesByLine,
           isSynced,
-          isWordSynced,
+          hasWordTokens,
           status,
           Math.max(0, getLivePositionMs() + offsetMs),
         )
@@ -430,6 +498,18 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
     );
   }
 
+  if (isMusicVideo) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center px-6 text-center text-[var(--systemTertiary)]">
+        <Mic2 className="mb-3 h-8 w-8 opacity-50" />
+        <div className="text-[15px] font-semibold text-[var(--systemSecondary)]">
+          {t('lyricsUnavailableTitle')}
+        </div>
+        <div className="mt-1 text-[12px]">{t('lyricsVideoUnavailableDesc')}</div>
+      </div>
+    );
+  }
+
   if (isLoading) {
     return (
       <div className="space-y-4 px-5 py-10">
@@ -497,6 +577,7 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
               blurUnfocusedLyrics && isSynced && !isUserScrolling && activeLineIndex >= 0 && !isActive
                 ? DISTANCE_BLUR_PX[distance]
                 : 0;
+            const syllables = effectiveSyllablesByLine[idx] ?? [];
 
             return (
               <div key={`${idx}-${line.startMs ?? 'p'}`}>
@@ -522,9 +603,9 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
                     color: isFullscreen ? '#ffffff' : 'var(--systemPrimary)',
                   }}
                 >
-                  {line.syllables.length > 0 && isSynced ? (
+                  {syllables.length > 0 && isSynced ? (
                     <span>
-                      {line.syllables.map((syl, sIdx) => {
+                      {syllables.map((syl, sIdx) => {
                         const isPast = isActive
                           ? sIdx < activeWordIndex
                           : activeLineIndex >= 0 && idx < activeLineIndex;

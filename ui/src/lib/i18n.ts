@@ -223,6 +223,7 @@ const DICTIONARY = {
     lyricsNoTrackDesc: 'Putar lagu untuk menampilkan lirik karaoke tersinkronisasi.',
     lyricsUnavailableTitle: 'Lirik tidak tersedia',
     lyricsUnavailableDesc: 'Tidak ditemukan lirik yang cocok dari penyedia lirik yang aktif.',
+    lyricsVideoUnavailableDesc: 'Lirik tidak tersedia untuk music video.',
 
     // Stats for Nerds Popover
     statsTitle: 'Pipeline Audio · Statistik Audio',
@@ -692,6 +693,7 @@ const DICTIONARY = {
     lyricsNoTrackDesc: 'Play a song to view karaoke word-synced lyrics.',
     lyricsUnavailableTitle: 'Lyrics not available',
     lyricsUnavailableDesc: 'No matching lyrics found across enabled lyric providers for this track.',
+    lyricsVideoUnavailableDesc: 'Synced lyrics are not available for music videos.',
 
     // Stats for Nerds Popover
     statsTitle: 'Audio Pipeline · Stats for Nerds',

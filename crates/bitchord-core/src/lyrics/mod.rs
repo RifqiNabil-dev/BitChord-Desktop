@@ -131,11 +131,8 @@ pub(crate) fn timeline_fits_duration(
     doc: &LyricDocument,
     duration_ms: Option<u64>,
 ) -> bool {
-    // Video-ID native providers are bound directly to the exact YouTube Music track.
-    if matches!(
-        kind,
-        LyricsProviderKind::YouTubeMusic | LyricsProviderKind::YouTubeTranscript
-    ) {
+    // YouTubeTranscript captions are bound directly to the exact video's audio timeline.
+    if kind == LyricsProviderKind::YouTubeTranscript {
         return true;
     }
     if doc.sync_type == LyricSyncType::Plain {
@@ -446,5 +443,58 @@ mod tests {
         let text = extract_genius_lyrics_html(html).unwrap();
         assert!(text.contains("Line one\nLine two & three"));
         assert!(text.contains("Chorus line"));
+    }
+
+    #[test]
+    fn test_youtube_music_timeline_respects_strict_duration_tolerance() {
+        let track_duration_ms = 180_000;
+        let make_timed_doc = |end_ms: u64| LyricDocument {
+            provider: "youtube_music".to_string(),
+            sync_type: LyricSyncType::LineSynced,
+            lines: vec![
+                LyricLine {
+                    text: "First line".to_string(),
+                    start_ms: Some(10_000),
+                    end_ms: Some(15_000),
+                    syllables: Vec::new(),
+                    is_backing: false,
+                    agent: None,
+                },
+                LyricLine {
+                    text: "Last line".to_string(),
+                    start_ms: Some(end_ms.saturating_sub(3_000)),
+                    end_ms: Some(end_ms),
+                    syllables: Vec::new(),
+                    is_backing: false,
+                    agent: None,
+                },
+            ],
+            raw_ttml: None,
+        };
+
+        // Exceeds track duration by more than STRICT_LYRICS_DURATION_TOLERANCE_MS (3,000 ms).
+        let mismatched = make_timed_doc(
+            track_duration_ms + providers::STRICT_LYRICS_DURATION_TOLERANCE_MS + 1_000,
+        );
+        assert!(!timeline_fits_duration(
+            LyricsProviderKind::YouTubeMusic,
+            &mismatched,
+            Some(track_duration_ms),
+        ));
+
+        // Within the 3,000 ms tolerance should be accepted.
+        let matching = make_timed_doc(track_duration_ms + 2_500);
+        assert!(timeline_fits_duration(
+            LyricsProviderKind::YouTubeMusic,
+            &matching,
+            Some(track_duration_ms),
+        ));
+
+        // YouTubeTranscript remains directly bound to the video_id timeline.
+        assert!(timeline_fits_duration(
+            LyricsProviderKind::YouTubeTranscript,
+            &mismatched,
+            Some(track_duration_ms),
+        ));
     }
 }
