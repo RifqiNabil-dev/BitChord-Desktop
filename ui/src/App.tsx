@@ -33,6 +33,7 @@ import {
   listenAudioFormatChanged,
   listenDiscordRpcStatusChanged,
   listenPaletteChanged,
+  listenPlaybackNotice,
   listenPlaybackState,
   listenProgress,
   listenQueueChanged,
@@ -154,6 +155,7 @@ export function App() {
       listenAudioFormatChanged((fmt) => usePlayerStore.getState().applyAudioFormatChanged(fmt)),
       listenPaletteChanged((pal) => usePlayerStore.getState().applyPaletteChanged(pal)),
       listenQueueChanged((q) => usePlayerStore.getState().applyQueueChanged(q)),
+      listenPlaybackNotice((notice) => usePlayerStore.getState().applyPlaybackNotice(notice)),
       listenYouTubeAuthChanged((status) => {
         queryClient.setQueryData(['youtube-auth'], status);
         queryClient.invalidateQueries({ queryKey: ['youtube-accounts'] });

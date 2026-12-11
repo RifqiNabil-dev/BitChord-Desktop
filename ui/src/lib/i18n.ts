@@ -206,6 +206,8 @@ const DICTIONARY = {
     playerSelectTrackHint: 'Pilih lagu dari Beranda atau Pencarian',
     playerMinimizeNowPlaying: 'Tutup Layar Penuh',
     playerSeekPosition: 'Posisi pemutaran',
+    playerAddonFallbackNotice: 'Sumber lagu dari add-on tidak tersedia — dialihkan ke YouTube Music.',
+    playerSwitchAudioQuality: 'Ganti Kualitas Audio',
 
     // Queue / Right Side Panel
     queuePlayingFrom: 'Memutar dari {source}',
@@ -676,6 +678,8 @@ const DICTIONARY = {
     playerSelectTrackHint: 'Select a track from Home or Search',
     playerMinimizeNowPlaying: 'Minimize Now Playing',
     playerSeekPosition: 'Seek position',
+    playerAddonFallbackNotice: 'Add-on audio source unavailable — switched to YouTube Music.',
+    playerSwitchAudioQuality: 'Switch Audio Quality',
 
     // Queue / Right Side Panel
     queuePlayingFrom: 'Playing from {source}',

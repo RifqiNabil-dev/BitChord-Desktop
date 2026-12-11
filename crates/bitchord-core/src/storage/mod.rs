@@ -11,10 +11,10 @@ use crate::models::{
     BackupAddonRecord, BackupAppSettingRecord, BackupImportSummary, BackupPayload,
     BackupPlaylistRecord, BackupPlaylistTrackRecord, DiscordRpcSettings, DspSettings, LocalFolder,
     LocalLibrarySettings, LocalPlaylist, LocalSourceKind, LocalTrack, LyricDocument, LyricSyncType,
-    LyricsSourcesConfig, PlaybackHistoryEntry, QueueTier, ReplayAlbumStat, ReplayArtistStat,
-    ReplaySongStat, ReplayStats, StoredAuthSession, Track, UiContentPreferences,
-    BACKUP_FORMAT_VERSION, NON_MUSIC_FILTER_MIN_DURATION_MS, VALID_UI_ZOOM_LEVELS,
-    ArtistRef,
+    LyricsSourcesConfig, PersistedPlaybackSession, PlaybackHistoryEntry, QueueTier,
+    ReplayAlbumStat, ReplayArtistStat, ReplaySongStat, ReplayStats, StoredAuthSession, Track,
+    UiContentPreferences, BACKUP_FORMAT_VERSION, NON_MUSIC_FILTER_MIN_DURATION_MS,
+    VALID_UI_ZOOM_LEVELS, ArtistRef,
 };
 
 const CURRENT_SCHEMA_VERSION: i32 = 6;
@@ -31,6 +31,7 @@ pub const SETTING_LOCAL_FILTER_NON_MUSIC: &str = "local_filter_non_music";
 pub const SETTING_UI_CONTENT_PREFERENCES: &str = "ui_content_preferences";
 pub const SETTING_LYRICS_SOURCES_CONFIG: &str = "lyrics_sources_config";
 pub const SETTING_AUTOPLAY_ENABLED: &str = "autoplay_enabled";
+pub const SETTING_LAST_PLAYBACK_SESSION: &str = "last_playback_session";
 
 /// Thread-safe SQLite persistence layer backed by `rusqlite` (`bundled`).
 pub struct Database {
@@ -605,6 +606,42 @@ impl Database {
         })?;
         self.set_setting(SETTING_AUTOPLAY_ENABLED, &json)?;
         Ok(enabled)
+    }
+
+    /// Reads the persisted last playback session (including `is_video`) from `app_settings`.
+    pub fn get_last_playback_session(&self) -> CoreResult<Option<PersistedPlaybackSession>> {
+        let Some(raw) = self.get_setting(SETTING_LAST_PLAYBACK_SESSION)? else {
+            return Ok(None);
+        };
+        let Some(mut session) = serde_json::from_str::<PersistedPlaybackSession>(&raw).ok() else {
+            return Ok(None);
+        };
+        session.is_video = session.is_video || session.track.is_video;
+        session.track.is_video = session.is_video;
+        Ok(Some(session))
+    }
+
+    /// Persists the last playback session (including `is_video`) to `app_settings`.
+    pub fn set_last_playback_session(&self, session: &PersistedPlaybackSession) -> CoreResult<()> {
+        let mut normalized = session.clone();
+        normalized.is_video = normalized.is_video || normalized.track.is_video;
+        normalized.track.is_video = normalized.is_video;
+        let json = serde_json::to_string(&normalized).map_err(|e| {
+            crate::error::CoreError::InvalidInput(format!(
+                "Failed to serialize last_playback_session: {e}"
+            ))
+        })?;
+        self.set_setting(SETTING_LAST_PLAYBACK_SESSION, &json)
+    }
+
+    /// Clears the persisted last playback session from `app_settings`.
+    pub fn clear_last_playback_session(&self) -> CoreResult<()> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = ?1",
+            params![SETTING_LAST_PLAYBACK_SESSION],
+        )?;
+        Ok(())
     }
 
     /// Reads persisted `DiscordRpcSettings` from `app_settings` with safe defaults.

@@ -9,7 +9,7 @@ use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::addons::{AddonManager, ResolvedSource, SourceResolver};
+use crate::addons::{AddonLookupOutcome, AddonManager, ResolvedSource, SourceResolver};
 use crate::audio::{AudioEngine, AudioPipelineEvent, AudioSourceSpec};
 use crate::discord::DiscordRpcManager;
 use crate::error::{CoreError, CoreResult};
@@ -22,10 +22,11 @@ use crate::models::{
     AddonConfig, AddonResolutionMode, AudioFormatInfo, AudioOutputDevice, BackupImportSummary,
     DiscordRpcSettings, DiscordRpcStatus, DspSettings, LocalFolder, LocalLibrarySettings,
     LocalPlaylist, LocalScanSummary, LocalTrack, LyricDocument, LyricsSourcesConfig,
-    NetworkShareConfig, PaletteColors, PlaybackHistoryEntry, PlaybackState, PlaybackStatus,
-    QueueTier, QueueTimeline, RepeatMode, ReplayStats, SpotifyAuthStatus, SpotifyPlaylist,
-    SpotifySyncProgress, SpotifySyncSummary, StoredAuthSession, Track, UiContentPreferences,
-    YouTubeAccountSummary, YouTubeAuthStatus, MIN_HISTORY_LISTEN_MS,
+    NetworkShareConfig, PaletteColors, PersistedPlaybackSession, PlaybackHistoryEntry,
+    PlaybackState, PlaybackStatus, QueueTier, QueueTimeline, RepeatMode, ReplayStats,
+    SpotifyAuthStatus, SpotifyPlaylist, SpotifySyncProgress, SpotifySyncSummary,
+    StoredAuthSession, Track, UiContentPreferences, YouTubeAccountSummary, YouTubeAuthStatus,
+    MIN_HISTORY_LISTEN_MS,
 };
 use crate::palette::extract_palette_from_url;
 use crate::spotify::{
@@ -396,6 +397,25 @@ fn resolved_source_to_audio_spec(resolved: ResolvedSource) -> AudioSourceSpec {
     }
 }
 
+/// Reason why playback fell back from an external add-on to YouTube Music.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AddonFallbackReason {
+    AddonNetworkFailed,
+    AddonNoMatch,
+}
+
+/// Non-fatal playback notice emitted to the UI (e.g. add-on fallback to YouTube Music).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackNotice {
+    pub kind: String,
+    pub reason: AddonFallbackReason,
+    pub track_video_id: String,
+    pub track_title: String,
+    pub detail: Option<String>,
+}
+
 /// Push events emitted by `PlayerEngine` for UI / SMTC / CLI subscribers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "camelCase")]
@@ -404,6 +424,7 @@ pub enum EngineEvent {
     TrackChanged(Option<Track>),
     TrackEnded(PlaybackState),
     PlaybackError { message: String, state: PlaybackState },
+    PlaybackNotice(PlaybackNotice),
     Progress { position_ms: u64, duration_ms: u64 },
     VolumeChanged { volume: f32, muted: bool },
     AudioFormatChanged(Option<AudioFormatInfo>),
@@ -478,6 +499,10 @@ pub struct PlayerEngine {
 
 impl Drop for PlayerEngine {
     fn drop(&mut self) {
+        let state = self.audio.playback_state();
+        if let Some(ref track) = state.current_track {
+            Self::persist_last_session(&self.db, track, state.position_ms);
+        }
         if let Ok(mut tracker) = self.history_tracker.lock() {
             tracker.finalize_current(&self.db);
         }
@@ -575,6 +600,7 @@ impl PlayerEngine {
                     *key = None;
                 }
                 record_session_video_id(&played_cb, &track.video_id);
+                Self::persist_last_session(&db_cb, &track, 0);
                 if let Ok(mut tracker) = history_cb.lock() {
                     tracker.start_session(&db_cb, track.clone(), Some(format.source_name.clone()));
                 }
@@ -884,6 +910,9 @@ impl PlayerEngine {
 
     pub fn pause(&self) -> PlaybackState {
         let state = self.audio.pause();
+        if let Some(ref track) = state.current_track {
+            Self::persist_last_session(&self.db, track, state.position_ms);
+        }
         if let Ok(mut tracker) = self.history_tracker.lock() {
             tracker.pause(&self.db);
         }
@@ -926,6 +955,9 @@ impl PlayerEngine {
 
     pub fn seek_to(&self, position_ms: u64) -> CoreResult<PlaybackState> {
         let state = self.audio.seek_to(position_ms)?;
+        if let Some(ref track) = state.current_track {
+            Self::persist_last_session(&self.db, track, state.position_ms);
+        }
         self.discord.notify_seek(state.clone());
         let _ = self.events.send(EngineEvent::Progress {
             position_ms: state.position_ms,
@@ -1218,6 +1250,126 @@ impl PlayerEngine {
         current
     }
 
+    fn persist_last_session(db: &Database, track: &Track, position_ms: u64) {
+        if track.video_id.trim().is_empty() {
+            return;
+        }
+        let session = PersistedPlaybackSession {
+            track: track.clone(),
+            position_ms,
+            is_video: track.is_video,
+            updated_at: Utc::now().timestamp(),
+        };
+        if let Err(err) = db.set_last_playback_session(&session) {
+            tracing::debug!(%err, video_id = %track.video_id, "Failed to persist last playback session");
+        }
+    }
+
+    /// When `prefer_music_only` is enabled and `track.is_video` is true, resolves the official
+    /// studio ATV counterpart before any add-on or InnerTube stream lookup.
+    async fn maybe_resolve_atv_track(&self, track: Track) -> (Track, bool) {
+        if !is_local_track_id(&track.video_id)
+            && track.is_video
+            && self
+                .db
+                .get_ui_content_preferences()
+                .map(|p| p.prefer_music_only)
+                .unwrap_or(true)
+        {
+            if let Ok(Some(atv_track)) = self.innertube.resolve_official_audio_track(&track).await {
+                tracing::info!(
+                    original_video_id = %track.video_id,
+                    atv_video_id = %atv_track.video_id,
+                    title = %atv_track.title,
+                    "Resolved official ATV audio version for prefer_music_only"
+                );
+                return (atv_track, true);
+            }
+        }
+        (track, false)
+    }
+
+    /// Restores the last persisted playback session on startup (paused at its last position),
+    /// ensuring `is_video` is preserved and ATV resolution runs before add-on lookup.
+    pub async fn restore_last_session(
+        &self,
+        output_supports_lossless: bool,
+    ) -> CoreResult<Option<PlaybackState>> {
+        let Some(session) = self.db.get_last_playback_session()? else {
+            return Ok(None);
+        };
+        let mut track = session.track;
+        track.is_video = track.is_video || session.is_video;
+        if track.video_id.trim().is_empty() {
+            return Ok(None);
+        }
+
+        let initial_gen = self.play_request_gen.load(Ordering::Acquire);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Ok(mut slot) = self.runtime_handle.write() {
+                *slot = Some(handle);
+            }
+        }
+
+        // Always resolve official ATV counterpart BEFORE add-on lookup when prefer_music_only is on.
+        let (resolved_track, upgraded_to_atv) = self.maybe_resolve_atv_track(track).await;
+        track = resolved_track;
+
+        if self.play_request_gen.load(Ordering::Acquire) != initial_gen {
+            return Ok(None);
+        }
+
+        if upgraded_to_atv {
+            Self::persist_last_session(&self.db, &track, session.position_ms);
+        }
+
+        let (spec, fallback_notice) = self
+            .resolve_audio_source_spec_with_notice(&track, output_supports_lossless, false)
+            .await?;
+
+        if self.play_request_gen.load(Ordering::Acquire) != initial_gen {
+            return Ok(None);
+        }
+
+        let queue_snapshot = {
+            let mut q = self.queue.write().expect("queue lock poisoned");
+            q.start_one_off(track.clone(), track.playback_source.as_deref());
+            q.clone()
+        };
+        let _ = self.events.send(EngineEvent::QueueChanged(queue_snapshot));
+        let _ = self.events.send(EngineEvent::TrackChanged(Some(track.clone())));
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let resume_pos = (session.position_ms > 0).then_some(session.position_ms);
+        let format_info = run_blocking_audio(|| {
+            self.audio.load_and_play_at(
+                spec,
+                track.clone(),
+                Some(rt_handle),
+                resume_pos,
+                true, // Start paused on startup restore
+            )
+        })?;
+
+        if self.play_request_gen.load(Ordering::Acquire) != initial_gen {
+            return Ok(None);
+        }
+
+        let state = self.audio.playback_state();
+        let _ = self
+            .events
+            .send(EngineEvent::AudioFormatChanged(Some(format_info)));
+        let _ = self.events.send(EngineEvent::Progress {
+            position_ms: state.position_ms,
+            duration_ms: state.duration_ms,
+        });
+        let _ = self.events.send(EngineEvent::StateChanged(state.clone()));
+        if let Some(notice) = fallback_notice {
+            let _ = self.events.send(EngineEvent::PlaybackNotice(notice));
+        }
+        Ok(Some(state))
+    }
+
     async fn play_resolved_track(
         &self,
         mut track: Track,
@@ -1280,41 +1432,27 @@ impl PlayerEngine {
             .send(EngineEvent::StateChanged(buffering_state));
 
         // When `prefer_music_only` is enabled, automatically resolve official ATV audio
-        // tracks instead of music video uploads before add-on / InnerTube stream lookup.
-        if !is_local_track_id(&track.video_id)
-            && track.is_video
-            && self
-                .db
-                .get_ui_content_preferences()
-                .map(|p| p.prefer_music_only)
-                .unwrap_or(true)
-        {
-            if let Ok(Some(atv_track)) = self.innertube.resolve_official_audio_track(&track).await {
-                if self.play_request_gen.load(Ordering::Acquire) != req_gen {
-                    return Ok(self
-                        .audio
-                        .playback_state()
-                        .audio_format
-                        .unwrap_or(AudioFormatInfo {
-                            codec: "unknown".to_string(),
-                            sample_rate_hz: None,
-                            bit_depth: None,
-                            bitrate_kbps: None,
-                            channels: None,
-                            source_name: "Superseded".to_string(),
-                            is_lossless: false,
-                            is_hi_res: false,
-                        }));
-                }
-                tracing::info!(
-                    original_video_id = %track.video_id,
-                    atv_video_id = %atv_track.video_id,
-                    title = %atv_track.title,
-                    "Resolved official ATV audio version for prefer_music_only"
-                );
-                track = atv_track;
-                let _ = self.events.send(EngineEvent::TrackChanged(Some(track.clone())));
-            }
+        // tracks instead of music video uploads BEFORE add-on / InnerTube stream lookup.
+        let (resolved_track, upgraded_to_atv) = self.maybe_resolve_atv_track(track).await;
+        if self.play_request_gen.load(Ordering::Acquire) != req_gen {
+            return Ok(self
+                .audio
+                .playback_state()
+                .audio_format
+                .unwrap_or(AudioFormatInfo {
+                    codec: "unknown".to_string(),
+                    sample_rate_hz: None,
+                    bit_depth: None,
+                    bitrate_kbps: None,
+                    channels: None,
+                    source_name: "Superseded".to_string(),
+                    is_lossless: false,
+                    is_hi_res: false,
+                }));
+        }
+        track = resolved_track;
+        if upgraded_to_atv {
+            let _ = self.events.send(EngineEvent::TrackChanged(Some(track.clone())));
         }
 
         // Ensure duration_ms is populated before add-on resolution so TrackMatcher's strict ±4s
@@ -1352,11 +1490,11 @@ impl PlayerEngine {
                 }));
         }
 
-        let spec = match self
-            .resolve_audio_source_spec(&track, output_supports_lossless, false)
+        let (spec, fallback_notice) = match self
+            .resolve_audio_source_spec_with_notice(&track, output_supports_lossless, false)
             .await
         {
-            Ok(spec) => spec,
+            Ok(res) => res,
             Err(err) => {
                 if self.play_request_gen.load(Ordering::Acquire) == req_gen {
                     let mut failed_state = self.audio.playback_state();
@@ -1405,6 +1543,7 @@ impl PlayerEngine {
         };
 
         let state = self.audio.playback_state();
+        Self::persist_last_session(&self.db, &track, state.position_ms);
         if let Ok(mut tracker) = self.history_tracker.lock() {
             tracker.start_session(&self.db, track, Some(format_info.source_name.clone()));
         }
@@ -1417,6 +1556,9 @@ impl PlayerEngine {
             duration_ms: state.duration_ms,
         });
         let _ = self.events.send(EngineEvent::StateChanged(state));
+        if let Some(notice) = fallback_notice {
+            let _ = self.events.send(EngineEvent::PlaybackNotice(notice));
+        }
         Ok(format_info)
     }
 
@@ -1600,6 +1742,7 @@ impl PlayerEngine {
             expected: entry_key.clone(),
         };
 
+        let (track, _) = self.maybe_resolve_atv_track(track).await;
         let spec = self
             .resolve_audio_source_spec(&track, output_supports_lossless, false)
             .await?;
@@ -1716,6 +1859,7 @@ impl PlayerEngine {
         })?;
 
         let state = self.audio.playback_state();
+        Self::persist_last_session(&self.db, &track, state.position_ms);
         if let Ok(mut tracker) = self.history_tracker.lock() {
             tracker.start_session(&self.db, track, Some(format_info.source_name.clone()));
         }
@@ -1779,6 +1923,7 @@ impl PlayerEngine {
         })?;
 
         let state = self.audio.playback_state();
+        Self::persist_last_session(&self.db, &track, state.position_ms);
         if let Ok(mut tracker) = self.history_tracker.lock() {
             tracker.start_session(&self.db, track, Some(format_info.source_name.clone()));
         }
@@ -1800,28 +1945,82 @@ impl PlayerEngine {
         output_supports_lossless: bool,
         force_addon_lookup: bool,
     ) -> CoreResult<AudioSourceSpec> {
+        let (spec, _) = self
+            .resolve_audio_source_spec_with_notice(
+                track,
+                output_supports_lossless,
+                force_addon_lookup,
+            )
+            .await?;
+        Ok(spec)
+    }
+
+    async fn resolve_audio_source_spec_with_notice(
+        &self,
+        track: &Track,
+        output_supports_lossless: bool,
+        force_addon_lookup: bool,
+    ) -> CoreResult<(AudioSourceSpec, Option<PlaybackNotice>)> {
         // Local folders, SMB network shares, and WebDAV tracks bypass add-ons & InnerTube
         // and stream directly through Symphonia + WASAPI with native format telemetry.
         if is_local_track_id(&track.video_id) {
-            return self.local_library.resolve_audio_source(&track.video_id);
+            return Ok((self.local_library.resolve_audio_source(&track.video_id)?, None));
         }
 
         let mode = self.addon_resolution_mode().unwrap_or_default();
-        let resolved = if force_addon_lookup || mode == AddonResolutionMode::BeforePlay {
-            if let Some(addon_source) = self
+        let (resolved, fallback_notice) = if force_addon_lookup
+            || mode == AddonResolutionMode::BeforePlay
+        {
+            match self
                 .source_resolver
-                .resolve_addons_only(track, output_supports_lossless, force_addon_lookup)
+                .resolve_addons_with_status(track, output_supports_lossless, force_addon_lookup)
                 .await?
             {
-                addon_source
-            } else {
-                self.source_resolver.resolve_innertube_only(track).await?
+                AddonLookupOutcome::Resolved(addon_source) => (addon_source, None),
+                AddonLookupOutcome::Skipped => (
+                    self.source_resolver.resolve_innertube_only(track).await?,
+                    None,
+                ),
+                AddonLookupOutcome::AddonNoMatch => {
+                    let yt = self.source_resolver.resolve_innertube_only(track).await?;
+                    let notice = if !force_addon_lookup && mode == AddonResolutionMode::BeforePlay {
+                        Some(PlaybackNotice {
+                            kind: "addon_fallback".to_string(),
+                            reason: AddonFallbackReason::AddonNoMatch,
+                            track_video_id: track.video_id.clone(),
+                            track_title: track.title.clone(),
+                            detail: None,
+                        })
+                    } else {
+                        None
+                    };
+                    (yt, notice)
+                }
+                AddonLookupOutcome::AddonNetworkFailed { message } => {
+                    let yt = self.source_resolver.resolve_innertube_only(track).await?;
+                    let notice = if !force_addon_lookup && mode == AddonResolutionMode::BeforePlay {
+                        Some(PlaybackNotice {
+                            kind: "addon_fallback".to_string(),
+                            reason: AddonFallbackReason::AddonNetworkFailed,
+                            track_video_id: track.video_id.clone(),
+                            track_title: track.title.clone(),
+                            detail: Some(message),
+                        })
+                    } else {
+                        None
+                    };
+                    (yt, notice)
+                }
             }
         } else {
-            self.source_resolver.resolve_innertube_only(track).await?
+            (
+                self.source_resolver.resolve_innertube_only(track).await?,
+                None,
+            )
         };
 
-        self.resolved_source_to_spec(track, resolved).await
+        let spec = self.resolved_source_to_spec(track, resolved).await?;
+        Ok((spec, fallback_notice))
     }
 
     async fn resolved_source_to_spec(
@@ -3043,5 +3242,23 @@ mod tests {
         assert_eq!(ids, vec!["t0", "t1", "t2", "t3"]);
         let ev2 = rx.try_recv().unwrap();
         assert!(matches!(ev2, EngineEvent::QueueChanged(q) if !q.shuffle_enabled));
+    }
+
+    #[test]
+    fn test_last_playback_session_persists_is_video_flag() {
+        let engine = PlayerEngine::new_in_memory().unwrap();
+        let mut video_track = sample_track("mv_xyz", "Jalaraning Tresna (feat. Yesa Oktavia)");
+        video_track.is_video = true;
+
+        PlayerEngine::persist_last_session(&engine.db, &video_track, 42_500);
+        let restored = engine
+            .db
+            .get_last_playback_session()
+            .unwrap()
+            .expect("session should be persisted");
+        assert_eq!(restored.track.video_id, "mv_xyz");
+        assert!(restored.is_video);
+        assert!(restored.track.is_video);
+        assert_eq!(restored.position_ms, 42_500);
     }
 }

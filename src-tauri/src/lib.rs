@@ -102,6 +102,9 @@ fn spawn_event_bridge(
                             serde_json::json!({ "message": message }),
                         );
                     }
+                    EngineEvent::PlaybackNotice(payload) => {
+                        let _ = app_for_events.emit("player://playback-notice", payload);
+                    }
                     EngineEvent::Progress {
                         position_ms,
                         duration_ms,
@@ -479,6 +482,14 @@ pub fn run() {
             spawn_event_bridge(app.handle().clone(), Arc::clone(&engine), smtc_controller);
             #[cfg(not(target_os = "windows"))]
             spawn_event_bridge(app.handle().clone(), Arc::clone(&engine));
+
+            // Restore last persisted playback session (paused) with ATV resolution before add-on lookup.
+            let engine_for_restore = Arc::clone(&engine);
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = engine_for_restore.restore_last_session(true).await {
+                    tracing::debug!(%err, "Startup last-session restore skipped");
+                }
+            });
 
             app.manage(AppState { engine });
             if let Err(err) = setup_tray(app) {

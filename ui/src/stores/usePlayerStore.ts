@@ -25,6 +25,7 @@ import {
   type AudioFormatInfo,
   type BackdropTrio,
   type PaletteColors,
+  type PlaybackNoticePayload,
   type PlaybackState,
   type QueueTimeline,
   type RepeatMode,
@@ -232,6 +233,17 @@ let pendingVolumeValue: number | null = null;
 let volumeThrottleTimer: number | null = null;
 let lastVolumeDispatchAt = 0;
 
+const PLAYBACK_NOTICE_AUTO_DISMISS_MS = 6000;
+let playbackNoticeTimer: number | null = null;
+let playbackNoticeSeq = 0;
+
+function clearPlaybackNoticeTimer(): void {
+  if (playbackNoticeTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(playbackNoticeTimer);
+    playbackNoticeTimer = null;
+  }
+}
+
 function flushVolumeIpc(value: number): void {
   lastVolumeDispatchAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   void setVolume(value).catch(() => {
@@ -296,6 +308,7 @@ interface PlayerStore {
   statsOpen: boolean;
   theme: ThemeMode;
   playbackError: string | null;
+  playbackNotice: (PlaybackNoticePayload & { id: number }) | null;
 
   /* Local Library State */
   recentTracks: Track[];
@@ -310,6 +323,8 @@ interface PlayerStore {
   applyAudioFormatChanged: (format: AudioFormatInfo | null) => void;
   applyPaletteChanged: (palette: PaletteColors | null) => void;
   applyQueueChanged: (queue: QueueTimeline) => void;
+  applyPlaybackNotice: (notice: PlaybackNoticePayload) => void;
+  clearPlaybackNotice: () => void;
   setScrubbing: (scrubbing: boolean, previewMs?: number) => void;
 
   /* UI & Navigation Actions */
@@ -426,6 +441,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   statsOpen: false,
   theme: readInitialTheme(),
   playbackError: null,
+  playbackNotice: null,
 
   recentTracks: readJson<Track[]>(RECENT_KEY, []),
   favoriteTracks: readJson<Track[]>(FAVORITES_KEY, []),
@@ -569,11 +585,15 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   },
 
   applyAudioFormatChanged: (format) => {
+    if (format?.isLossless) {
+      clearPlaybackNoticeTimer();
+    }
     set((state) => ({
       playback: {
         ...state.playback,
         audioFormat: format,
       },
+      playbackNotice: format?.isLossless ? null : state.playbackNotice,
     }));
   },
 
@@ -586,6 +606,25 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
   applyQueueChanged: (queue) => {
     set({ queue, isShuffled: Boolean(queue.shuffleEnabled) });
+  },
+
+  applyPlaybackNotice: (notice) => {
+    clearPlaybackNoticeTimer();
+    const id = ++playbackNoticeSeq;
+    set({ playbackNotice: { ...notice, id } });
+    if (typeof window !== 'undefined') {
+      playbackNoticeTimer = window.setTimeout(() => {
+        playbackNoticeTimer = null;
+        if (get().playbackNotice?.id === id) {
+          set({ playbackNotice: null });
+        }
+      }, PLAYBACK_NOTICE_AUTO_DISMISS_MS);
+    }
+  },
+
+  clearPlaybackNotice: () => {
+    clearPlaybackNoticeTimer();
+    set({ playbackNotice: null });
   },
 
   setScrubbing: (scrubbing, previewMs) => {

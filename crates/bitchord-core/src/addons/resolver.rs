@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{RANGE, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -297,6 +297,34 @@ pub fn verify_lossless_header(
     })
 }
 
+/// Temporary cooldown duration (2 minutes) applied to an add-on after a network/timeout failure
+/// so subsequent tracks fail over to YouTube Music immediately without waiting for another timeout.
+pub const ADDON_NETWORK_COOLDOWN_SECS: u64 = 120;
+
+/// Returns true if `err` is a transport-level `reqwest` network/timeout error (not HTTP 404 or empty result).
+pub fn is_network_or_timeout_error(err: &CoreError) -> bool {
+    matches!(
+        err,
+        CoreError::Network(req_err)
+            if req_err.is_timeout() || req_err.is_connect() || req_err.is_request()
+    )
+}
+
+/// Outcome of querying enabled external add-ons for a track, enabling callers such as `PlayerEngine`
+/// to distinguish between a resolved stream, skipped lookup, clean miss, and network/timeout failure.
+#[derive(Debug, Clone)]
+pub enum AddonLookupOutcome {
+    /// Resolved a playable add-on stream.
+    Resolved(ResolvedSource),
+    /// Lookup was skipped (mode is not `BeforePlay`, or no eligible enabled add-ons exist).
+    Skipped,
+    /// At least one enabled add-on was queried and returned no matching playable candidate.
+    AddonNoMatch,
+    /// At least one enabled add-on failed due to network/timeout (or was in temporary cooldown)
+    /// and no other add-on resolved a stream.
+    AddonNetworkFailed { message: String },
+}
+
 /// Final resolved audio source ready for playback.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -321,6 +349,7 @@ pub struct SourceResolver {
     innertube: InnerTubeClient,
     probe_http: reqwest::Client,
     clients: Arc<Mutex<HashMap<String, AddonClient>>>,
+    cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     match_config: MatchConfig,
 }
 
@@ -334,8 +363,46 @@ impl SourceResolver {
             innertube,
             probe_http,
             clients: Arc::new(Mutex::new(HashMap::new())),
+            cooldowns: Arc::new(Mutex::new(HashMap::new())),
             match_config: MatchConfig::default(),
         })
+    }
+
+    /// Returns true if the given add-on is currently in temporary network failure cooldown.
+    pub fn is_in_network_cooldown(&self, addon_id: &str) -> bool {
+        let mut guard = self
+            .cooldowns
+            .lock()
+            .expect("addon cooldowns lock poisoned");
+        let now = Instant::now();
+        if let Some(&until) = guard.get(addon_id) {
+            if until > now {
+                return true;
+            }
+            guard.remove(addon_id);
+        }
+        false
+    }
+
+    /// Marks an add-on as temporarily unreachable for `ADDON_NETWORK_COOLDOWN_SECS` (120s).
+    pub fn mark_network_cooldown(&self, addon_id: &str) {
+        let mut guard = self
+            .cooldowns
+            .lock()
+            .expect("addon cooldowns lock poisoned");
+        guard.insert(
+            addon_id.to_string(),
+            Instant::now() + Duration::from_secs(ADDON_NETWORK_COOLDOWN_SECS),
+        );
+    }
+
+    /// Clears any active network cooldown for an add-on (e.g. after a successful lookup).
+    pub fn clear_network_cooldown(&self, addon_id: &str) {
+        let mut guard = self
+            .cooldowns
+            .lock()
+            .expect("addon cooldowns lock poisoned");
+        guard.remove(addon_id);
     }
 
     fn get_or_create_client(&self, base_url: &str) -> CoreResult<AddonClient> {
@@ -346,6 +413,108 @@ impl SourceResolver {
         let client = AddonClient::new(base_url)?;
         guard.insert(base_url.to_string(), client.clone());
         Ok(client)
+    }
+
+    /// Resolves a track across enabled add-ons in priority order without falling back to YouTube Music,
+    /// returning a structured `AddonLookupOutcome` (`Resolved`, `Skipped`, `AddonNoMatch`, or `AddonNetworkFailed`).
+    pub async fn resolve_addons_with_status(
+        &self,
+        track: &Track,
+        output_supports_lossless: bool,
+        force_addon_lookup: bool,
+    ) -> CoreResult<AddonLookupOutcome> {
+        if !force_addon_lookup {
+            let mode = self.db.get_addon_resolution_mode().unwrap_or_default();
+            if mode != AddonResolutionMode::BeforePlay {
+                return Ok(AddonLookupOutcome::Skipped);
+            }
+        }
+
+        let enabled_addons = self.db.list_enabled_addons().unwrap_or_default();
+        if enabled_addons.is_empty() {
+            return Ok(AddonLookupOutcome::Skipped);
+        }
+
+        let mut last_error: Option<CoreError> = None;
+        let mut last_network_message: Option<String> = None;
+        let mut any_network_failure = false;
+        let mut any_clean_miss = false;
+        let mut any_eligible = false;
+
+        for addon in enabled_addons {
+            if addon.capabilities.check_valid_lossless && !output_supports_lossless {
+                tracing::debug!(
+                    addon_id = %addon.id,
+                    "Skipping checkValidLossless add-on because output device is not lossless"
+                );
+                continue;
+            }
+            any_eligible = true;
+
+            if !force_addon_lookup && self.is_in_network_cooldown(&addon.id) {
+                any_network_failure = true;
+                last_network_message = Some(format!(
+                    "Add-on '{}' skipped during {}s network cooldown",
+                    addon.name, ADDON_NETWORK_COOLDOWN_SECS
+                ));
+                tracing::debug!(
+                    addon_id = %addon.id,
+                    cooldown_secs = ADDON_NETWORK_COOLDOWN_SECS,
+                    "Skipping add-on currently in temporary network cooldown"
+                );
+                continue;
+            }
+
+            if force_addon_lookup {
+                self.clear_network_cooldown(&addon.id);
+            }
+
+            match self.try_addon(&addon, track).await {
+                Ok(Some(resolved)) => {
+                    self.clear_network_cooldown(&addon.id);
+                    return Ok(AddonLookupOutcome::Resolved(resolved));
+                }
+                Ok(None) => {
+                    any_clean_miss = true;
+                    tracing::debug!(addon_id = %addon.id, title = %track.title, "Add-on returned no matching candidate");
+                }
+                Err(err) => {
+                    if is_network_or_timeout_error(&err) {
+                        self.mark_network_cooldown(&addon.id);
+                        any_network_failure = true;
+                        last_network_message = Some(err.to_string());
+                    }
+                    tracing::warn!(addon_id = %addon.id, %err, "Add-on failed; continuing to next source");
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        if force_addon_lookup && !any_clean_miss {
+            if let Some(err) = last_error {
+                return Err(err);
+            }
+        }
+
+        if !any_eligible {
+            return Ok(AddonLookupOutcome::Skipped);
+        }
+
+        if any_network_failure && !any_clean_miss {
+            return Ok(AddonLookupOutcome::AddonNetworkFailed {
+                message: last_network_message
+                    .unwrap_or_else(|| "Add-on network request failed".to_string()),
+            });
+        }
+
+        if any_network_failure {
+            return Ok(AddonLookupOutcome::AddonNetworkFailed {
+                message: last_network_message
+                    .unwrap_or_else(|| "Add-on network request failed".to_string()),
+            });
+        }
+
+        Ok(AddonLookupOutcome::AddonNoMatch)
     }
 
     /// Resolves a track across enabled add-ons in priority order without falling back to YouTube Music.
@@ -359,46 +528,15 @@ impl SourceResolver {
         output_supports_lossless: bool,
         force_addon_lookup: bool,
     ) -> CoreResult<Option<ResolvedSource>> {
-        if !force_addon_lookup {
-            let mode = self.db.get_addon_resolution_mode().unwrap_or_default();
-            if mode != AddonResolutionMode::BeforePlay {
-                return Ok(None);
-            }
+        match self
+            .resolve_addons_with_status(track, output_supports_lossless, force_addon_lookup)
+            .await?
+        {
+            AddonLookupOutcome::Resolved(resolved) => Ok(Some(resolved)),
+            AddonLookupOutcome::Skipped
+            | AddonLookupOutcome::AddonNoMatch
+            | AddonLookupOutcome::AddonNetworkFailed { .. } => Ok(None),
         }
-
-        let enabled_addons = self.db.list_enabled_addons().unwrap_or_default();
-        let mut last_error: Option<CoreError> = None;
-        let mut any_clean_miss = false;
-
-        for addon in enabled_addons {
-            if addon.capabilities.check_valid_lossless && !output_supports_lossless {
-                tracing::debug!(
-                    addon_id = %addon.id,
-                    "Skipping checkValidLossless add-on because output device is not lossless"
-                );
-                continue;
-            }
-
-            match self.try_addon(&addon, track).await {
-                Ok(Some(resolved)) => return Ok(Some(resolved)),
-                Ok(None) => {
-                    any_clean_miss = true;
-                    tracing::debug!(addon_id = %addon.id, title = %track.title, "Add-on returned no matching candidate");
-                }
-                Err(err) => {
-                    tracing::warn!(addon_id = %addon.id, %err, "Add-on failed; continuing to next source");
-                    last_error = Some(err);
-                }
-            }
-        }
-
-        if force_addon_lookup && !any_clean_miss {
-            if let Some(err) = last_error {
-                return Err(err);
-            }
-        }
-
-        Ok(None)
     }
 
     /// Resolves a track directly via YouTube Music InnerTube without querying external add-ons.
@@ -441,12 +579,21 @@ impl SourceResolver {
         let mut extra_params = Vec::new();
         if let Some(q) = addon.picked_quality.as_deref() {
             extra_params.push(("quality".to_string(), q.to_string()));
-        } else if let Ok(manifest) = client.identify().await {
-            extra_params = manifest.settings_for_tier(
-                AddonQualityTier::Lossless,
-                addon.picked_quality.as_deref(),
-                false,
-            );
+        } else {
+            match client.identify().await {
+                Ok(manifest) => {
+                    extra_params = manifest.settings_for_tier(
+                        AddonQualityTier::Lossless,
+                        addon.picked_quality.as_deref(),
+                        false,
+                    );
+                }
+                Err(err) if is_network_or_timeout_error(&err) => {
+                    self.mark_network_cooldown(&addon.id);
+                    return Err(err);
+                }
+                Err(_) => {}
+            }
         }
 
         let mut best_match: Option<(AddonTrack, i32)> = None;
@@ -469,8 +616,19 @@ impl SourceResolver {
                     c
                 }
                 Err(err) => {
-                    tracing::warn!(addon_id = %addon.id, query = %q, %err, "Add-on search query failed");
+                    let is_net = is_network_or_timeout_error(&err);
+                    tracing::warn!(
+                        addon_id = %addon.id,
+                        query = %q,
+                        is_network_error = is_net,
+                        %err,
+                        "Add-on search query failed"
+                    );
                     last_search_err = Some(err);
+                    if is_net {
+                        self.mark_network_cooldown(&addon.id);
+                        break;
+                    }
                     continue;
                 }
             };
@@ -647,5 +805,64 @@ mod tests {
 
         s.manifest = Some("application/dash+xml".to_string());
         assert_eq!(s.transport(), StreamTransport::Dash);
+    }
+
+    #[tokio::test]
+    async fn test_addon_network_cooldown_short_circuits_lookup() {
+        use crate::models::{AddonCapabilityFlags, QueueTier};
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let addon = AddonConfig {
+            id: "com.test.flaky".to_string(),
+            name: "Flaky Lossless".to_string(),
+            base_url: "http://127.0.0.1:9".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            enabled: true,
+            priority: 0,
+            capabilities: AddonCapabilityFlags::default(),
+            quality_options_json: "[]".to_string(),
+            picked_quality: Some("LOSSLESS".to_string()),
+        };
+        db.upsert_addon(&addon).unwrap();
+        db.set_addon_resolution_mode(AddonResolutionMode::BeforePlay)
+            .unwrap();
+
+        let innertube = InnerTubeClient::new().unwrap();
+        let resolver = SourceResolver::new(Arc::clone(&db), innertube).unwrap();
+
+        assert!(!resolver.is_in_network_cooldown(&addon.id));
+        resolver.mark_network_cooldown(&addon.id);
+        assert!(resolver.is_in_network_cooldown(&addon.id));
+
+        let track = Track {
+            video_id: "vid123".to_string(),
+            title: "Test Track".to_string(),
+            artist: "Test Artist".to_string(),
+            artists: Vec::new(),
+            album_id: None,
+            album_name: None,
+            duration_ms: Some(180_000),
+            thumbnail_url: None,
+            is_video: false,
+            is_explicit: None,
+            queue_tier: QueueTier::Context,
+            queue_entry_id: None,
+            playback_source: None,
+        };
+
+        let started = Instant::now();
+        let outcome = resolver
+            .resolve_addons_with_status(&track, true, false)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            outcome,
+            AddonLookupOutcome::AddonNetworkFailed { .. }
+        ));
+
+        resolver.clear_network_cooldown(&addon.id);
+        assert!(!resolver.is_in_network_cooldown(&addon.id));
     }
 }

@@ -802,82 +802,54 @@ impl InnerTubeClient {
 
     /// Resolves the official Audio Track Video (ATV) counterpart for a music video track
     /// when `prefer_music_only` is enabled. Returns `Ok(None)` if no confident song match exists.
+    ///
+    /// Performs a two-pass search:
+    /// 1. Full title (preserving `(feat. ...)` / `[feat. ...]`) + artist.
+    /// 2. If pass 1 finds no matching ATV candidate and the title contains a `(feat. ...)` /
+    ///    `[feat. ...]` / trailing `feat. ...` suffix, retries with the stripped core title
+    ///    while still validating the primary artist.
     pub async fn resolve_official_audio_track(&self, video_track: &Track) -> CoreResult<Option<Track>> {
         if !video_track.is_video {
             return Ok(None);
         }
-        let clean_title = crate::lyrics::parsers::clean_track_title(&video_track.title);
+        let full_title = strip_video_tags_keeping_feat(&video_track.title);
         let clean_artist = crate::lyrics::parsers::clean_artist_name(&video_track.artist);
-        let query = if clean_artist.is_empty() {
-            clean_title.clone()
+        let primary_artist = primary_artist_name(&clean_artist);
+
+        let full_query = if clean_artist.is_empty() {
+            full_title.clone()
         } else {
-            format!("{clean_title} {clean_artist}")
+            format!("{full_title} {clean_artist}")
         };
-        if query.trim().is_empty() {
+        if full_query.trim().is_empty() {
             return Ok(None);
         }
 
-        let mut candidates = self.search(&query, SearchFilter::Songs).await?;
-        candidates.sort_by_key(|c| u8::from(c.album_id.is_none() && c.album_name.is_none()));
-        let target_title_tokens: Vec<String> = clean_title
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        let target_artist_tokens: Vec<String> = clean_artist
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| s.len() >= 2)
-            .map(ToString::to_string)
-            .collect();
+        let candidates = self.search(&full_query, SearchFilter::Songs).await?;
+        if let Some(matched) =
+            select_best_atv_candidate(video_track, candidates, &full_title, &primary_artist)
+        {
+            return Ok(Some(matched));
+        }
 
-        for mut cand in candidates {
-            if cand.is_video || cand.video_id == video_track.video_id {
-                continue;
+        // Second pass: strip `(feat. ...)` / `[feat. ...]` / trailing `feat. ...` suffix
+        // to find the studio ATV release while still validating the primary artist.
+        let core_title = strip_feat_suffix(&full_title);
+        if !core_title.is_empty() && !core_title.eq_ignore_ascii_case(&full_title) {
+            let core_query = if primary_artist.is_empty() {
+                core_title.clone()
+            } else {
+                format!("{core_title} {primary_artist}")
+            };
+            let fallback_candidates = self.search(&core_query, SearchFilter::Songs).await?;
+            if let Some(matched) = select_best_atv_candidate(
+                video_track,
+                fallback_candidates,
+                &core_title,
+                &primary_artist,
+            ) {
+                return Ok(Some(matched));
             }
-            let cand_title_tokens: Vec<String> =
-                crate::lyrics::parsers::clean_track_title(&cand.title)
-                    .to_lowercase()
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect();
-
-            if !target_title_tokens.is_empty() && !cand_title_tokens.is_empty() {
-                let overlap = target_title_tokens
-                    .iter()
-                    .filter(|t| cand_title_tokens.contains(t))
-                    .count();
-                let min_len = target_title_tokens.len().min(cand_title_tokens.len());
-                if overlap == 0 || (min_len >= 2 && overlap * 2 < min_len) {
-                    continue;
-                }
-            }
-
-            if !target_artist_tokens.is_empty() {
-                let cand_artist_lower =
-                    crate::lyrics::parsers::clean_artist_name(&cand.artist).to_lowercase();
-                if !target_artist_tokens
-                    .iter()
-                    .any(|tok| cand_artist_lower.contains(tok))
-                {
-                    continue;
-                }
-            }
-
-            if let (Some(v_dur), Some(c_dur)) = (video_track.duration_ms, cand.duration_ms) {
-                // Music videos may include intros/outros, so allow a wider 60s tolerance.
-                if v_dur.abs_diff(c_dur) > 60_000 {
-                    continue;
-                }
-            }
-
-            cand.is_video = false;
-            cand.queue_tier = video_track.queue_tier;
-            cand.queue_entry_id = video_track.queue_entry_id.clone();
-            cand.playback_source = video_track.playback_source.clone();
-            return Ok(Some(cand));
         }
 
         Ok(None)
@@ -996,6 +968,177 @@ impl InnerTubeClient {
     }
 }
 
+/// Strips video-packaging tags (`[Official Music Video]`, `(Official Audio)`, `(HD)`, etc.)
+/// while keeping `(feat. ...)` / `[feat. ...]` suffixes intact for the first ATV lookup pass.
+fn strip_video_tags_keeping_feat(title: &str) -> String {
+    let mut s = title.trim().to_string();
+    let video_strip_markers = [
+        "official video",
+        "official music video",
+        "official audio",
+        "official lyric video",
+        "lyric video",
+        "lyrics",
+        "music video",
+        "visualizer",
+        "audio",
+        "hd",
+        "4k",
+        "hq",
+        "explicit",
+        "clean",
+    ];
+    let keep_markers = [
+        "remix",
+        "live",
+        "acoustic",
+        "instrumental",
+        "unplugged",
+        "sped up",
+        "slowed",
+        "demo",
+        "cover",
+        "feat.",
+        "feat ",
+        "ft.",
+        "ft ",
+        "featuring",
+    ];
+
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(start) = rest.find(open) {
+            out.push_str(&rest[..start]);
+            let after_open = &rest[start + 1..];
+            if let Some(end) = after_open.find(close) {
+                let inner = &after_open[..end];
+                let lower = inner.to_ascii_lowercase();
+                let should_keep = keep_markers.iter().any(|m| lower.contains(m));
+                let should_strip =
+                    !should_keep && video_strip_markers.iter().any(|m| lower.contains(m));
+                if !should_strip {
+                    out.push(open);
+                    out.push_str(inner);
+                    out.push(close);
+                }
+                rest = &after_open[end + 1..];
+            } else {
+                out.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
+        }
+        out.push_str(rest);
+        s = out;
+    }
+
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Strips `(feat. ...)`, `[feat. ...]`, `(ft. ...)`, `[ft. ...]`, `(featuring ...)`,
+/// and unbracketed trailing `feat. ...` / `ft. ...` / `featuring ...` suffixes from a track title.
+fn strip_feat_suffix(title: &str) -> String {
+    let mut s = crate::lyrics::parsers::clean_track_title(title);
+    let lower = s.to_ascii_lowercase();
+    for marker in [" feat. ", " feat ", " ft. ", " ft ", " featuring "] {
+        if let Some(idx) = lower.find(marker) {
+            s = s[..idx].trim().to_string();
+            break;
+        }
+    }
+    s.trim_end_matches(['-', '–', '—', '|', ' '])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Extracts the primary artist name for ATV candidate validation.
+fn primary_artist_name(clean_artist: &str) -> String {
+    let parts = crate::addons::matcher::split_artists(clean_artist);
+    parts
+        .into_iter()
+        .next()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| clean_artist.trim().to_string())
+}
+
+/// Picks the best studio ATV candidate matching `target_title` and `primary_artist`.
+fn select_best_atv_candidate(
+    video_track: &Track,
+    mut candidates: Vec<Track>,
+    target_title: &str,
+    primary_artist: &str,
+) -> Option<Track> {
+    candidates.sort_by_key(|c| u8::from(c.album_id.is_none() && c.album_name.is_none()));
+    let target_title_tokens: Vec<String> = target_title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let target_artist_tokens: Vec<String> = primary_artist
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| s.len() >= 2)
+        .map(ToString::to_string)
+        .collect();
+
+    for mut cand in candidates {
+        if cand.is_video || cand.video_id == video_track.video_id {
+            continue;
+        }
+        let cand_title_tokens: Vec<String> =
+            crate::lyrics::parsers::clean_track_title(&cand.title)
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+
+        if !target_title_tokens.is_empty() && !cand_title_tokens.is_empty() {
+            let overlap = target_title_tokens
+                .iter()
+                .filter(|t| cand_title_tokens.contains(t))
+                .count();
+            let min_len = target_title_tokens.len().min(cand_title_tokens.len());
+            if overlap == 0 || (min_len >= 2 && overlap * 2 < min_len) {
+                continue;
+            }
+        }
+
+        if !target_artist_tokens.is_empty() {
+            let mut cand_artist_lower =
+                crate::lyrics::parsers::clean_artist_name(&cand.artist).to_lowercase();
+            for a in &cand.artists {
+                cand_artist_lower.push(' ');
+                cand_artist_lower.push_str(&a.name.to_lowercase());
+            }
+            if !target_artist_tokens
+                .iter()
+                .any(|tok| cand_artist_lower.contains(tok))
+            {
+                continue;
+            }
+        }
+
+        if let (Some(v_dur), Some(c_dur)) = (video_track.duration_ms, cand.duration_ms) {
+            // Music videos may include intros/outros, so allow a wider 60s tolerance.
+            if v_dur.abs_diff(c_dur) > 60_000 {
+                continue;
+            }
+        }
+
+        cand.is_video = false;
+        cand.queue_tier = video_track.queue_tier;
+        cand.queue_entry_id = video_track.queue_entry_id.clone();
+        cand.playback_source = video_track.playback_source.clone();
+        return Some(cand);
+    }
+
+    None
+}
+
 /// Recursively locates the first non-empty string value for `target_key` in a JSON tree.
 fn find_json_string_field(val: &Value, target_key: &str) -> Option<String> {
     match val {
@@ -1069,5 +1212,87 @@ mod tests {
         );
         assert_eq!(SearchFilter::Library.params(), Some("agIYBA=="));
         assert!(SearchFilter::Library.requires_auth());
+    }
+
+    #[test]
+    fn test_atv_feat_suffix_stripping_and_candidate_selection() {
+        use crate::models::QueueTier;
+
+        let raw_title = "Jalaraning Tresna (feat. Yesa Oktavia) [Official Music Video]";
+        let full = strip_video_tags_keeping_feat(raw_title);
+        assert_eq!(full, "Jalaraning Tresna (feat. Yesa Oktavia)");
+
+        let core = strip_feat_suffix(&full);
+        assert_eq!(core, "Jalaraning Tresna");
+        assert_eq!(
+            strip_feat_suffix("Jalaraning Tresna [feat. Yesa Oktavia]"),
+            "Jalaraning Tresna"
+        );
+        assert_eq!(
+            strip_feat_suffix("Jalaraning Tresna feat. Yesa Oktavia"),
+            "Jalaraning Tresna"
+        );
+
+        let video_track = Track {
+            video_id: "mv_123".to_string(),
+            title: raw_title.to_string(),
+            artist: "Ndarboy Genk, Yesa Oktavia".to_string(),
+            artists: Vec::new(),
+            album_id: None,
+            album_name: None,
+            duration_ms: Some(255_000),
+            thumbnail_url: None,
+            is_video: true,
+            is_explicit: None,
+            queue_tier: QueueTier::Context,
+            queue_entry_id: Some("entry-1".to_string()),
+            playback_source: Some("Home".to_string()),
+        };
+
+        let wrong_artist_cand = Track {
+            video_id: "atv_wrong".to_string(),
+            title: "Jalaraning Tresna".to_string(),
+            artist: "Random Cover Band".to_string(),
+            artists: Vec::new(),
+            album_id: Some("MPREb_1".to_string()),
+            album_name: Some("Covers".to_string()),
+            duration_ms: Some(240_000),
+            thumbnail_url: None,
+            is_video: false,
+            is_explicit: None,
+            queue_tier: QueueTier::Context,
+            queue_entry_id: None,
+            playback_source: None,
+        };
+        let studio_atv_cand = Track {
+            video_id: "atv_studio".to_string(),
+            title: "Jalaraning Tresna".to_string(),
+            artist: "Ndarboy Genk".to_string(),
+            artists: Vec::new(),
+            album_id: Some("MPREb_2".to_string()),
+            album_name: Some("Jalaraning Tresna".to_string()),
+            duration_ms: Some(242_000),
+            thumbnail_url: None,
+            is_video: false,
+            is_explicit: None,
+            queue_tier: QueueTier::Context,
+            queue_entry_id: None,
+            playback_source: None,
+        };
+
+        let primary = primary_artist_name(&crate::lyrics::parsers::clean_artist_name(
+            &video_track.artist,
+        ));
+        let picked = select_best_atv_candidate(
+            &video_track,
+            vec![wrong_artist_cand, studio_atv_cand],
+            &core,
+            &primary,
+        )
+        .expect("should match studio ATV by core title + primary artist");
+        assert_eq!(picked.video_id, "atv_studio");
+        assert!(!picked.is_video);
+        assert_eq!(picked.queue_entry_id.as_deref(), Some("entry-1"));
+        assert_eq!(picked.playback_source.as_deref(), Some("Home"));
     }
 }

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AudioWaveform,
   Disc3,
   Heart,
   Loader2,
   Maximize2,
+  X,
 } from 'lucide-react';
 import { ClickableArtists } from '@/components/CatalogShelfView';
 import { LogoMark } from '@/components/icons/LogoMark';
@@ -54,6 +56,8 @@ export function PlayerBar() {
   const toggleSidePanel = usePlayerStore((s) => s.toggleSidePanel);
   const setNowPlayingOpen = usePlayerStore((s) => s.setNowPlayingOpen);
   const setStatsOpen = usePlayerStore((s) => s.setStatsOpen);
+  const playbackNotice = usePlayerStore((s) => s.playbackNotice);
+  const clearPlaybackNotice = usePlayerStore((s) => s.clearPlaybackNotice);
   const favoriteTracks = usePlayerStore((s) => s.favoriteTracks);
   const prevPulse = usePlayerStore((s) => s.prevPulse);
   const nextPulse = usePlayerStore((s) => s.nextPulse);
@@ -202,6 +206,41 @@ export function PlayerBar() {
       className="@container pointer-events-none absolute right-0 bottom-[var(--player-bottom-offset)] left-[var(--web-navigation-width)] z-30 flex justify-center px-5 duration-[var(--duration-panel)] ease-[var(--ease-out-panel)] min-[1280px]:transition-transform min-[1280px]:will-change-transform min-[1280px]:data-[panel-open=true]:-translate-x-[calc(var(--side-panel-width)/2)] max-[1279px]:transition-[padding-inline-end] max-[1279px]:data-[panel-open=true]:pe-[calc(var(--side-panel-width)+20px)]"
     >
       <div className="relative h-[var(--player-pill-height)] w-fit min-w-[min(520px,100%)] max-w-[min(668px,100%)] rounded-full">
+        {playbackNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            className="liquid-glass pointer-events-auto absolute bottom-[calc(100%+10px)] left-1/2 z-10 flex w-max max-w-[min(640px,calc(100vw-32px))] -translate-x-1/2 items-center gap-2.5 rounded-full border border-white/10 px-3.5 py-2 text-[12px] text-[var(--systemPrimary)] shadow-[0_10px_30px_rgba(0,0,0,0.32)]"
+          >
+            <AudioWaveform
+              className="h-3.5 w-3.5 shrink-0 text-[var(--keyColor)]"
+              aria-hidden="true"
+            />
+            <span className="truncate text-[var(--systemPrimary)]">
+              {t('playerAddonFallbackNotice')}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                clearPlaybackNotice();
+                setStatsOpen(true);
+              }}
+              className="shrink-0 rounded-full bg-[var(--keyColor)]/18 px-2.5 py-1 text-[11px] font-semibold text-[var(--keyColor)] ring-1 ring-[var(--keyColor)]/35 transition-colors hover:bg-[var(--keyColor)]/28"
+            >
+              {t('playerSwitchAudioQuality')}
+            </button>
+            <button
+              type="button"
+              onClick={clearPlaybackNotice}
+              aria-label={t('commonClose')}
+              className="shrink-0 rounded-full p-1 text-[var(--systemSecondary)] transition-colors hover:bg-white/10 hover:text-[var(--systemPrimary)]"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
         <div
           role="region"
           aria-label="Player"

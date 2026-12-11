@@ -17,7 +17,10 @@ use crate::models::{
 use crate::storage::Database;
 
 pub use matcher::{build_queries, parse_title, split_artists, MatchConfig, MatchEvaluation, ParsedTitle, TrackMatcher};
-pub use resolver::{verify_lossless_header, ResolvedSource, SourceResolver, StreamTransport};
+pub use resolver::{
+    is_network_or_timeout_error, verify_lossless_header, AddonLookupOutcome, ResolvedSource,
+    SourceResolver, StreamTransport, ADDON_NETWORK_COOLDOWN_SECS,
+};
 
 /// Strict HTTP timeout for remote add-on calls (5-8 seconds per rule).
 pub const ADDON_TIMEOUT_SECS: u64 = 7;

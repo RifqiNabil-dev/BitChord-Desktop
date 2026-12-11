@@ -15,7 +15,7 @@ pub mod palette;
 pub mod spotify;
 pub mod storage;
 
-pub use engine::{EngineEvent, PlayerEngine};
+pub use engine::{AddonFallbackReason, EngineEvent, PlaybackNotice, PlayerEngine};
 pub use error::{CoreError, CoreResult};
 
 /// Crate version exposed for CLI/UI diagnostics.

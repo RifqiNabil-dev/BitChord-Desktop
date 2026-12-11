@@ -1808,3 +1808,15 @@ pub struct LocalPlaylist {
     pub created_at: i64,
     pub updated_at: i64,
 }
+
+/// Persisted last playback session stored in SQLite `app_settings` so the app can
+/// restore the last active track (including `is_video`) and position across restarts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedPlaybackSession {
+    pub track: Track,
+    pub position_ms: u64,
+    #[serde(default)]
+    pub is_video: bool,
+    pub updated_at: i64,
+}

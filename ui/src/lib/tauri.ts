@@ -1600,6 +1600,23 @@ export async function listenSpotifySyncProgress(
   return listen<SpotifySyncProgress>('spotify://sync-progress', (e) => handler(e.payload));
 }
 
+export type AddonFallbackReason = 'addonNetworkFailed' | 'addonNoMatch';
+
+export interface PlaybackNoticePayload {
+  kind: string;
+  reason: AddonFallbackReason;
+  trackVideoId: string;
+  trackTitle: string;
+  detail: string | null;
+}
+
+export async function listenPlaybackNotice(
+  handler: (notice: PlaybackNoticePayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<PlaybackNoticePayload>('player://playback-notice', (e) => handler(e.payload));
+}
+
 export async function listenDiscordRpcStatusChanged(
   handler: (status: DiscordRpcStatus) => void,
 ): Promise<UnlistenFn> {
