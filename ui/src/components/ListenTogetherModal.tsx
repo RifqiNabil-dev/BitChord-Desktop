@@ -161,7 +161,7 @@ export function ListenTogetherPanel() {
             <input
               value={relayDraft ?? relay?.customUrl ?? ''}
               onChange={(e) => setRelayDraft(e.target.value)}
-              placeholder="wss://listen.example.com/ws"
+              placeholder="wss://example.com/ws"
               spellCheck={false}
               className="mt-1 h-9 w-full rounded-[10px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] px-3 text-[12.5px] font-normal text-[var(--systemPrimary)] outline-none placeholder:text-[var(--systemTertiary)] focus:border-[var(--keyColor)]"
             />
