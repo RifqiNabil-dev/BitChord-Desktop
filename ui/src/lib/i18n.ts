@@ -496,6 +496,9 @@ const DICTIONARY = {
       'Ekspor atau pulihkan riwayat pemutaran, playlist lokal, add-on terpasang, dan pengaturan aplikasi dalam satu file JSON.',
     backupExportBtn: 'Ekspor data (JSON)',
     backupImportBtn: 'Impor data (JSON)',
+    backupIncludeAddonsLabel: 'Sertakan URL add-on terpasang dalam cadangan',
+    backupAddonsPrivacyNote:
+      'Catatan privasi: URL add-on dapat memuat token akses privat pada path-nya. Biarkan tidak dicentang sebelum membagikan file cadangan.',
     backupExportedNotice: 'Cadangan berhasil diekspor sebagai {file}.',
     backupImportedNotice:
       'Berhasil memulihkan {history} riwayat, {playlists} playlist, {addons} add-on, dan {settings} pengaturan.',
@@ -997,6 +1000,9 @@ const DICTIONARY = {
       'Export or restore your playback history, local playlists, installed add-ons, and app settings in a single JSON file.',
     backupExportBtn: 'Export data (JSON)',
     backupImportBtn: 'Import data (JSON)',
+    backupIncludeAddonsLabel: 'Include installed add-on URLs in backup',
+    backupAddonsPrivacyNote:
+      'Privacy note: Add-on URLs may contain private access tokens in their path. Leave this unchecked before sharing your backup file.',
     backupExportedNotice: 'Backup exported as {file}.',
     backupImportedNotice:
       'Restored {history} history entries, {playlists} playlists, {addons} add-ons, and {settings} settings.',

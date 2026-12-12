@@ -1323,7 +1323,7 @@ export async function getReplayStats(year?: number | null): Promise<ReplayStats>
   return invoke<ReplayStats>('get_replay_stats', { year: year ?? null });
 }
 
-export async function exportBackupData(): Promise<string> {
+export async function exportBackupData(includeAddons = false): Promise<string> {
   if (!isTauriRuntime()) {
     return JSON.stringify(
       {
@@ -1340,7 +1340,7 @@ export async function exportBackupData(): Promise<string> {
       2,
     );
   }
-  return invoke<string>('export_backup_data');
+  return invoke<string>('export_backup_data', { includeAddons });
 }
 
 export async function importBackupData(jsonStr: string): Promise<BackupImportSummary> {

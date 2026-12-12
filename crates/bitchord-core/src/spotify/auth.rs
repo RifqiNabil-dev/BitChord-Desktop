@@ -29,7 +29,7 @@ const SPOTIFY_TOTP_CIPHER: &[u8] = &[
 ];
 
 /// Parsed response returned by Spotify's web player token endpoint (`/api/token` or `/get_access_token`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotifyTokenResponse {
     pub access_token: String,
@@ -41,25 +41,69 @@ pub struct SpotifyTokenResponse {
     pub is_anonymous: bool,
 }
 
+impl std::fmt::Debug for SpotifyTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpotifyTokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "access_token_expiration_timestamp_ms",
+                &self.access_token_expiration_timestamp_ms,
+            )
+            .field("client_id", &self.client_id)
+            .field("is_anonymous", &self.is_anonymous)
+            .finish()
+    }
+}
+
 /// Active bearer + optional client-token pair for authenticated Spotify API calls.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SpotifyAuthTokens {
     pub access_token: String,
     pub client_token: Option<String>,
     pub client_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for SpotifyAuthTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_client_token: Option<&str> = self.client_token.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("SpotifyAuthTokens")
+            .field("access_token", &"[REDACTED]")
+            .field("client_token", &redacted_client_token)
+            .field("client_id", &self.client_id)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 struct CachedAccessToken {
     access_token: String,
     expires_at_ms: i64,
     client_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for CachedAccessToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedAccessToken")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("client_id", &self.client_id)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 struct CachedClientToken {
     token: String,
     expires_at_ms: i64,
+}
+
+impl std::fmt::Debug for CachedClientToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedClientToken")
+            .field("token", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -763,5 +807,45 @@ mod tests {
             code,
             generate_spotify_totp(1_700_000_025, SPOTIFY_TOTP_CIPHER)
         );
+    }
+
+    #[test]
+    fn test_spotify_token_structs_redact_secrets_in_debug() {
+        let resp = SpotifyTokenResponse {
+            access_token: "secret-access-token-abc".to_string(),
+            access_token_expiration_timestamp_ms: 1_700_000_000_000,
+            client_id: Some("cid-123".to_string()),
+            is_anonymous: false,
+        };
+        let resp_dbg = format!("{resp:?}");
+        assert!(resp_dbg.contains("[REDACTED]"));
+        assert!(!resp_dbg.contains("secret-access-token-abc"));
+
+        let tokens = SpotifyAuthTokens {
+            access_token: "secret-bearer-token-xyz".to_string(),
+            client_token: Some("secret-client-token-999".to_string()),
+            client_id: Some("cid-123".to_string()),
+        };
+        let tokens_dbg = format!("{tokens:?}");
+        assert!(tokens_dbg.contains("[REDACTED]"));
+        assert!(!tokens_dbg.contains("secret-bearer-token-xyz"));
+        assert!(!tokens_dbg.contains("secret-client-token-999"));
+
+        let cached_access = CachedAccessToken {
+            access_token: "cached-access-secret".to_string(),
+            expires_at_ms: 1_700_000_000_000,
+            client_id: None,
+        };
+        let ca_dbg = format!("{cached_access:?}");
+        assert!(ca_dbg.contains("[REDACTED]"));
+        assert!(!ca_dbg.contains("cached-access-secret"));
+
+        let cached_client = CachedClientToken {
+            token: "cached-client-secret".to_string(),
+            expires_at_ms: 1_700_000_000_000,
+        };
+        let cc_dbg = format!("{cached_client:?}");
+        assert!(cc_dbg.contains("[REDACTED]"));
+        assert!(!cc_dbg.contains("cached-client-secret"));
     }
 }

@@ -2154,9 +2154,7 @@ impl PlayerEngine {
 
     /// Extracts dominant colors and `BackdropTrio` from an artwork URL and broadcasts `PaletteChanged`.
     pub async fn extract_palette_for_url(&self, artwork_url: &str) -> CoreResult<PaletteColors> {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(8))
-            .build()?;
+        let http = crate::palette::build_palette_http_client()?;
         let palette = extract_palette_from_url(&http, artwork_url).await?;
         let _ = self
             .events
@@ -2910,10 +2908,15 @@ impl PlayerEngine {
 
     /// Exports local playback history, playlists, add-ons, and settings as a JSON backup string.
     pub fn export_backup_json(&self) -> CoreResult<String> {
+        self.export_backup_json_with_options(true)
+    }
+
+    /// Exports local playback history, playlists, settings, and optionally add-ons as a JSON backup string.
+    pub fn export_backup_json_with_options(&self, include_addons: bool) -> CoreResult<String> {
         if let Ok(mut tracker) = self.history_tracker.lock() {
             tracker.checkpoint_if_threshold_reached(&self.db, true);
         }
-        self.db.export_backup_json()
+        self.db.export_backup_json_with_options(include_addons)
     }
 
     /// Atomically restores local playback history, playlists, add-ons, and settings from JSON.

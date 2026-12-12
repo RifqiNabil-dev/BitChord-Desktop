@@ -2,13 +2,14 @@ pub mod metadata;
 pub mod webdav;
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::Utc;
 use sha1::{Digest, Sha1};
-use url::Url;
+use url::{Host, Url};
 
 use crate::audio::AudioSourceSpec;
 use crate::error::{CoreError, CoreResult};
@@ -112,7 +113,48 @@ pub fn normalize_local_or_smb_path(raw: &str) -> CoreResult<(LocalSourceKind, St
     Ok((LocalSourceKind::Local, final_path))
 }
 
+fn is_local_or_lan_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private() || ip.is_link_local()
+}
+
+fn is_local_or_lan_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_local_or_lan_ipv4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_loopback()
+        || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique-local (ULA)
+        || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+}
+
+fn is_local_or_lan_webdav_host(url: &Url) -> bool {
+    let Some(host) = url.host() else {
+        return false;
+    };
+    match host {
+        Host::Domain(domain) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized == "localhost"
+                || normalized.ends_with(".localhost")
+                || (normalized.len() > 6 && normalized.ends_with(".local"))
+            {
+                return true;
+            }
+            if let Ok(ip) = normalized.parse::<IpAddr>() {
+                return match ip {
+                    IpAddr::V4(v4) => is_local_or_lan_ipv4(v4),
+                    IpAddr::V6(v6) => is_local_or_lan_ipv6(v6),
+                };
+            }
+            false
+        }
+        Host::Ipv4(v4) => is_local_or_lan_ipv4(v4),
+        Host::Ipv6(v6) => is_local_or_lan_ipv6(v6),
+    }
+}
+
 /// Normalizes and validates a WebDAV `http://` or `https://` URL.
+/// Rejects plaintext `http://` for public hosts so HTTP Basic Auth credentials are never sent unencrypted over the internet.
 pub fn normalize_webdav_url(raw: &str) -> CoreResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -122,8 +164,22 @@ pub fn normalize_webdav_url(raw: &str) -> CoreResult<String> {
     }
     let parsed = Url::parse(trimmed)
         .map_err(|e| CoreError::InvalidInput(format!("Invalid WebDAV URL: {e}")))?;
+    if parsed.host().is_none() {
+        return Err(CoreError::InvalidInput(
+            "WebDAV URL must contain a valid host".to_string(),
+        ));
+    }
     match parsed.scheme() {
-        "http" | "https" => Ok(parsed.to_string().trim_end_matches('/').to_string()),
+        "https" => Ok(parsed.to_string().trim_end_matches('/').to_string()),
+        "http" => {
+            if is_local_or_lan_webdav_host(&parsed) {
+                Ok(parsed.to_string().trim_end_matches('/').to_string())
+            } else {
+                Err(CoreError::InvalidInput(
+                    "Plaintext http:// WebDAV is only permitted for local/LAN hosts; use https:// for public hosts".to_string(),
+                ))
+            }
+        }
         other => Err(CoreError::InvalidInput(format!(
             "Unsupported WebDAV scheme '{other}'; expected http:// or https://"
         ))),
@@ -573,6 +629,37 @@ mod tests {
         let dav = normalize_webdav_url("https://cloud.example.com/remote.php/dav/files/user/Music/").unwrap();
         assert_eq!(dav, "https://cloud.example.com/remote.php/dav/files/user/Music");
         assert!(normalize_webdav_url("ftp://cloud.example.com/music").is_err());
+
+        // Plaintext http:// must be rejected for public hosts
+        for public_http in [
+            "http://cloud.example.com/dav/music",
+            "http://8.8.8.8/dav",
+            "http://[2606:4700:4700::1111]/dav",
+        ] {
+            assert!(
+                normalize_webdav_url(public_http).is_err(),
+                "expected public plaintext http:// WebDAV to be rejected: {public_http}"
+            );
+        }
+
+        // Plaintext http:// is allowed for localhost, *.local, loopback, RFC1918/link-local IPv4, and ULA/link-local IPv6
+        for lan_http in [
+            "http://localhost:8080/dav/",
+            "http://nas.local/webdav/Music",
+            "http://127.0.0.1:8080/dav",
+            "http://10.0.0.5/dav",
+            "http://172.16.0.10/dav",
+            "http://192.168.1.50/dav",
+            "http://169.254.1.10/dav",
+            "http://[::1]:8080/dav",
+            "http://[fd12:3456::1]/dav",
+            "http://[fe80::1]/dav",
+        ] {
+            assert!(
+                normalize_webdav_url(lan_http).is_ok(),
+                "expected local/LAN http:// WebDAV to be allowed: {lan_http}"
+            );
+        }
     }
 
     #[test]

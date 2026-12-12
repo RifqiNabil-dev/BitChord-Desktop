@@ -152,10 +152,69 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         || (seg0 & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
 }
 
-fn is_forbidden_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_forbidden_ipv4(v4),
         IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+    }
+}
+
+/// Resolves `host` via `tokio::net::lookup_host` and rejects localhost or any non-public IP.
+pub(crate) async fn resolve_public_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, std::io::Error> {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "localhost" || normalized.ends_with(".localhost") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Blocked SSRF DNS target: host '{host}' is not a public host"),
+        ));
+    }
+
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Blocked SSRF DNS target: IP address '{ip}' is not publicly routable"),
+            ));
+        }
+        return Ok(vec![std::net::SocketAddr::new(ip, 0)]);
+    }
+
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((normalized.as_str(), 0)).await?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("DNS resolution returned no addresses for '{host}'"),
+        ));
+    }
+    for addr in &addrs {
+        if is_forbidden_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Blocked SSRF DNS target: host '{host}' resolved to forbidden IP {}",
+                    addr.ip()
+                ),
+            ));
+        }
+    }
+    Ok(addrs)
+}
+
+/// Custom `reqwest` DNS resolver that validates every resolved IP against [`is_forbidden_ip`]
+/// at connection time, closing TOCTOU DNS-rebinding windows.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PublicOnlyDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = resolve_public_addrs(&host)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
     }
 }
 
@@ -497,13 +556,16 @@ impl AddonClient {
     fn build_internal(
         raw_url: &str,
         base_url: String,
-        #[allow(unused_variables)] allow_loopback: bool,
+        allow_loopback: bool,
     ) -> CoreResult<Self> {
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(ADDON_TIMEOUT_SECS))
             .redirect(Policy::none())
-            .user_agent(concat!("BitChord/v", env!("CARGO_PKG_VERSION")))
-            .build()?;
+            .user_agent(concat!("BitChord/v", env!("CARGO_PKG_VERSION")));
+        if !allow_loopback {
+            builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver));
+        }
+        let http = builder.build()?;
         Ok(Self {
             http,
             raw_url: raw_url.trim().to_string(),
@@ -1080,5 +1142,55 @@ mod tests {
 
         let plain = "No URLs here at all";
         assert_eq!(redact_sensitive_urls(plain), plain);
+    }
+
+    #[tokio::test]
+    async fn test_public_only_dns_resolver_blocks_forbidden_targets() {
+        for blocked_host in [
+            "localhost",
+            "api.localhost",
+            "127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "192.168.1.1",
+            "10.0.0.1",
+            "::ffff:127.0.0.1",
+        ] {
+            let err = resolve_public_addrs(blocked_host)
+                .await
+                .expect_err(&format!("expected {blocked_host} to be rejected"));
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        let public = resolve_public_addrs("1.1.1.1")
+            .await
+            .expect("public literal IP should be allowed");
+        assert!(!public.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_public_only_dns_resolver_blocks_reqwest_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test listener");
+        let port = listener.local_addr().unwrap().port();
+        let _accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let client = reqwest::Client::builder()
+            .dns_resolver(Arc::new(PublicOnlyDnsResolver))
+            .no_proxy()
+            .build()
+            .expect("build test client");
+
+        let res = client
+            .get(format!("http://localhost:{port}/manifest.json"))
+            .send()
+            .await;
+        assert!(
+            res.is_err(),
+            "PublicOnlyDnsResolver must block connection to localhost"
+        );
     }
 }

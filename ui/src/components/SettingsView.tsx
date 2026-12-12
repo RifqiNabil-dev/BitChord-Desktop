@@ -293,6 +293,7 @@ export function SettingsView() {
   const exportBackupMutation = useExportBackupMutation();
   const importBackupMutation = useImportBackupMutation();
   const importFileInputRef = useRef<HTMLInputElement>(null);
+  const [includeAddonsInBackup, setIncludeAddonsInBackup] = useState(false);
   const [backupNotice, setBackupNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(
     null,
   );
@@ -437,7 +438,7 @@ export function SettingsView() {
   const handleExportBackup = async () => {
     setBackupNotice(null);
     try {
-      const jsonStr = await exportBackupMutation.mutateAsync();
+      const jsonStr = await exportBackupMutation.mutateAsync(includeAddonsInBackup);
       const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const dateStamp = new Date().toISOString().slice(0, 10);
@@ -2397,6 +2398,21 @@ export function SettingsView() {
                   {t('backupJsonDesc')}
                 </p>
               </div>
+            </div>
+
+            <div className="space-y-1.5 rounded-lg border border-[var(--labelDivider)]/70 bg-[var(--systemQuaternary)]/25 px-3 py-2.5">
+              <label className="flex cursor-pointer items-center gap-2 text-[12px] font-medium text-[var(--systemPrimary)]">
+                <input
+                  type="checkbox"
+                  checked={includeAddonsInBackup}
+                  onChange={(e) => setIncludeAddonsInBackup(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-[var(--labelDivider)] accent-[var(--keyColor)]"
+                />
+                <span>{t('backupIncludeAddonsLabel')}</span>
+              </label>
+              <p className="text-[11px] leading-relaxed text-[var(--systemSecondary)]">
+                {t('backupAddonsPrivacyNote')}
+              </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 pt-0.5">

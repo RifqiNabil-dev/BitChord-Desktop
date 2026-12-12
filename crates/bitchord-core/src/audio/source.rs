@@ -693,6 +693,10 @@ impl HttpRangeMediaSource {
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(20));
 
+        if !allow_private {
+            client_builder = client_builder.dns_resolver(Arc::new(crate::addons::PublicOnlyDnsResolver));
+        }
+
         // Avoid routing loopback audio streams (e.g. local WebDAV or unit test servers) through system proxies.
         if url::Url::parse(&url)
             .ok()

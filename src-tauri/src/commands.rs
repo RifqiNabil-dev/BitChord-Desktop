@@ -1052,8 +1052,14 @@ pub fn get_replay_stats(
 }
 
 #[tauri::command]
-pub fn export_backup_data(state: State<'_, AppState>) -> Result<String, IpcError> {
-    state.engine.export_backup_json().map_err(Into::into)
+pub fn export_backup_data(
+    state: State<'_, AppState>,
+    include_addons: Option<bool>,
+) -> Result<String, IpcError> {
+    state
+        .engine
+        .export_backup_json_with_options(include_addons.unwrap_or(false))
+        .map_err(Into::into)
 }
 
 #[tauri::command]

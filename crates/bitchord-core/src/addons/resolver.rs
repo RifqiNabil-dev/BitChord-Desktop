@@ -22,7 +22,7 @@ use url::Url;
 use crate::addons::matcher::{build_queries, MatchConfig, TrackMatcher};
 use crate::addons::{
     redact_sensitive_urls, validate_public_http_url, validate_public_http_url_and_dns, AddonClient,
-    AddonQualityTier, ADDON_TIMEOUT_SECS,
+    AddonQualityTier, PublicOnlyDnsResolver, ADDON_TIMEOUT_SECS,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::innertube::{InnerTubeClient, ResolvedInnerTubeStream};
@@ -402,6 +402,7 @@ impl SourceResolver {
         let probe_http = reqwest::Client::builder()
             .timeout(Duration::from_secs(ADDON_TIMEOUT_SECS))
             .redirect(Policy::none())
+            .dns_resolver(Arc::new(PublicOnlyDnsResolver))
             .build()?;
         Ok(Self {
             db,

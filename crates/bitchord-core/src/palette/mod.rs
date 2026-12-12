@@ -1,9 +1,25 @@
 use std::f32::consts::PI;
+use std::io::Cursor;
+use std::sync::Arc;
+use std::time::Duration;
 
 use color_thief::{get_palette, ColorFormat};
+use reqwest::header::LOCATION;
+use reqwest::redirect::Policy;
+use url::Url;
 
+use crate::addons::{validate_public_http_url_and_dns, PublicOnlyDnsResolver};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{BackdropTrio, PaletteColors, RgbColor};
+
+/// Maximum downloaded or base64-decoded artwork payload accepted for palette extraction (5 MiB).
+pub const MAX_PALETTE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum manual redirect hops followed when downloading artwork.
+pub const MAX_PALETTE_REDIRECTS: usize = 3;
+/// Maximum artwork width or height in pixels to prevent OOM / decompression bombs.
+pub const MAX_PALETTE_IMAGE_DIM: u32 = 8192;
+/// Maximum total decoded artwork pixel count (`width * height`) to prevent OOM / decompression bombs.
+pub const MAX_PALETTE_IMAGE_PIXELS: u64 = 25_000_000;
 
 /// Achromatic guard threshold for individual samples (saturation < 0.12 is never boosted).
 pub const ACHROMATIC_SAMPLE_SAT_THRESHOLD: f32 = 0.12;
@@ -269,6 +285,30 @@ pub fn extract_palette_from_bytes(bytes: &[u8]) -> CoreResult<PaletteColors> {
     if bytes.is_empty() {
         return Err(CoreError::Palette("Empty image buffer".to_string()));
     }
+    if bytes.len() > MAX_PALETTE_IMAGE_BYTES {
+        return Err(CoreError::Palette(format!(
+            "Artwork image payload exceeds maximum allowed size of {MAX_PALETTE_IMAGE_BYTES} bytes"
+        )));
+    }
+
+    // Inspect image dimensions from header metadata before full pixel allocation (anti-decompression-bomb).
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| CoreError::Palette(format!("Failed to inspect artwork image format: {e}")))?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| CoreError::Palette(format!("Failed to read artwork image dimensions: {e}")))?;
+    let total_pixels = (width as u64).saturating_mul(height as u64);
+    if width == 0
+        || height == 0
+        || width > MAX_PALETTE_IMAGE_DIM
+        || height > MAX_PALETTE_IMAGE_DIM
+        || total_pixels > MAX_PALETTE_IMAGE_PIXELS
+    {
+        return Err(CoreError::Palette(format!(
+            "Artwork image dimensions {width}x{height} ({total_pixels} px) exceed safe limits ({MAX_PALETTE_IMAGE_DIM}px max side, {MAX_PALETTE_IMAGE_PIXELS}px max total)"
+        )));
+    }
 
     let img = image::load_from_memory(bytes)
         .map_err(|e| CoreError::Palette(format!("Failed to decode artwork image: {e}")))?;
@@ -307,29 +347,125 @@ pub fn extract_palette_from_bytes(bytes: &[u8]) -> CoreResult<PaletteColors> {
     })
 }
 
-/// Downloads an artwork URL (or decodes an inline `data:image/...;base64,...` URI)
-/// and extracts its `PaletteColors` + `BackdropTrio`.
-pub async fn extract_palette_from_url(
-    http: &reqwest::Client,
-    artwork_url: &str,
-) -> CoreResult<PaletteColors> {
-    if let Some(rest) = artwork_url.strip_prefix("data:") {
-        if let Some((_, b64)) = rest.split_once(";base64,") {
-            let bytes = crate::local_library::metadata::base64_decode(b64).ok_or_else(|| {
-                CoreError::Palette("Invalid base64 payload in embedded artwork data URI".to_string())
-            })?;
-            return extract_palette_from_bytes(&bytes);
+/// Builds an SSRF-hardened `reqwest::Client` for artwork palette downloads
+/// (`Policy::none()` + [`PublicOnlyDnsResolver`]).
+pub fn build_palette_http_client() -> CoreResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .redirect(Policy::none())
+        .dns_resolver(Arc::new(PublicOnlyDnsResolver))
+        .build()
+        .map_err(CoreError::Network)
+}
+
+async fn validate_palette_url(url: &Url, allow_loopback: bool) -> CoreResult<()> {
+    if allow_loopback {
+        if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+            return Err(CoreError::InvalidInput(
+                "Unsupported or invalid artwork URL".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    validate_public_http_url_and_dns(url).await
+}
+
+async fn read_palette_bytes_bounded(mut resp: reqwest::Response) -> CoreResult<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > MAX_PALETTE_IMAGE_BYTES as u64 {
+            return Err(CoreError::Palette(format!(
+                "Artwork response too large ({len} bytes > {MAX_PALETTE_IMAGE_BYTES} byte limit)"
+            )));
         }
     }
-    let resp = http.get(artwork_url).send().await?;
+
+    let initial_cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > MAX_PALETTE_IMAGE_BYTES {
+            return Err(CoreError::Palette(format!(
+                "Artwork response exceeded {MAX_PALETTE_IMAGE_BYTES} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn extract_palette_from_url_inner(
+    http: &reqwest::Client,
+    artwork_url: &str,
+    allow_loopback: bool,
+) -> CoreResult<PaletteColors> {
+    let mut current_url = Url::parse(artwork_url.trim())
+        .map_err(|e| CoreError::InvalidInput(format!("Invalid artwork URL: {e}")))?;
+    validate_palette_url(&current_url, allow_loopback).await?;
+
+    let resp = 'redirects: {
+        for _hop in 0..=MAX_PALETTE_REDIRECTS {
+            let resp = http.get(current_url.clone()).send().await?;
+            if resp.status().is_redirection() {
+                if let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
+                    let next_url = current_url.join(loc).map_err(|e| {
+                        CoreError::Palette(format!("Invalid artwork redirect URL: {e}"))
+                    })?;
+                    validate_palette_url(&next_url, allow_loopback).await?;
+                    current_url = next_url;
+                    continue;
+                }
+            }
+            break 'redirects resp;
+        }
+        return Err(CoreError::Palette(format!(
+            "Too many redirects (>{MAX_PALETTE_REDIRECTS}) while downloading artwork"
+        )));
+    };
+
     if !resp.status().is_success() {
         return Err(CoreError::Palette(format!(
             "Artwork download returned HTTP {}",
             resp.status()
         )));
     }
-    let bytes = resp.bytes().await?;
+    let bytes = read_palette_bytes_bounded(resp).await?;
     extract_palette_from_bytes(&bytes)
+}
+
+/// Downloads an artwork URL (or decodes an inline `data:image/...;base64,...` URI)
+/// and extracts its `PaletteColors` + `BackdropTrio`.
+pub async fn extract_palette_from_url(
+    _http: &reqwest::Client,
+    artwork_url: &str,
+) -> CoreResult<PaletteColors> {
+    if let Some(rest) = artwork_url.strip_prefix("data:") {
+        let Some((_, b64)) = rest.split_once(";base64,") else {
+            return Err(CoreError::Palette(
+                "Embedded artwork data URI must use base64 encoding".to_string(),
+            ));
+        };
+        let non_ws_len = b64.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+        let max_b64_len = MAX_PALETTE_IMAGE_BYTES.div_ceil(3) * 4;
+        if non_ws_len > max_b64_len {
+            return Err(CoreError::Palette(format!(
+                "Embedded artwork data URI exceeds {MAX_PALETTE_IMAGE_BYTES} byte limit"
+            )));
+        }
+        let bytes = crate::local_library::metadata::base64_decode(b64).ok_or_else(|| {
+            CoreError::Palette("Invalid base64 payload in embedded artwork data URI".to_string())
+        })?;
+        if bytes.len() > MAX_PALETTE_IMAGE_BYTES {
+            return Err(CoreError::Palette(format!(
+                "Decoded embedded artwork exceeds {MAX_PALETTE_IMAGE_BYTES} byte limit"
+            )));
+        }
+        return extract_palette_from_bytes(&bytes);
+    }
+
+    let safe_http = build_palette_http_client()?;
+    extract_palette_from_url_inner(&safe_http, artwork_url, false).await
 }
 
 #[cfg(test)]
@@ -404,5 +540,170 @@ mod tests {
         assert!((3..=4).contains(&palette.colors.len()));
         assert_eq!(palette.colors.len(), palette.hex_colors.len());
         assert!(palette.hex_colors[0].starts_with('#'));
+    }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn patch_png_dimensions(png: &[u8], width: u32, height: u32) -> Vec<u8> {
+        let mut out = png.to_vec();
+        out[16..20].copy_from_slice(&width.to_be_bytes());
+        out[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = png_crc32(&out[12..29]);
+        out[29..33].copy_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn test_extract_palette_rejects_oversized_dimensions_and_pixel_bombs() {
+        let base_png = encode_solid_png(120, 40, 200);
+
+        for (w, h) in [(8193, 1), (1, 8193), (6000, 6000)] {
+            let bombed = patch_png_dimensions(&base_png, w, h);
+            let err = extract_palette_from_bytes(&bombed)
+                .expect_err(&format!("expected {w}x{h} image to be rejected"));
+            assert!(
+                err.to_string().contains("exceed safe limits"),
+                "unexpected error for {w}x{h}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_extract_palette_from_url_rejects_ssrf_and_oversized_data_uri() {
+        let client = build_palette_http_client().unwrap();
+
+        for blocked in [
+            "http://127.0.0.1/art.png",
+            "http://localhost:8080/art.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.10/art.png",
+            "http://[::1]/art.png",
+            "file:///etc/passwd",
+            "ftp://example.com/art.png",
+        ] {
+            let res = extract_palette_from_url(&client, blocked).await;
+            assert!(res.is_err(), "expected SSRF/scheme blocked: {blocked}");
+        }
+
+        // Valid small data URI succeeds
+        let small_png = encode_solid_png(80, 140, 220);
+        let b64 = crate::local_library::metadata::base64_encode(&small_png);
+        let ok_uri = format!("data:image/png;base64,{b64}");
+        assert!(extract_palette_from_url(&client, &ok_uri).await.is_ok());
+
+        // Oversized (> 5 MiB) base64 data URI is rejected before decoding
+        let oversized_b64 = "A".repeat((MAX_PALETTE_IMAGE_BYTES / 3 + 10) * 4);
+        let bad_uri = format!("data:image/png;base64,{oversized_b64}");
+        let err = extract_palette_from_url(&client, &bad_uri)
+            .await
+            .expect_err("expected >5 MiB data URI to fail");
+        assert!(err.to_string().contains("byte limit"));
+    }
+
+    #[tokio::test]
+    async fn test_extract_palette_redirect_hop_and_body_limits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let small_png = encode_solid_png(40, 180, 90);
+
+        async fn spawn_http_server(
+            responses: Vec<Vec<u8>>,
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                for resp in responses {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let mut req_buf = [0u8; 2048];
+                        let _ = sock.read(&mut req_buf).await;
+                        let _ = sock.write_all(&resp).await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+            });
+            (port, handle)
+        }
+
+        // 1. Three redirects succeed (within MAX_PALETTE_REDIRECTS = 3)
+        let mut ok_body_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            small_png.len()
+        )
+        .into_bytes();
+        ok_body_resp.extend_from_slice(&small_png);
+        let redir = b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (port, handle) =
+            spawn_http_server(vec![redir.clone(), redir.clone(), redir.clone(), ok_body_resp])
+                .await;
+
+        let test_client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        let res = extract_palette_from_url_inner(
+            &test_client,
+            &format!("http://127.0.0.1:{port}/start"),
+            true,
+        )
+        .await;
+        assert!(res.is_ok(), "3 redirects should succeed: {res:?}");
+        let _ = handle.await;
+
+        // 2. Four redirects fail (> MAX_PALETTE_REDIRECTS)
+        let (port4, handle4) =
+            spawn_http_server(vec![redir.clone(), redir.clone(), redir.clone(), redir.clone()])
+                .await;
+        let err4 = extract_palette_from_url_inner(
+            &test_client,
+            &format!("http://127.0.0.1:{port4}/start"),
+            true,
+        )
+        .await
+        .expect_err("4 redirects must fail");
+        assert!(err4.to_string().contains("Too many redirects"));
+        let _ = handle4.await;
+
+        // 3. Content-Length > 5 MiB fails
+        let huge_cl = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_PALETTE_IMAGE_BYTES + 1
+        )
+        .into_bytes();
+        let (port_cl, handle_cl) = spawn_http_server(vec![huge_cl]).await;
+        let err_cl = extract_palette_from_url_inner(
+            &test_client,
+            &format!("http://127.0.0.1:{port_cl}/huge"),
+            true,
+        )
+        .await
+        .expect_err("oversized Content-Length must fail");
+        assert!(err_cl.to_string().contains("too large"));
+        let _ = handle_cl.await;
+
+        // 4. Streaming body > 5 MiB without Content-Length fails
+        let mut huge_stream = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        huge_stream.resize(huge_stream.len() + MAX_PALETTE_IMAGE_BYTES + 64, 0u8);
+        let (port_st, handle_st) = spawn_http_server(vec![huge_stream]).await;
+        let err_st = extract_palette_from_url_inner(
+            &test_client,
+            &format!("http://127.0.0.1:{port_st}/stream"),
+            true,
+        )
+        .await
+        .expect_err("oversized stream must fail");
+        assert!(err_st.to_string().contains("byte limit"));
+        let _ = handle_st.await;
     }
 }

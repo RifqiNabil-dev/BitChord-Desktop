@@ -92,6 +92,34 @@ fn build_no_redirect_client() -> CoreResult<reqwest::Client> {
         .map_err(CoreError::Network)
 }
 
+pub(crate) async fn validate_webdav_redirect_target(
+    root_url: &Url,
+    next_url: &Url,
+) -> Result<(), String> {
+    if !matches!(next_url.scheme(), "http" | "https") {
+        return Err(format!(
+            "Blocked WebDAV redirect to unsupported scheme '{}'",
+            next_url.scheme()
+        ));
+    }
+
+    if !is_same_origin(root_url, next_url) {
+        if let Some(host) = next_url.host_str() {
+            let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+            if normalized.ends_with(".local") {
+                return Err(format!(
+                    "Blocked cross-origin WebDAV redirect to local mDNS host '{host}'"
+                ));
+            }
+        }
+        crate::addons::validate_public_http_url_and_dns(next_url)
+            .await
+            .map_err(|e| format!("Blocked cross-origin WebDAV redirect: {e}"))?;
+    }
+
+    Ok(())
+}
+
 async fn send_propfind_safe(
     client: &reqwest::Client,
     propfind_method: &Method,
@@ -128,6 +156,7 @@ async fn send_propfind_safe(
                 let next_url = current_url
                     .join(loc)
                     .map_err(|e| format!("Invalid WebDAV redirect URL '{loc}': {e}"))?;
+                validate_webdav_redirect_target(root_url, &next_url).await?;
                 if !is_same_origin(root_url, &next_url) {
                     current_auth = None;
                 }
@@ -486,6 +515,9 @@ async fn fetch_webdav_probe_bytes(
     auth_header: Option<&str>,
 ) -> Option<Vec<u8>> {
     let mut current_url = Url::parse(url).ok()?;
+    if !matches!(current_url.scheme(), "http" | "https") {
+        return None;
+    }
     let mut current_auth = auth_header
         .filter(|_| is_same_origin(root_url, &current_url))
         .map(str::to_string);
@@ -506,6 +538,12 @@ async fn fetch_webdav_probe_bytes(
             if resp.status().is_redirection() {
                 if let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
                     let next_url = current_url.join(loc).ok()?;
+                    if validate_webdav_redirect_target(root_url, &next_url)
+                        .await
+                        .is_err()
+                    {
+                        return None;
+                    }
                     if !is_same_origin(root_url, &next_url) {
                         current_auth = None;
                     }
@@ -571,5 +609,105 @@ mod tests {
         assert!(resolve_webdav_href(&root, &dir, "/dav/Music2/01.flac").is_none());
         assert!(resolve_webdav_href(&root, &dir, "/dav/Other/01.flac").is_none());
         assert!(resolve_webdav_href(&root, &dir, "/").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_webdav_redirect_target_blocks_cross_origin_ssrf_and_bad_schemes() {
+        let lan_root = Url::parse("http://192.168.1.50:8080/dav/Music").unwrap();
+
+        // Same-origin redirect on LAN root is allowed
+        let same_origin = Url::parse("http://192.168.1.50:8080/dav/Music/sub/").unwrap();
+        assert!(validate_webdav_redirect_target(&lan_root, &same_origin)
+            .await
+            .is_ok());
+
+        // Unsupported schemes and cross-origin private/loopback/metadata targets must be blocked
+        for blocked in [
+            "file:///etc/passwd",
+            "ftp://example.com/file.flac",
+            "http://127.0.0.1/admin",
+            "http://localhost:8080/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://192.168.1.1/router",
+            "http://[::1]/secret",
+            "http://[fe80::1]/meta",
+            "http://[fc00::1]/ula",
+            "http://other-nas.local/dav",
+        ] {
+            let next = Url::parse(blocked).unwrap();
+            assert!(
+                validate_webdav_redirect_target(&lan_root, &next)
+                    .await
+                    .is_err(),
+                "expected WebDAV redirect target to be blocked: {blocked}"
+            );
+        }
+
+        // Cross-origin redirect to a public IP is permitted (without auth header)
+        let public_cdn = Url::parse("https://1.1.1.1/cdn/01.flac").unwrap();
+        assert!(validate_webdav_redirect_target(&lan_root, &public_cdn)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_webdav_propfind_and_probe_block_redirect_to_metadata_and_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_redirect_server(location: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                for _ in 0..2 {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let mut buf = [0u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+            });
+            (port, handle)
+        }
+
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+
+        for target in [
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+        ] {
+            let (port, handle) = spawn_redirect_server(target).await;
+            let root = Url::parse(&format!("http://127.0.0.1:{port}/dav")).unwrap();
+
+            let propfind_res =
+                send_propfind_safe(&client, &propfind, &root, root.clone(), None).await;
+            assert!(
+                propfind_res.is_err(),
+                "expected PROPFIND redirect to {target} to be blocked"
+            );
+
+            let probe_res = fetch_webdav_probe_bytes(
+                &client,
+                &root,
+                &format!("http://127.0.0.1:{port}/dav/track.flac"),
+                None,
+            )
+            .await;
+            assert!(
+                probe_res.is_none(),
+                "expected probe redirect to {target} to be blocked"
+            );
+
+            let _ = handle.await;
+        }
     }
 }

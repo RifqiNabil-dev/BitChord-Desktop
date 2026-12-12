@@ -615,7 +615,7 @@ export function useReplayStatsQuery(year?: number | null, enabled = true) {
 
 export function useExportBackupMutation() {
   return useMutation({
-    mutationFn: () => exportBackupData(),
+    mutationFn: (includeAddons?: boolean) => exportBackupData(includeAddons ?? false),
   });
 }
 

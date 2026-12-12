@@ -1488,7 +1488,7 @@ impl std::fmt::Debug for LocalFolder {
 }
 
 /// Request payload to configure an SMB or WebDAV network share.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkShareConfig {
     pub kind: LocalSourceKind,
@@ -1496,6 +1496,19 @@ pub struct NetworkShareConfig {
     pub path: String,
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for NetworkShareConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_password: Option<&str> = self.password.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("NetworkShareConfig")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("path", &self.path)
+            .field("username", &self.username)
+            .field("password", &redacted_password)
+            .finish()
+    }
 }
 
 /// Indexed audio track from a local folder, SMB share, or WebDAV server (`local_tracks`).
@@ -1930,5 +1943,30 @@ mod security_tests {
         let obj = json.as_object().expect("JSON object");
         assert!(!obj.contains_key("password"));
         assert_eq!(obj.get("hasPassword").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn test_network_share_config_redacts_debug_password() {
+        let with_pw = NetworkShareConfig {
+            kind: LocalSourceKind::WebDav,
+            name: Some("Home NAS".to_string()),
+            path: "https://nas.example.com/dav".to_string(),
+            username: Some("alice".to_string()),
+            password: Some("super-secret-webdav-pw".to_string()),
+        };
+        let dbg = format!("{with_pw:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("super-secret-webdav-pw"));
+
+        let without_pw = NetworkShareConfig {
+            kind: LocalSourceKind::Smb,
+            name: None,
+            path: r"\\nas\music".to_string(),
+            username: None,
+            password: None,
+        };
+        let dbg_none = format!("{without_pw:?}");
+        assert!(dbg_none.contains("password: None"));
+        assert!(!dbg_none.contains("[REDACTED]"));
     }
 }

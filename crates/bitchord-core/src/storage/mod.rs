@@ -1564,9 +1564,15 @@ impl Database {
         })
     }
 
-    /// Exports `playback_history`, `playlists`, `playlist_tracks`, `addons`, and `app_settings`
-    /// inside a consistent read transaction into a single structured JSON string.
+    /// Exports `playback_history`, `playlists`, `playlist_tracks`, `addons` (optional), and
+    /// `app_settings` inside a consistent read transaction into a single structured JSON string.
     pub fn export_backup_json(&self) -> CoreResult<String> {
+        self.export_backup_json_with_options(true)
+    }
+
+    /// Exports local backup JSON with control over whether installed `addons` (whose `base_url`
+    /// may embed private access tokens in the path) are included.
+    pub fn export_backup_json_with_options(&self, include_addons: bool) -> CoreResult<String> {
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction()?;
 
@@ -1643,7 +1649,7 @@ impl Database {
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
-        let addons = {
+        let addons = if include_addons {
             let mut stmt = tx.prepare(
                 r#"
                 SELECT id, name, base_url, version, description, enabled, priority,
@@ -1672,6 +1678,8 @@ impl Database {
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
         };
 
         let app_settings = {
@@ -3639,5 +3647,36 @@ mod tests {
         })
         .to_string();
         assert!(db.import_backup_json(&insecure_relay_payload).is_err());
+    }
+
+    #[test]
+    fn test_export_backup_json_with_options_omits_addon_token_urls() {
+        let db = Database::open_in_memory().unwrap();
+        let secret_url = "https://addon.example.com/private-user-token-9988";
+        db.upsert_addon(&AddonConfig {
+            id: "com.test.token".to_string(),
+            name: "Private Addon".to_string(),
+            base_url: secret_url.to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            enabled: true,
+            priority: 0,
+            capabilities: AddonCapabilityFlags::default(),
+            quality_options_json: "[]".to_string(),
+            picked_quality: None,
+        })
+        .unwrap();
+        db.create_local_playlist("My Mix", "Desc", &[]).unwrap();
+
+        let redacted_backup = db.export_backup_json_with_options(false).unwrap();
+        assert!(!redacted_backup.contains(secret_url));
+        let parsed: BackupPayload = serde_json::from_str(&redacted_backup).unwrap();
+        assert!(parsed.addons.is_empty());
+        assert_eq!(parsed.playlists.len(), 1);
+
+        let full_backup = db.export_backup_json_with_options(true).unwrap();
+        assert!(full_backup.contains(secret_url));
+        let full_parsed: BackupPayload = serde_json::from_str(&full_backup).unwrap();
+        assert_eq!(full_parsed.addons.len(), 1);
     }
 }
