@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message;
 
+/// Origin header sent on relay handshakes (matches relay-server ALLOWED_ORIGINS).
+const LISTEN_TOGETHER_ORIGIN: &str = "https://desktop.bitchord.app";
+
 use crate::engine::{EngineEvent, PlayerEngine};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{PlaybackState, PlaybackStatus, Track};
@@ -396,7 +399,20 @@ async fn session_main(
     let final_state = loop {
         let connect = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async(url.as_str()),
+            async {
+                use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+                let mut request = url
+                    .as_str()
+                    .into_client_request()
+                    .map_err(|e| tokio_tungstenite::tungstenite::Error::Url(
+                        tokio_tungstenite::tungstenite::error::UrlError::UnableToConnect(e.to_string()),
+                    ))?;
+                request.headers_mut().insert(
+                    "Origin",
+                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static(LISTEN_TOGETHER_ORIGIN),
+                );
+                tokio_tungstenite::connect_async(request).await
+            },
         )
         .await;
         let mut failure: Option<String> = None;

@@ -262,14 +262,96 @@ fn parse_content_range(header_val: &str) -> (Option<u64>, Option<u64>) {
     (span, total)
 }
 
-async fn fetch_chunk_http(
+/// Maximum number of HTTP redirect hops followed manually for audio streams.
+const MAX_REDIRECT_HOPS: usize = 5;
+
+async fn validate_stream_url(url: &url::Url, allow_private: bool) -> io::Result<()> {
+    if allow_private {
+        if matches!(url.scheme(), "http" | "https") && url.host().is_some() {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Blocked stream URL: unsupported scheme or missing host",
+        ));
+    }
+    crate::addons::validate_public_http_url_and_dns(url)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))
+}
+
+/// Resolves a redirect `Location` against `base` and validates it against the SSRF policy.
+/// Drops credentials from `headers` when the target origin differs from `base`.
+async fn resolve_redirect_target(
+    base: &url::Url,
+    location: &str,
+    headers: &mut HeaderMap,
+    allow_private: bool,
+) -> io::Result<url::Url> {
+    let next = base.join(location).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Invalid redirect Location: {e}"),
+        )
+    })?;
+    validate_stream_url(&next, allow_private).await?;
+    if next.origin() != base.origin() {
+        headers.remove(reqwest::header::AUTHORIZATION);
+        headers.remove(reqwest::header::COOKIE);
+        headers.remove(reqwest::header::PROXY_AUTHORIZATION);
+    }
+    Ok(next)
+}
+
+/// Sends a ranged GET, following up to [`MAX_REDIRECT_HOPS`] redirects manually and
+/// validating every hop (initial URL included) against the SSRF policy.
+async fn send_range_following_redirects(
     http: &reqwest::Client,
+    url: &str,
+    headers: &HeaderMap,
+    range_val: &str,
+    allow_private: bool,
+) -> io::Result<reqwest::Response> {
+    let mut current = url::Url::parse(url).map_err(|e| {
+        io::Error::new(io::ErrorKind::PermissionDenied, format!("Invalid stream URL: {e}"))
+    })?;
+    validate_stream_url(&current, allow_private).await?;
+    let mut hop_headers = headers.clone();
+
+    for _ in 0..=MAX_REDIRECT_HOPS {
+        let resp = http
+            .get(current.clone())
+            .headers(hop_headers.clone())
+            .header(RANGE, range_val)
+            .send()
+            .await
+            .map_err(|e| io::Error::other(format!("HTTP range request failed: {e}")))?;
+        if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Ok(resp);
+        }
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("HTTP redirect without Location header"))?;
+        current = resolve_redirect_target(&current, &location, &mut hop_headers, allow_private)
+            .await?;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("Too many HTTP redirects (> {MAX_REDIRECT_HOPS})"),
+    ))
+}
+
+async fn fetch_chunk_http(    http: &reqwest::Client,
     url: &str,
     headers: &HeaderMap,
     offset: u64,
     chunk_size: u64,
     known_total: Option<u64>,
     cancelled: &AtomicBool,
+    allow_private: bool,
 ) -> io::Result<FetchedChunk> {
     if let Some(total) = known_total {
         if offset >= total {
@@ -323,16 +405,19 @@ async fn fetch_chunk_http(
                 }
             }
 
-            let resp = match http
-                .get(url)
-                .headers(headers.clone())
-                .header(RANGE, range_val.as_str())
-                .send()
-                .await
+            let resp = match send_range_following_redirects(
+                http,
+                url,
+                headers,
+                range_val.as_str(),
+                allow_private,
+            )
+            .await
             {
                 Ok(r) => r,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
                 Err(e) => {
-                    last_err = Some(io::Error::other(format!("HTTP range request failed: {e}")));
+                    last_err = Some(e);
                     continue;
                 }
             };
@@ -451,6 +536,7 @@ async fn run_prefetch_worker(
     shared: Arc<(Mutex<PrefetchBuffer>, Condvar)>,
     worker_wake: Arc<Notify>,
     cancelled: Arc<AtomicBool>,
+    allow_private: bool,
 ) {
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -494,6 +580,7 @@ async fn run_prefetch_worker(
             chunk_size,
             known_total,
             &cancelled,
+            allow_private,
         )
         .await;
 
@@ -560,6 +647,7 @@ async fn run_prefetch_worker(
 pub struct HttpRangeMediaSource {
     rt_handle: tokio::runtime::Handle,
     http: reqwest::Client,
+    allow_private: bool,
     url: String,
     headers: HeaderMap,
     total_len: Option<u64>,
@@ -585,6 +673,7 @@ impl HttpRangeMediaSource {
             known_content_length,
             DEFAULT_HTTP_CHUNK_BYTES,
             MAX_PREFETCH_AHEAD_BYTES,
+            false,
         )
     }
 
@@ -595,8 +684,10 @@ impl HttpRangeMediaSource {
         known_content_length: Option<u64>,
         chunk_size: u64,
         max_prefetch_ahead: u64,
+        allow_private: bool,
     ) -> CoreResult<Self> {
         let mut client_builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(20))
             .pool_idle_timeout(Duration::from_secs(90))
@@ -639,6 +730,7 @@ impl HttpRangeMediaSource {
                         chunk_size,
                         known_content_length,
                         &cancelled_init,
+                        allow_private,
                     )
                     .await
                 })
@@ -683,7 +775,8 @@ impl HttpRangeMediaSource {
             let wake_w = Arc::clone(&worker_wake);
             let cancel_w = Arc::clone(&cancelled);
             Some(rt_handle.spawn(async move {
-                run_prefetch_worker(http_w, url_w, headers_w, shared_w, wake_w, cancel_w).await;
+                run_prefetch_worker(http_w, url_w, headers_w, shared_w, wake_w, cancel_w, allow_private)
+                    .await;
             }))
         } else {
             None
@@ -692,6 +785,7 @@ impl HttpRangeMediaSource {
         Ok(Self {
             rt_handle,
             http,
+            allow_private,
             url,
             headers,
             total_len,
@@ -813,6 +907,7 @@ impl Read for HttpRangeMediaSource {
             let headers = self.headers.clone();
             let chunk_size = self.chunk_size;
             let cancelled = Arc::clone(&self.cancelled);
+            let allow_private = self.allow_private;
 
             let fetch_res = self.rt_handle.block_on(async move {
                 fetch_chunk_http(
@@ -823,6 +918,7 @@ impl Read for HttpRangeMediaSource {
                     chunk_size,
                     known_total_for_demand,
                     &cancelled,
+                    allow_private,
                 )
                 .await
             });
@@ -1096,6 +1192,7 @@ mod tests {
                 Some(total_size as u64),
                 chunk_size,
                 total_size as u64,
+                true,
             )
             .expect("open should succeed");
 
@@ -1189,6 +1286,7 @@ mod tests {
                 Some(total_size as u64),
                 chunk_size,
                 max_prefetch_ahead,
+                true,
             )
             .expect("open should succeed");
 
@@ -1234,6 +1332,7 @@ mod tests {
                 Some(total_size as u64),
                 chunk_size,
                 total_size as u64,
+                true,
             )
             .expect("open should succeed");
 
@@ -1269,5 +1368,55 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_redirect_to_loopback_or_private_ip_is_rejected() {
+        let base = url::Url::parse("https://1.1.1.1/a.flac").unwrap();
+        for bad in [
+            "http://127.0.0.1/secret",
+            "http://[::1]/secret",
+            "http://10.0.0.5/x",
+            "http://172.16.1.1/x",
+            "http://192.168.1.1/x",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/x",
+            "ftp://example.com/x",
+        ] {
+            let mut headers = HeaderMap::new();
+            let err = resolve_redirect_target(&base, bad, &mut headers, false)
+                .await
+                .expect_err(bad);
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cross_origin_redirect_strips_authorization() {
+        let base = url::Url::parse("https://1.1.1.1/a").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+        let next = resolve_redirect_target(&base, "https://8.8.8.8/b", &mut headers, false)
+            .await
+            .unwrap();
+        assert_eq!(next.as_str(), "https://8.8.8.8/b");
+        assert!(headers.get(reqwest::header::AUTHORIZATION).is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+        resolve_redirect_target(&base, "/other", &mut headers, false).await.unwrap();
+        assert!(headers.get(reqwest::header::AUTHORIZATION).is_some());
+    }
+
+    #[test]
+    fn test_open_rejects_loopback_initial_url() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let handle = rt.handle().clone();
+        let res = std::thread::spawn(move || {
+            HttpRangeMediaSource::open(handle, "http://127.0.0.1:1/x".into(), &HashMap::new(), None)
+        })
+        .join()
+        .unwrap();
+        assert!(res.is_err());
     }
 }
