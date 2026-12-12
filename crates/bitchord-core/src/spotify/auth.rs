@@ -345,14 +345,14 @@ impl SpotifyAuthClient {
 
     pub fn set_sp_dc(&self, sp_dc: Option<String>) {
         let normalized = sp_dc.and_then(|raw| extract_sp_dc(&raw));
-        *self.sp_dc.write().expect("spotify sp_dc lock poisoned") = normalized;
+        *self.sp_dc.write().unwrap_or_else(|e| e.into_inner()) = normalized;
         self.invalidate();
     }
 
     pub fn sp_dc(&self) -> Option<String> {
         self.sp_dc
             .read()
-            .expect("spotify sp_dc lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -364,11 +364,11 @@ impl SpotifyAuthClient {
         *self
             .access_token_cache
             .write()
-            .expect("spotify access_token cache lock poisoned") = None;
+            .unwrap_or_else(|e| e.into_inner()) = None;
         *self
             .client_token_cache
             .write()
-            .expect("spotify client_token cache lock poisoned") = None;
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Returns cached or freshly exchanged `SpotifyAuthTokens` (`accessToken` + best-effort `client-token`).
@@ -411,7 +411,7 @@ impl SpotifyAuthClient {
         *self
             .access_token_cache
             .write()
-            .expect("spotify access_token cache lock poisoned") = Some(cached);
+            .unwrap_or_else(|e| e.into_inner()) = Some(cached);
 
         let client_token = self
             .get_or_fetch_client_token(exchanged.client_id.as_deref())
@@ -427,7 +427,7 @@ impl SpotifyAuthClient {
     fn read_valid_access_token(&self, now_ms: i64) -> Option<CachedAccessToken> {
         self.access_token_cache
             .read()
-            .expect("spotify access_token cache lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .filter(|c| now_ms < c.expires_at_ms - TOKEN_REFRESH_MARGIN_MS)
     }
@@ -435,7 +435,7 @@ impl SpotifyAuthClient {
     fn read_valid_client_token(&self, now_ms: i64) -> Option<String> {
         self.client_token_cache
             .read()
-            .expect("spotify client_token cache lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .filter(|c| now_ms < c.expires_at_ms - TOKEN_REFRESH_MARGIN_MS)
             .map(|c| c.token)
@@ -568,7 +568,7 @@ impl SpotifyAuthClient {
         if let Some(cached) = self
             .session_info_cache
             .read()
-            .expect("spotify session_info cache lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
         {
             return cached;
@@ -609,7 +609,7 @@ impl SpotifyAuthClient {
         *self
             .session_info_cache
             .write()
-            .expect("spotify session_info cache lock poisoned") = Some(info.clone());
+            .unwrap_or_else(|e| e.into_inner()) = Some(info.clone());
         info
     }
 
@@ -665,7 +665,7 @@ impl SpotifyAuthClient {
         *self
             .client_token_cache
             .write()
-            .expect("spotify client_token cache lock poisoned") = Some(CachedClientToken {
+            .unwrap_or_else(|e| e.into_inner()) = Some(CachedClientToken {
             token: token.clone(),
             expires_at_ms: now_ms + ttl_secs * 1000,
         });

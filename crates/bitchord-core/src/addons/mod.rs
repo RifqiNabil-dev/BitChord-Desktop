@@ -37,6 +37,96 @@ const MAX_429_RETRIES: u32 = 2;
 /// Maximum JSON response body size accepted from remote add-on servers (2 MiB).
 pub const MAX_ADDON_JSON_BYTES: usize = 2 * 1024 * 1024;
 
+/// Redacts sensitive path segments, query parameters, fragments, and embedded credentials
+/// from any `http://` or `https://` URLs appearing in `input`, preserving only `scheme://host[:port]`.
+pub fn redact_sensitive_urls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(pos) = find_http_scheme_start(rest) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+
+        // Consume until a clear URL delimiter (whitespace or enclosing punctuation).
+        let raw_end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | ',' | ';' | '<' | '>')
+            })
+            .unwrap_or(after.len());
+
+        // Strip trailing sentence punctuation that is not part of the URL itself.
+        let mut url_end = raw_end;
+        while url_end > 0 {
+            let last = after.as_bytes()[url_end - 1];
+            if matches!(last, b'.' | b':' | b'!' | b'?') {
+                url_end -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let candidate = &after[..url_end];
+        out.push_str(&redact_single_url(candidate));
+        rest = &after[url_end..];
+    }
+
+    out.push_str(rest);
+    out
+}
+
+fn find_http_scheme_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        let rem = &bytes[i..];
+        if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"https://") {
+            return Some(i);
+        }
+        if rem.len() >= 7 && rem[..7].eq_ignore_ascii_case(b"http://") {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn redact_single_url(candidate: &str) -> String {
+    if let Ok(parsed) = Url::parse(candidate) {
+        let scheme = parsed.scheme();
+        if let Some(host) = parsed.host_str() {
+            let mut origin = match parsed.port() {
+                Some(port) => format!("{scheme}://{host}:{port}"),
+                None => format!("{scheme}://{host}"),
+            };
+            let has_sensitive_tail = (parsed.path() != "/" && !parsed.path().is_empty())
+                || parsed.query().is_some()
+                || parsed.fragment().is_some();
+            if has_sensitive_tail {
+                origin.push_str("/<redacted>");
+            }
+            return origin;
+        }
+    }
+
+    // Fallback for malformed/truncated URLs: keep scheme://authority (without userinfo) and redact tail.
+    if let Some(scheme_sep) = candidate.find("://") {
+        let scheme = &candidate[..scheme_sep];
+        let after_scheme = &candidate[scheme_sep + 3..];
+        let auth_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, hp)| hp)
+            .unwrap_or(authority);
+        if auth_end < after_scheme.len() {
+            return format!("{scheme}://{host_port}/<redacted>");
+        }
+        return format!("{scheme}://{host_port}");
+    }
+
+    "<redacted-url>".to_string()
+}
+
 fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 0 // 0.0.0.0/8 (unspecified / "this" network)
@@ -447,7 +537,7 @@ impl AddonClient {
         self.validate_request_url(&initial_url).await?;
 
         {
-            let guard = self.cache.lock().expect("addon cache lock poisoned");
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(until) = guard.quiet_until {
                 if until > Instant::now() {
                     return Err(CoreError::Addon(
@@ -508,7 +598,7 @@ impl AddonClient {
                     .min(Duration::from_secs(8));
 
                 {
-                    let mut guard = self.cache.lock().expect("addon cache lock poisoned");
+                    let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                     guard.quiet_until = Some(Instant::now() + backoff);
                 }
 
@@ -530,7 +620,7 @@ impl AddonClient {
     /// falling back to a `/search?q=music` probe if `manifest.json` returns HTTP 404.
     pub async fn identify(&self) -> CoreResult<AddonManifest> {
         {
-            let guard = self.cache.lock().expect("addon cache lock poisoned");
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((manifest, expires_at)) = &guard.manifest {
                 if *expires_at > Instant::now() {
                     return Ok(manifest.clone());
@@ -570,7 +660,7 @@ impl AddonClient {
                 check_valid_lossless: None,
                 bitchord_auth: None,
             };
-            let mut guard = self.cache.lock().expect("addon cache lock poisoned");
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.manifest = Some((synthesized.clone(), Instant::now() + MANIFEST_SEARCH_TTL));
             return Ok(synthesized);
         }
@@ -595,7 +685,7 @@ impl AddonClient {
         }
 
         {
-            let mut guard = self.cache.lock().expect("addon cache lock poisoned");
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.manifest = Some((manifest.clone(), Instant::now() + MANIFEST_SEARCH_TTL));
         }
         Ok(manifest)
@@ -651,7 +741,7 @@ impl AddonClient {
 
         let cache_key = endpoint.as_str().to_string();
         {
-            let guard = self.cache.lock().expect("addon cache lock poisoned");
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((tracks, expires_at)) = guard.searches.get(&cache_key) {
                 if *expires_at > Instant::now() {
                     return Ok(tracks.clone());
@@ -678,7 +768,7 @@ impl AddonClient {
         let parsed: SearchResp = read_json_bounded(resp).await?;
 
         {
-            let mut guard = self.cache.lock().expect("addon cache lock poisoned");
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.searches.insert(
                 cache_key,
                 (parsed.tracks.clone(), Instant::now() + MANIFEST_SEARCH_TTL),
@@ -714,7 +804,7 @@ impl AddonClient {
 
         let cache_key = endpoint.as_str().to_string();
         {
-            let guard = self.cache.lock().expect("addon cache lock poisoned");
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((stream, expires_at)) = guard.streams.get(&cache_key) {
                 if *expires_at > Instant::now() {
                     return Ok(stream.clone());
@@ -737,13 +827,14 @@ impl AddonClient {
             Some(stream)
         } else {
             if let Some(err) = stream.error.as_deref().filter(|s| !s.trim().is_empty()) {
-                tracing::debug!(track_id, %err, "Add-on stream returned error");
+                let redacted_err = redact_sensitive_urls(err);
+                tracing::debug!(track_id, err = %redacted_err, "Add-on stream returned error");
             }
             None
         };
 
         {
-            let mut guard = self.cache.lock().expect("addon cache lock poisoned");
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .streams
                 .insert(cache_key, (result.clone(), Instant::now() + STREAM_TTL));
@@ -959,5 +1050,29 @@ mod tests {
 
         // Internal test helper still allows loopback for mock server tests.
         assert!(AddonClient::new_allowing_loopback("http://127.0.0.1:8080/manifest.json").is_ok());
+    }
+
+    #[test]
+    fn test_redact_sensitive_urls_strips_paths_queries_and_credentials() {
+        let msg = "error sending request for url (https://addon.example.com/secret-token-xyz/search?q=test&key=999): connection refused";
+        assert_eq!(
+            redact_sensitive_urls(msg),
+            "error sending request for url (https://addon.example.com/<redacted>): connection refused"
+        );
+
+        let with_creds = "Failed contacting https://user:supersecret@my.addon.io:8443/v1/private/manifest.json.";
+        assert_eq!(
+            redact_sensitive_urls(with_creds),
+            "Failed contacting https://my.addon.io:8443/<redacted>."
+        );
+
+        let origin_only = "Reachable host: https://addon.example.com/";
+        assert_eq!(
+            redact_sensitive_urls(origin_only),
+            "Reachable host: https://addon.example.com"
+        );
+
+        let plain = "No URLs here at all";
+        assert_eq!(redact_sensitive_urls(plain), plain);
     }
 }

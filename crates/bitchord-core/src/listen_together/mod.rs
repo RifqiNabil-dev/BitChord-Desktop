@@ -183,7 +183,8 @@ struct Ctx {
 
 impl Ctx {
     fn set_state(&self, next: ListenTogetherState) {
-        if let Ok(mut guard) = self.state.write() {
+        {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             if *guard == next {
                 return;
             }
@@ -194,11 +195,12 @@ impl Ctx {
     }
 
     fn update_participants(&self, count: u32) {
-        let next = match self.state.read().map(|g| g.clone()) {
-            Ok(ListenTogetherState::Hosting { room_code, .. }) => {
+        let current = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let next = match current {
+            ListenTogetherState::Hosting { room_code, .. } => {
                 ListenTogetherState::Hosting { room_code, participants: count }
             }
-            Ok(ListenTogetherState::Joined { room_code, host_name, .. }) => {
+            ListenTogetherState::Joined { room_code, host_name, .. } => {
                 ListenTogetherState::Joined { room_code, host_name, participants: count }
             }
             _ => return,
@@ -247,8 +249,8 @@ impl ListenTogetherManager {
         self.ctx
             .state
             .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Custom relay URL override (`None` = use the built-in default).
@@ -301,7 +303,7 @@ impl ListenTogetherManager {
     }
 
     fn stop_session(&self) {
-        let prev = self.session.lock().ok().and_then(|mut s| s.take());
+        let prev = self.session.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(sess) = prev {
             sess.leave.notify_one();
             // Give the task a moment to say goodbye, then hard-abort.
@@ -338,9 +340,7 @@ impl ListenTogetherManager {
         let handle = tokio::spawn(async move {
             session_main(ctx, role, url, name, leave_task).await;
         });
-        if let Ok(mut slot) = self.session.lock() {
-            *slot = Some(Session { handle, leave });
-        }
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(Session { handle, leave });
 
         let deadline = Instant::now() + CONNECT_TIMEOUT + Duration::from_secs(3);
         loop {

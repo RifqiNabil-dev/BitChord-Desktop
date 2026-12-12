@@ -21,8 +21,8 @@ use url::Url;
 
 use crate::addons::matcher::{build_queries, MatchConfig, TrackMatcher};
 use crate::addons::{
-    validate_public_http_url, validate_public_http_url_and_dns, AddonClient, AddonQualityTier,
-    ADDON_TIMEOUT_SECS,
+    redact_sensitive_urls, validate_public_http_url, validate_public_http_url_and_dns, AddonClient,
+    AddonQualityTier, ADDON_TIMEOUT_SECS,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::innertube::{InnerTubeClient, ResolvedInnerTubeStream};
@@ -418,7 +418,7 @@ impl SourceResolver {
         let mut guard = self
             .cooldowns
             .lock()
-            .expect("addon cooldowns lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if let Some(&until) = guard.get(addon_id) {
             if until > now {
@@ -434,7 +434,7 @@ impl SourceResolver {
         let mut guard = self
             .cooldowns
             .lock()
-            .expect("addon cooldowns lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         guard.insert(
             addon_id.to_string(),
             Instant::now() + Duration::from_secs(ADDON_NETWORK_COOLDOWN_SECS),
@@ -446,12 +446,12 @@ impl SourceResolver {
         let mut guard = self
             .cooldowns
             .lock()
-            .expect("addon cooldowns lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         guard.remove(addon_id);
     }
 
     fn get_or_create_client(&self, base_url: &str) -> CoreResult<AddonClient> {
-        let mut guard = self.clients.lock().expect("addon clients lock poisoned");
+        let mut guard = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get(base_url) {
             return Ok(existing.clone());
         }
@@ -524,12 +524,13 @@ impl SourceResolver {
                     tracing::debug!(addon_id = %addon.id, title = %track.title, "Add-on returned no matching candidate");
                 }
                 Err(err) => {
+                    let redacted_err = redact_sensitive_urls(&err.to_string());
                     if is_network_or_timeout_error(&err) {
                         self.mark_network_cooldown(&addon.id);
                         any_network_failure = true;
-                        last_network_message = Some(err.to_string());
+                        last_network_message = Some(redacted_err.clone());
                     }
-                    tracing::warn!(addon_id = %addon.id, %err, "Add-on failed; continuing to next source");
+                    tracing::warn!(addon_id = %addon.id, err = %redacted_err, "Add-on failed; continuing to next source");
                     last_error = Some(err);
                 }
             }
@@ -662,11 +663,12 @@ impl SourceResolver {
                 }
                 Err(err) => {
                     let is_net = is_network_or_timeout_error(&err);
+                    let redacted_err = redact_sensitive_urls(&err.to_string());
                     tracing::warn!(
                         addon_id = %addon.id,
                         query = %q,
                         is_network_error = is_net,
-                        %err,
+                        err = %redacted_err,
                         "Add-on search query failed"
                     );
                     last_search_err = Some(err);

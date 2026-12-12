@@ -557,6 +557,33 @@ pub async fn switch_current_track_to_youtube(
         .map_err(Into::into)
 }
 
+const YOUTUBE_LOGIN_ALLOWED_HOSTS: &[&str] = &[
+    "accounts.google.com",
+    "accounts.youtube.com",
+    "music.youtube.com",
+    "www.youtube.com",
+    "youtube.com",
+    "consent.youtube.com",
+];
+
+const SPOTIFY_LOGIN_ALLOWED_HOSTS: &[&str] = &[
+    "accounts.spotify.com",
+    "open.spotify.com",
+    "login.spotify.com",
+    "www.spotify.com",
+];
+
+fn is_allowed_oauth_navigation(url: &Url, allowed_hosts: &[&str]) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    allowed_hosts.iter().any(|allowed| normalized == *allowed)
+}
+
 #[tauri::command]
 pub async fn open_youtube_login(
     app: AppHandle,
@@ -598,6 +625,17 @@ pub async fn open_youtube_login(
         .incognito(true)
         .center()
         .user_agent(WEB_USER_AGENT)
+        .on_navigation(|url| {
+            let allowed = is_allowed_oauth_navigation(url, YOUTUBE_LOGIN_ALLOWED_HOSTS);
+            if !allowed {
+                tracing::warn!(
+                    scheme = %url.scheme(),
+                    host = ?url.host_str(),
+                    "Blocked external navigation in YouTube login window"
+                );
+            }
+            allowed
+        })
         .build()
         .map_err(|e| IpcError {
             code: "WINDOW_ERROR".to_string(),
@@ -744,6 +782,17 @@ pub async fn open_spotify_login(
     .incognito(true)
     .center()
     .user_agent(WEB_USER_AGENT)
+    .on_navigation(|url| {
+        let allowed = is_allowed_oauth_navigation(url, SPOTIFY_LOGIN_ALLOWED_HOSTS);
+        if !allowed {
+            tracing::warn!(
+                scheme = %url.scheme(),
+                host = ?url.host_str(),
+                "Blocked external navigation in Spotify login window"
+            );
+        }
+        allowed
+    })
     .build()
     .map_err(|e| IpcError {
         code: "WINDOW_ERROR".to_string(),
@@ -1385,5 +1434,68 @@ pub fn update_lyrics_sources_config(
 pub fn reveal_main_window(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         crate::reveal_main_window_impl(&win, "frontend");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_navigation_allowlists_enforce_https_and_official_hosts() {
+        for raw in [
+            "https://accounts.google.com/ServiceLogin",
+            "https://accounts.youtube.com/accounts/SetSID",
+            "https://music.youtube.com/",
+            "https://www.youtube.com/signin",
+            "https://youtube.com/",
+            "https://consent.youtube.com/m",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                is_allowed_oauth_navigation(&url, YOUTUBE_LOGIN_ALLOWED_HOSTS),
+                "expected YouTube OAuth URL to be allowed: {raw}"
+            );
+        }
+
+        for raw in [
+            "http://accounts.google.com/ServiceLogin",
+            "https://evil.example.com/",
+            "https://accounts.google.com.evil.com/",
+            "https://open.spotify.com/",
+            "javascript:alert(1)",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                !is_allowed_oauth_navigation(&url, YOUTUBE_LOGIN_ALLOWED_HOSTS),
+                "expected URL to be blocked for YouTube login: {raw}"
+            );
+        }
+
+        for raw in [
+            "https://accounts.spotify.com/en/login",
+            "https://open.spotify.com/",
+            "https://login.spotify.com/v1/login",
+            "https://www.spotify.com/",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                is_allowed_oauth_navigation(&url, SPOTIFY_LOGIN_ALLOWED_HOSTS),
+                "expected Spotify OAuth URL to be allowed: {raw}"
+            );
+        }
+
+        for raw in [
+            "http://accounts.spotify.com/en/login",
+            "https://evil.example.com/",
+            "https://accounts.spotify.com.evil.com/",
+            "https://accounts.google.com/",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                !is_allowed_oauth_navigation(&url, SPOTIFY_LOGIN_ALLOWED_HOSTS),
+                "expected URL to be blocked for Spotify login: {raw}"
+            );
+        }
     }
 }
