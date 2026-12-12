@@ -339,6 +339,7 @@ async fn session_main(
         Role::Guest { code } => Some(code.clone()),
         Role::Host => None,
     };
+    let mut host_token: Option<String> = None;
     let mut attempt: u32 = 0;
     let mut ever_registered = false;
 
@@ -355,6 +356,7 @@ async fn session_main(
                     &ctx,
                     &role,
                     &mut room_code,
+                    &mut host_token,
                     &name,
                     ws,
                     &apply_tx,
@@ -409,6 +411,7 @@ async fn run_connection(
     ctx: &Arc<Ctx>,
     role: &Role,
     room_code: &mut Option<String>,
+    host_token: &mut Option<String>,
     name: &str,
     ws: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -421,7 +424,7 @@ async fn run_connection(
     let is_host = matches!(role, Role::Host);
 
     let hello = if is_host {
-        json!({"type": "create", "name": name, "room": room_code})
+        build_create_payload(name, room_code.as_deref(), host_token.as_deref())
     } else {
         json!({"type": "join", "name": name, "room": room_code})
     };
@@ -537,6 +540,13 @@ async fn run_connection(
                     "created" => {
                         let code = v.get("room").and_then(Value::as_str).unwrap_or_default().to_string();
                         *room_code = Some(code.clone());
+                        if let Some(token) = v
+                            .get("hostToken")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                        {
+                            *host_token = Some(token.to_string());
+                        }
                         registered = true;
                         *ever_registered = true;
                         ctx.set_state(ListenTogetherState::Hosting {
@@ -606,6 +616,18 @@ async fn run_connection(
             }
         }
     }
+}
+
+fn build_create_payload(
+    name: &str,
+    room_code: Option<&str>,
+    host_token: Option<&str>,
+) -> Value {
+    let mut payload = json!({"type": "create", "name": name, "room": room_code});
+    if let Some(token) = host_token {
+        payload["hostToken"] = json!(token);
+    }
+    payload
 }
 
 async fn send_sync<S>(sink: &mut S, event: &SyncEvent) -> bool
@@ -1001,5 +1023,19 @@ mod tests {
         assert_eq!(state, ListenTogetherState::default());
         assert!(mgr.session.lock().unwrap().is_none());
         rt.shutdown_background();
+    }
+
+    #[test]
+    fn test_build_create_payload_includes_host_token_on_reconnect() {
+        let initial = build_create_payload("Alice", None, None);
+        assert_eq!(initial["type"], "create");
+        assert_eq!(initial["name"], "Alice");
+        assert!(initial["room"].is_null());
+        assert!(initial.get("hostToken").is_none());
+
+        let reconnect = build_create_payload("Alice", Some("BC-ABCD"), Some("0123456789abcdef0123456789abcdef"));
+        assert_eq!(reconnect["type"], "create");
+        assert_eq!(reconnect["room"], "BC-ABCD");
+        assert_eq!(reconnect["hostToken"], "0123456789abcdef0123456789abcdef");
     }
 }
