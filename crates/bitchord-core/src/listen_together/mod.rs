@@ -246,10 +246,20 @@ impl ListenTogetherManager {
             sess.leave.notify_one();
             // Give the task a moment to say goodbye, then hard-abort.
             let handle = sess.handle;
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                handle.abort();
-            });
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => {
+                    rt.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        handle.abort();
+                    });
+                }
+                Err(_) => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(500));
+                        handle.abort();
+                    });
+                }
+            }
         }
     }
 
@@ -954,5 +964,29 @@ mod tests {
         assert_eq!(mgr.effective_relay_url().unwrap(), "wss://my.host/ws");
         mgr.update_relay_url(None).unwrap();
         assert_eq!(mgr.effective_relay_url().unwrap(), DEFAULT_LISTEN_TOGETHER_RELAY_URL);
+    }
+
+    #[test]
+    fn test_leave_room_without_tokio_runtime_does_not_panic() {
+        let engine = Arc::new(PlayerEngine::new_in_memory().unwrap());
+        let mgr = Arc::new(ListenTogetherManager::new(engine));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let leave = Arc::new(Notify::new());
+        let leave_task = Arc::clone(&leave);
+        let handle = rt.spawn(async move {
+            leave_task.notified().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        *mgr.session.lock().unwrap() = Some(Session { handle, leave });
+
+        let mgr_clone = Arc::clone(&mgr);
+        let state = std::thread::spawn(move || mgr_clone.leave_room())
+            .join()
+            .expect("leave_room should not panic outside a Tokio runtime");
+
+        assert_eq!(state, ListenTogetherState::default());
+        assert!(mgr.session.lock().unwrap().is_none());
+        rt.shutdown_background();
     }
 }

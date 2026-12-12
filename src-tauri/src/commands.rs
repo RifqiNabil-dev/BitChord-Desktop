@@ -1327,8 +1327,10 @@ pub async fn join_listen_together_room(
 }
 
 #[tauri::command]
-pub fn leave_listen_together_room(state: State<'_, AppState>) -> ListenTogetherState {
-    state.listen_together.leave_room()
+pub async fn leave_listen_together_room(
+    state: State<'_, AppState>,
+) -> Result<ListenTogetherState, IpcError> {
+    Ok(state.listen_together.leave_room())
 }
 
 #[tauri::command]
