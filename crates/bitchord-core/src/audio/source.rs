@@ -36,6 +36,10 @@ pub enum AudioSourceSpec {
         claimed_bitrate_kbps: Option<u32>,
         hint_extension: Option<String>,
         loudness_db: Option<f32>,
+        /// When `true`, private/LAN/loopback addresses are permitted **only** for the origin of
+        /// `url` (used for user-configured WebDAV shares). Redirects to any other origin must
+        /// pass the full public-SSRF policy. Defaults to `false` everywhere except WebDAV.
+        allow_private_origin: bool,
     },
     File {
         path: PathBuf,
@@ -265,14 +269,35 @@ fn parse_content_range(header_val: &str) -> (Option<u64>, Option<u64>) {
 /// Maximum number of HTTP redirect hops followed manually for audio streams.
 const MAX_REDIRECT_HOPS: usize = 5;
 
-async fn validate_stream_url(url: &url::Url, allow_private: bool) -> io::Result<()> {
-    if allow_private {
+fn is_dot_local_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let n = d.trim_end_matches('.').to_ascii_lowercase();
+            n == "local" || n.ends_with(".local")
+        }
+        _ => false,
+    }
+}
+
+/// Validates a stream URL. Private/LAN addresses are allowed only when `private_origin`
+/// matches the origin of `url`; everything else needs full public SSRF validation.
+async fn validate_stream_url(
+    url: &url::Url,
+    private_origin: Option<&url::Origin>,
+) -> io::Result<()> {
+    if private_origin.is_some_and(|o| *o == url.origin()) {
         if matches!(url.scheme(), "http" | "https") && url.host().is_some() {
             return Ok(());
         }
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Blocked stream URL: unsupported scheme or missing host",
+        ));
+    }
+    if is_dot_local_host(url) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Blocked SSRF target: .local hosts are not public",
         ));
     }
     crate::addons::validate_public_http_url_and_dns(url)
@@ -286,7 +311,7 @@ async fn resolve_redirect_target(
     base: &url::Url,
     location: &str,
     headers: &mut HeaderMap,
-    allow_private: bool,
+    private_origin: Option<&url::Origin>,
 ) -> io::Result<url::Url> {
     let next = base.join(location).map_err(|e| {
         io::Error::new(
@@ -294,7 +319,7 @@ async fn resolve_redirect_target(
             format!("Invalid redirect Location: {e}"),
         )
     })?;
-    validate_stream_url(&next, allow_private).await?;
+    validate_stream_url(&next, private_origin).await?;
     if next.origin() != base.origin() {
         headers.remove(reqwest::header::AUTHORIZATION);
         headers.remove(reqwest::header::COOKIE);
@@ -310,12 +335,12 @@ async fn send_range_following_redirects(
     url: &str,
     headers: &HeaderMap,
     range_val: &str,
-    allow_private: bool,
+    private_origin: Option<&url::Origin>,
 ) -> io::Result<reqwest::Response> {
     let mut current = url::Url::parse(url).map_err(|e| {
         io::Error::new(io::ErrorKind::PermissionDenied, format!("Invalid stream URL: {e}"))
     })?;
-    validate_stream_url(&current, allow_private).await?;
+    validate_stream_url(&current, private_origin).await?;
     let mut hop_headers = headers.clone();
 
     for _ in 0..=MAX_REDIRECT_HOPS {
@@ -335,7 +360,7 @@ async fn send_range_following_redirects(
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
             .ok_or_else(|| io::Error::other("HTTP redirect without Location header"))?;
-        current = resolve_redirect_target(&current, &location, &mut hop_headers, allow_private)
+        current = resolve_redirect_target(&current, &location, &mut hop_headers, private_origin)
             .await?;
     }
     Err(io::Error::new(
@@ -351,7 +376,7 @@ async fn fetch_chunk_http(    http: &reqwest::Client,
     chunk_size: u64,
     known_total: Option<u64>,
     cancelled: &AtomicBool,
-    allow_private: bool,
+    private_origin: Option<&url::Origin>,
 ) -> io::Result<FetchedChunk> {
     if let Some(total) = known_total {
         if offset >= total {
@@ -410,7 +435,7 @@ async fn fetch_chunk_http(    http: &reqwest::Client,
                 url,
                 headers,
                 range_val.as_str(),
-                allow_private,
+                private_origin,
             )
             .await
             {
@@ -536,7 +561,7 @@ async fn run_prefetch_worker(
     shared: Arc<(Mutex<PrefetchBuffer>, Condvar)>,
     worker_wake: Arc<Notify>,
     cancelled: Arc<AtomicBool>,
-    allow_private: bool,
+    private_origin: Option<url::Origin>,
 ) {
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -580,7 +605,7 @@ async fn run_prefetch_worker(
             chunk_size,
             known_total,
             &cancelled,
-            allow_private,
+            private_origin.as_ref(),
         )
         .await;
 
@@ -647,7 +672,7 @@ async fn run_prefetch_worker(
 pub struct HttpRangeMediaSource {
     rt_handle: tokio::runtime::Handle,
     http: reqwest::Client,
-    allow_private: bool,
+    private_origin: Option<url::Origin>,
     url: String,
     headers: HeaderMap,
     total_len: Option<u64>,
@@ -665,6 +690,7 @@ impl HttpRangeMediaSource {
         url: String,
         raw_headers: &HashMap<String, String>,
         known_content_length: Option<u64>,
+        allow_private_origin: bool,
     ) -> CoreResult<Self> {
         Self::open_with_config(
             rt_handle,
@@ -673,7 +699,7 @@ impl HttpRangeMediaSource {
             known_content_length,
             DEFAULT_HTTP_CHUNK_BYTES,
             MAX_PREFETCH_AHEAD_BYTES,
-            false,
+            allow_private_origin,
         )
     }
 
@@ -684,8 +710,13 @@ impl HttpRangeMediaSource {
         known_content_length: Option<u64>,
         chunk_size: u64,
         max_prefetch_ahead: u64,
-        allow_private: bool,
+        allow_private_origin: bool,
     ) -> CoreResult<Self> {
+        let private_origin: Option<url::Origin> = if allow_private_origin {
+            url::Url::parse(&url).ok().map(|u| u.origin())
+        } else {
+            None
+        };
         let mut client_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(6))
@@ -693,7 +724,9 @@ impl HttpRangeMediaSource {
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(20));
 
-        if !allow_private {
+        // Non-WebDAV streams always use the public-only resolver. WebDAV streams skip it so the
+        // user's LAN origin resolves; cross-origin hops are validated by `validate_stream_url`.
+        if private_origin.is_none() {
             client_builder = client_builder.dns_resolver(Arc::new(crate::addons::PublicOnlyDnsResolver));
         }
 
@@ -724,6 +757,7 @@ impl HttpRangeMediaSource {
             let url_init = url.clone();
             let headers_init = headers.clone();
             let cancelled_init = Arc::clone(&cancelled);
+            let private_origin_init = private_origin.clone();
             rt_handle
                 .block_on(async move {
                     fetch_chunk_http(
@@ -734,7 +768,7 @@ impl HttpRangeMediaSource {
                         chunk_size,
                         known_content_length,
                         &cancelled_init,
-                        allow_private,
+                        private_origin_init.as_ref(),
                     )
                     .await
                 })
@@ -778,8 +812,9 @@ impl HttpRangeMediaSource {
             let shared_w = Arc::clone(&shared);
             let wake_w = Arc::clone(&worker_wake);
             let cancel_w = Arc::clone(&cancelled);
+            let private_w = private_origin.clone();
             Some(rt_handle.spawn(async move {
-                run_prefetch_worker(http_w, url_w, headers_w, shared_w, wake_w, cancel_w, allow_private)
+                run_prefetch_worker(http_w, url_w, headers_w, shared_w, wake_w, cancel_w, private_w)
                     .await;
             }))
         } else {
@@ -789,7 +824,7 @@ impl HttpRangeMediaSource {
         Ok(Self {
             rt_handle,
             http,
-            allow_private,
+            private_origin,
             url,
             headers,
             total_len,
@@ -911,7 +946,7 @@ impl Read for HttpRangeMediaSource {
             let headers = self.headers.clone();
             let chunk_size = self.chunk_size;
             let cancelled = Arc::clone(&self.cancelled);
-            let allow_private = self.allow_private;
+            let private_origin = self.private_origin.clone();
 
             let fetch_res = self.rt_handle.block_on(async move {
                 fetch_chunk_http(
@@ -922,7 +957,7 @@ impl Read for HttpRangeMediaSource {
                     chunk_size,
                     known_total_for_demand,
                     &cancelled,
-                    allow_private,
+                    private_origin.as_ref(),
                 )
                 .await
             });
@@ -1030,6 +1065,7 @@ pub fn open_media_source(
             url,
             headers,
             content_length,
+            allow_private_origin,
             ..
         } => {
             let handle = rt_handle.cloned().ok_or_else(|| {
@@ -1037,7 +1073,13 @@ pub fn open_media_source(
                     "Tokio runtime handle is required to open HTTP audio streams".to_string(),
                 )
             })?;
-            let src = HttpRangeMediaSource::open(handle, url.clone(), headers, *content_length)?;
+            let src = HttpRangeMediaSource::open(
+                handle,
+                url.clone(),
+                headers,
+                *content_length,
+                *allow_private_origin,
+            )?;
             Ok(Box::new(src))
         }
         AudioSourceSpec::File { path, .. } => {
@@ -1388,7 +1430,7 @@ mod tests {
             "ftp://example.com/x",
         ] {
             let mut headers = HeaderMap::new();
-            let err = resolve_redirect_target(&base, bad, &mut headers, false)
+            let err = resolve_redirect_target(&base, bad, &mut headers, None)
                 .await
                 .expect_err(bad);
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{bad}");
@@ -1400,7 +1442,7 @@ mod tests {
         let base = url::Url::parse("https://1.1.1.1/a").unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(reqwest::header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
-        let next = resolve_redirect_target(&base, "https://8.8.8.8/b", &mut headers, false)
+        let next = resolve_redirect_target(&base, "https://8.8.8.8/b", &mut headers, None)
             .await
             .unwrap();
         assert_eq!(next.as_str(), "https://8.8.8.8/b");
@@ -1408,8 +1450,109 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert(reqwest::header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
-        resolve_redirect_target(&base, "/other", &mut headers, false).await.unwrap();
+        resolve_redirect_target(&base, "/other", &mut headers, None).await.unwrap();
         assert!(headers.get(reqwest::header::AUTHORIZATION).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_private_origin_allows_same_origin_but_rejects_cross_origin_private() {
+        let base = url::Url::parse("http://127.0.0.1:8080/dav/a.flac").unwrap();
+        let origin = base.origin();
+
+        let mut headers = HeaderMap::new();
+        let next = resolve_redirect_target(&base, "/dav/b.flac", &mut headers, Some(&origin))
+            .await
+            .expect("same-origin loopback redirect allowed");
+        assert_eq!(next.as_str(), "http://127.0.0.1:8080/dav/b.flac");
+
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://192.168.1.5/x",
+            "http://10.0.0.5/x",
+            "http://127.0.0.1:9999/x",
+            "http://nas.local/x",
+            "http://localhost:8080/x",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(reqwest::header::AUTHORIZATION, HeaderValue::from_static("Basic x"));
+            let err = resolve_redirect_target(&base, bad, &mut headers, Some(&origin))
+                .await
+                .expect_err(bad);
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{bad}");
+        }
+
+        // Cross-origin redirect to a public host strips credentials.
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, HeaderValue::from_static("Basic x"));
+        headers.insert(reqwest::header::COOKIE, HeaderValue::from_static("a=b"));
+        headers.insert(
+            reqwest::header::PROXY_AUTHORIZATION,
+            HeaderValue::from_static("Basic y"),
+        );
+        resolve_redirect_target(&base, "https://8.8.8.8/x", &mut headers, Some(&origin))
+            .await
+            .unwrap();
+        assert!(headers.get(reqwest::header::AUTHORIZATION).is_none());
+        assert!(headers.get(reqwest::header::COOKIE).is_none());
+        assert!(headers.get(reqwest::header::PROXY_AUTHORIZATION).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_allow_private_origin_plays_loopback_and_blocks_metadata_redirect() {
+        // Same-origin loopback playback works with allow_private_origin = true...
+        let payload = Arc::new(deterministic_bytes(40_000));
+        let (url, _count, server) =
+            spawn_mock_range_server(Arc::clone(&payload), Duration::ZERO, None).await;
+        let rt_handle = tokio::runtime::Handle::current();
+        let (url_ok, handle_ok) = (url.clone(), rt_handle.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut src = HttpRangeMediaSource::open(
+                handle_ok,
+                url_ok,
+                &HashMap::new(),
+                Some(40_000),
+                true,
+            )
+            .expect("loopback origin allowed");
+            let mut out = vec![0u8; 1024];
+            src.read_exact(&mut out).unwrap();
+        })
+        .await
+        .unwrap();
+
+        // ...but the same URL is refused when allow_private_origin = false.
+        let (url_bad, handle_bad) = (url.clone(), rt_handle.clone());
+        let res = tokio::task::spawn_blocking(move || {
+            HttpRangeMediaSource::open(handle_bad, url_bad, &HashMap::new(), None, false)
+        })
+        .await
+        .unwrap();
+        assert!(res.is_err());
+        server.abort();
+
+        // A loopback server redirecting to cloud metadata must be rejected.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirector = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let redirect_url = format!("http://{addr}/a.flac");
+        let res = tokio::task::spawn_blocking(move || {
+            HttpRangeMediaSource::open(rt_handle, redirect_url, &HashMap::new(), None, true)
+        })
+        .await
+        .unwrap();
+        let err = res.err().expect("metadata redirect must be rejected");
+        assert!(err.to_string().contains("SSRF") || err.to_string().contains("Blocked"), "{err}");
+        redirector.abort();
     }
 
     #[test]
@@ -1417,7 +1560,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let handle = rt.handle().clone();
         let res = std::thread::spawn(move || {
-            HttpRangeMediaSource::open(handle, "http://127.0.0.1:1/x".into(), &HashMap::new(), None)
+            HttpRangeMediaSource::open(handle, "http://127.0.0.1:1/x".into(), &HashMap::new(), None, false)
         })
         .join()
         .unwrap();

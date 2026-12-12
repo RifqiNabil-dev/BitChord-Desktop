@@ -190,6 +190,40 @@ fn cache_key_part(s: &str) -> String {
     s.trim().to_lowercase()
 }
 
+/// Returns `true` only for `https` URLs without userinfo whose host is `apple.com` or `*.apple.com`.
+pub fn is_allowed_apple_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "apple.com" || host.ends_with(".apple.com")
+}
+
+/// Reads a response body chunk-by-chunk, returning `Ok(None)` as soon as `max_bytes` is exceeded
+/// (checking `Content-Length` first) so oversized bodies are never fully buffered.
+async fn read_body_bounded(mut resp: reqwest::Response, max_bytes: usize) -> CoreResult<Option<Vec<u8>>> {
+    if resp.content_length().is_some_and(|l| l > max_bytes as u64) {
+        return Ok(None);
+    }
+    let cap = resp
+        .content_length()
+        .map_or(0, |l| (l as usize).min(max_bytes));
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Some(buf))
+}
+
 /// Lightweight Apple Music public-metadata client.
 #[derive(Clone)]
 pub struct AppleMusicClient {
@@ -200,6 +234,13 @@ impl AppleMusicClient {
     pub fn new() -> CoreResult<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 || !is_allowed_apple_url(attempt.url().as_str()) {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
             .user_agent(APPLE_USER_AGENT)
             .build()?;
         Ok(Self { http })
@@ -231,14 +272,17 @@ impl AppleMusicClient {
     }
 
     async fn fetch_server_data(&self, url: &str) -> CoreResult<Option<Value>> {
+        if !is_allowed_apple_url(url) {
+            tracing::debug!(url, "refusing Apple Music fetch for non-apple.com URL");
+            return Ok(None);
+        }
         let resp = self.http.get(url).send().await?;
         if !resp.status().is_success() {
             return Ok(None);
         }
-        let bytes = resp.bytes().await?;
-        if bytes.len() > MAX_PAGE_BYTES {
+        let Some(bytes) = read_body_bounded(resp, MAX_PAGE_BYTES).await? else {
             return Ok(None);
-        }
+        };
         let html = String::from_utf8_lossy(&bytes);
         Ok(extract_server_data(&html))
     }
@@ -360,6 +404,81 @@ impl AppleMusicClient {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn test_apple_url_host_validation() {
+        for ok in [
+            "https://music.apple.com/us/artist/x/1",
+            "https://itunes.apple.com/lookup",
+            "https://apple.com/a",
+        ] {
+            assert!(is_allowed_apple_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://music.apple.com/a",
+            "https://apple.com.evil.com/a",
+            "https://evilapple.com/a",
+            "https://music.apple.com@evil.com/a",
+            "https://u:p@music.apple.com/a",
+            "https://127.0.0.1/a",
+            "https://169.254.169.254/",
+            "ftp://music.apple.com/a",
+        ] {
+            assert!(!is_allowed_apple_url(bad), "{bad}");
+        }
+    }
+
+    async fn serve_once(body: Vec<u8>, chunked: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                if chunked {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                        .await;
+                    for part in body.chunks(1024) {
+                        let head = format!("{:x}\r\n", part.len());
+                        if s.write_all(head.as_bytes()).await.is_err()
+                            || s.write_all(part).await.is_err()
+                            || s.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let _ = s.write_all(b"0\r\n\r\n").await;
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                }
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn test_read_body_bounded_limits() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Within limit.
+        let url = serve_once(vec![7u8; 500], false).await;
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(read_body_bounded(resp, 1000).await.unwrap().unwrap().len(), 500);
+        // Content-Length above limit.
+        let url = serve_once(vec![7u8; 5000], false).await;
+        let resp = client.get(&url).send().await.unwrap();
+        assert!(read_body_bounded(resp, 1000).await.unwrap().is_none());
+        // Chunked (no Content-Length) body exceeding limit.
+        let url = serve_once(vec![7u8; 5000], true).await;
+        let resp = client.get(&url).send().await.unwrap();
+        assert!(read_body_bounded(resp, 1000).await.unwrap().is_none());
+    }
 
     #[test]
     fn test_extract_and_parse_artist_page() {

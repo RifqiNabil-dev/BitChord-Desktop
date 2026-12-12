@@ -32,6 +32,24 @@ pub fn generate_cpn() -> String {
         .collect()
 }
 
+/// Returns `true` only for `https` URLs without userinfo whose host is `youtube.com`,
+/// `*.youtube.com`, `google.com` or `*.google.com`.
+pub fn is_allowed_youtube_tracking_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ["youtube.com", "google.com"]
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
 /// Extracts `playbackTracking.videostatsPlaybackUrl/WatchtimeUrl.baseUrl` from a player response.
 pub fn extract_tracking_urls(player: &Value) -> PlaybackTrackingUrls {
     let get = |key: &str| {
@@ -39,7 +57,7 @@ pub fn extract_tracking_urls(player: &Value) -> PlaybackTrackingUrls {
             .pointer(&format!("/playbackTracking/{key}/baseUrl"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| s.starts_with("https://"))
+            .filter(|s| is_allowed_youtube_tracking_url(s))
             .map(str::to_string)
     };
     PlaybackTrackingUrls {
@@ -125,8 +143,18 @@ impl InnerTubeClient {
     }
 
     async fn send_tracking_ping(&self, url: &str, params: &[(&str, String)]) -> CoreResult<()> {
-        let mut req = self
-            .http
+        if !is_allowed_youtube_tracking_url(url) {
+            return Err(CoreError::InnerTube(
+                "refusing tracking ping to non-Google/YouTube host".to_string(),
+            ));
+        }
+        // Dedicated client that never follows redirects, so credentials cannot be forwarded.
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(12))
+            .user_agent(WEB_USER_AGENT)
+            .build()?;
+        let mut req = http
             .get(url)
             .query(params)
             .header(USER_AGENT, WEB_USER_AGENT)
@@ -156,6 +184,36 @@ impl InnerTubeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_tracking_url_host_validation() {
+        for ok in [
+            "https://s.youtube.com/api/stats/playback?docid=x",
+            "https://music.youtube.com/api/stats/watchtime",
+            "https://youtube.com/a",
+            "https://www.google.com/a",
+        ] {
+            assert!(is_allowed_youtube_tracking_url(ok), "{ok}");
+        }
+        for bad in [
+            "https://evil.example.com/a",
+            "https://youtube.com.evil.com/a",
+            "https://evilyoutube.com/a",
+            "http://s.youtube.com/a",
+            "https://user:pw@s.youtube.com/a",
+            "https://s.youtube.com@evil.com/a",
+            "https://127.0.0.1/a",
+            "not a url",
+        ] {
+            assert!(!is_allowed_youtube_tracking_url(bad), "{bad}");
+        }
+        let v = json!({"playbackTracking": {
+            "videostatsPlaybackUrl": {"baseUrl": "https://evil.example.com/p"},
+            "videostatsWatchtimeUrl": {"baseUrl": "https://youtube.com.evil.com/w"}
+        }});
+        let urls = extract_tracking_urls(&v);
+        assert!(urls.playback_url.is_none() && urls.watchtime_url.is_none());
+    }
 
     #[test]
     fn test_extract_tracking_urls_and_cpn() {

@@ -1066,13 +1066,54 @@ pub async fn fetch_genius(
         }
     }
     let url = song_url?;
+    if !is_allowed_genius_url(&url) {
+        return None;
+    }
     let html_resp = genius_http.get(&url).send().await.ok()?;
     if !html_resp.status().is_success() {
         return None;
     }
-    let html = html_resp.text().await.ok()?;
+    let bytes = read_body_bounded(html_resp, MAX_GENIUS_HTML_BYTES).await?;
+    let html = String::from_utf8_lossy(&bytes);
     let extracted = extract_genius_lyrics_html(&html)?;
     parse_plain_lyrics(&extracted, "genius")
+}
+
+/// Maximum Genius lyrics page size read into memory.
+pub(crate) const MAX_GENIUS_HTML_BYTES: usize = 2 * 1024 * 1024;
+
+/// Returns `true` only for `https` URLs without userinfo whose host is `genius.com` or `*.genius.com`.
+pub(crate) fn is_allowed_genius_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "genius.com" || host.ends_with(".genius.com")
+}
+
+/// Chunked body read that aborts (returns `None`) once `max_bytes` is exceeded; checks
+/// `Content-Length` first so oversized bodies are never fully buffered.
+pub(crate) async fn read_body_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    if resp.content_length().is_some_and(|l| l > max_bytes as u64) {
+        return None;
+    }
+    let cap = resp
+        .content_length()
+        .map_or(0, |l| (l as usize).min(max_bytes));
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
 }
 
 /// Extracts lyrics text from Genius `data-lyrics-container="true"` (or `div.lyrics`) HTML blocks.
@@ -1394,6 +1435,80 @@ pub async fn run_configured_lyrics_race(
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn test_genius_url_host_validation() {
+        for ok in [
+            "https://genius.com/Artist-song-lyrics",
+            "https://www.genius.com/x",
+            "https://api.genius.com/x",
+        ] {
+            assert!(is_allowed_genius_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://genius.com/x",
+            "https://genius.com.evil.com/x",
+            "https://notgenius.com/x",
+            "https://genius.com@evil.com/x",
+            "https://u:p@genius.com/x",
+            "https://169.254.169.254/",
+            "file:///etc/passwd",
+        ] {
+            assert!(!is_allowed_genius_url(bad), "{bad}");
+        }
+    }
+
+    async fn serve_body(body: Vec<u8>, chunked: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                if chunked {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                        .await;
+                    for part in body.chunks(4096) {
+                        let head = format!("{:x}\r\n", part.len());
+                        if s.write_all(head.as_bytes()).await.is_err()
+                            || s.write_all(part).await.is_err()
+                            || s.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let _ = s.write_all(b"0\r\n\r\n").await;
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                }
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn test_genius_read_body_bounded() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = serve_body(vec![1u8; 1000], false).await;
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(read_body_bounded(resp, 2000).await.unwrap().len(), 1000);
+
+        let big = MAX_GENIUS_HTML_BYTES + 1;
+        let url = serve_body(vec![1u8; big], false).await;
+        let resp = client.get(&url).send().await.unwrap();
+        assert!(read_body_bounded(resp, MAX_GENIUS_HTML_BYTES).await.is_none());
+
+        let url = serve_body(vec![1u8; big], true).await;
+        let resp = client.get(&url).send().await.unwrap();
+        assert!(read_body_bounded(resp, MAX_GENIUS_HTML_BYTES).await.is_none());
+    }
 
     fn sample_query(duration_ms: Option<u64>) -> NormalizedLyricsQuery {
         NormalizedLyricsQuery {

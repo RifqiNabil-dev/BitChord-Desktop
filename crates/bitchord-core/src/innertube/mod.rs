@@ -98,12 +98,24 @@ impl SearchFilter {
 }
 
 /// Optional authenticated session credentials for signed-in YouTube Music requests.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct InnerTubeAuth {
     pub cookie: String,
     pub data_sync_id: Option<String>,
     pub page_id: Option<String>,
     pub auth_user: Option<String>,
+}
+
+impl std::fmt::Debug for InnerTubeAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cookie = if self.cookie.is_empty() { "" } else { "[REDACTED]" };
+        f.debug_struct("InnerTubeAuth")
+            .field("cookie", &cookie)
+            .field("data_sync_id", &self.data_sync_id)
+            .field("page_id", &self.page_id)
+            .field("auth_user", &self.auth_user)
+            .finish()
+    }
 }
 
 /// Computes `SAPISIDHASH <ts>_<sha1_hex("<ts> <sapisid> <origin>")>`.
@@ -1174,6 +1186,22 @@ fn find_json_string_field(val: &Value, target_key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_innertube_auth_debug_redacts_cookie() {
+        let auth = InnerTubeAuth {
+            cookie: "SAPISID=super-secret-value; SID=abc".to_string(),
+            auth_user: Some("0".to_string()),
+            ..Default::default()
+        };
+        let dbg = format!("{auth:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("super-secret-value"));
+        assert!(!dbg.contains("SID=abc"));
+
+        let empty = format!("{:?}", InnerTubeAuth::default());
+        assert!(!empty.contains("[REDACTED]"));
+    }
 
     #[test]
     fn test_sapisid_extraction_and_hash() {

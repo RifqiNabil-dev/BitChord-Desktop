@@ -385,6 +385,7 @@ fn resolved_source_to_audio_spec(resolved: ResolvedSource) -> AudioSourceSpec {
                     Some(ext)
                 },
                 loudness_db: None,
+                allow_private_origin: false,
             }
         }
         ResolvedSource::InnerTube(stream) => {
@@ -409,6 +410,7 @@ fn resolved_source_to_audio_spec(resolved: ResolvedSource) -> AudioSourceSpec {
                 claimed_bitrate_kbps: Some(stream.bitrate_kbps),
                 hint_extension: ext,
                 loudness_db: stream.loudness_db,
+                allow_private_origin: false,
             }
         }
     }

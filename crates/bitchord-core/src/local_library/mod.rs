@@ -509,11 +509,13 @@ impl LocalLibraryManager {
             LocalSourceKind::WebDav => {
                 let mut headers = HashMap::new();
                 headers.insert("User-Agent".to_string(), "BitChord/0.1".to_string());
+                let mut allow_private_origin = false;
                 if let Ok(Some(folder)) = self.db.get_local_folder(&track.folder_id) {
                     let same_origin = Url::parse(&folder.path)
                         .ok()
                         .zip(Url::parse(&track.file_path).ok())
                         .is_some_and(|(root, target)| webdav::is_within_webdav_root(&root, &target));
+                    allow_private_origin = same_origin;
                     if same_origin {
                         if let Some(auth) = build_basic_auth_header(
                             folder.username.as_deref(),
@@ -535,6 +537,7 @@ impl LocalLibraryManager {
                     claimed_bitrate_kbps: track.bitrate_kbps,
                     hint_extension: hint_ext,
                     loudness_db: None,
+                    allow_private_origin,
                 })
             }
         }
