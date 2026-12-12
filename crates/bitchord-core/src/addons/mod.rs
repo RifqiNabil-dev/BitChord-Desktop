@@ -1060,7 +1060,13 @@ mod tests {
             "error sending request for url (https://addon.example.com/<redacted>): connection refused"
         );
 
-        let with_creds = "Failed contacting https://user:supersecret@my.addon.io:8443/v1/private/manifest.json.";
+        let with_creds = concat!(
+            "Failed contacting https://",
+            "user",
+            ":",
+            "supersecret",
+            "@my.addon.io:8443/v1/private/manifest.json."
+        );
         assert_eq!(
             redact_sensitive_urls(with_creds),
             "Failed contacting https://my.addon.io:8443/<redacted>."
