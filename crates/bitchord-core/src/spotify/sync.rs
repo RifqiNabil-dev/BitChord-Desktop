@@ -145,10 +145,7 @@ fn single_artist_matches(sp_artist: &str, cand_artist: &str) -> bool {
         (&b_words, &a_words)
     };
     let shorter_char_len: usize = shorter.iter().map(|w| w.chars().count()).sum();
-    if shorter_char_len >= 4 && shorter.iter().all(|w| longer.contains(w)) {
-        return true;
-    }
-    false
+    shorter_char_len >= 4 && shorter.iter().all(|w| longer.contains(w))
 }
 
 /// Strictly verifies that a YouTube Music candidate shares at least one normalized artist

@@ -489,7 +489,7 @@ pub fn parse_pathfinder_tracks_page(val: &Value) -> CoreResult<(Vec<SpotifyTrack
                 sources
                     .iter()
                     .filter_map(|s| s.get("url").and_then(Value::as_str))
-                    .last()
+                    .next_back()
                     .map(ToString::to_string)
             });
         let duration_ms = data
@@ -590,7 +590,7 @@ pub fn parse_pathfinder_liked_page(val: &Value) -> CoreResult<(Vec<SpotifyTrack>
                 sources
                     .iter()
                     .filter_map(|s| s.get("url").and_then(Value::as_str))
-                    .last()
+                    .next_back()
                     .map(ToString::to_string)
             });
         let duration_ms = data

@@ -2,7 +2,8 @@ use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
 use chrono::Utc;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RANGE, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, RANGE, USER_AGENT};
+use reqwest::redirect::Policy;
 use reqwest::Method;
 use url::Url;
 
@@ -14,6 +15,67 @@ use crate::models::{LocalFolder, LocalSourceKind, LocalTrack};
 const MAX_WEBDAV_DEPTH: usize = 8;
 const MAX_WEBDAV_FILES: usize = 5000;
 const WEBDAV_PROBE_BYTES: u64 = 131_072; // 128 KiB initial header/tag probe
+const MAX_WEBDAV_REDIRECTS: usize = 5;
+
+fn is_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn build_no_redirect_client() -> CoreResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .map_err(CoreError::Network)
+}
+
+async fn send_propfind_safe(
+    client: &reqwest::Client,
+    propfind_method: &Method,
+    initial_url: Url,
+    auth_header: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    let mut current_url = initial_url;
+    let mut current_auth = auth_header.map(str::to_string);
+
+    for _hop in 0..=MAX_WEBDAV_REDIRECTS {
+        let mut req = client
+            .request(propfind_method.clone(), current_url.clone())
+            .timeout(Duration::from_secs(15))
+            .header("Depth", "1")
+            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+            .header(USER_AGENT, "BitChord/0.1")
+            .body(PROPFIND_BODY);
+        if let Some(auth) = current_auth.as_deref() {
+            req = req.header(AUTHORIZATION, auth);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("WebDAV PROPFIND failed for {current_url}: {e}"))?;
+
+        if resp.status().is_redirection() {
+            if let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
+                let next_url = current_url
+                    .join(loc)
+                    .map_err(|e| format!("Invalid WebDAV redirect URL '{loc}': {e}"))?;
+                if !is_same_origin(&current_url, &next_url) {
+                    current_auth = None;
+                }
+                current_url = next_url;
+                continue;
+            }
+        }
+
+        return Ok(resp);
+    }
+
+    Err(format!(
+        "WebDAV PROPFIND exceeded {MAX_WEBDAV_REDIRECTS} redirects for {current_url}"
+    ))
+}
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
@@ -196,12 +258,13 @@ fn normalize_dir_url(url: &Url) -> String {
 /// Recursively scans a WebDAV server directory via `PROPFIND (Depth: 1)` and probes
 /// discovered audio files for tag metadata and format telemetry.
 pub async fn scan_webdav_folder(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     folder: &LocalFolder,
 ) -> CoreResult<(Vec<LocalTrack>, Vec<String>)> {
     let root_url = Url::parse(&folder.path).map_err(|e| {
         CoreError::InvalidInput(format!("Invalid WebDAV URL '{}': {e}", folder.path))
     })?;
+    let safe_http = build_no_redirect_client()?;
     let auth_header =
         build_basic_auth_header(folder.username.as_deref(), folder.password.as_deref());
     let propfind_method = Method::from_bytes(b"PROPFIND")
@@ -215,7 +278,7 @@ pub async fn scan_webdav_folder(
 
     let root_norm = normalize_dir_url(&root_url);
     visited_dirs.insert(root_norm);
-    queue.push_back((root_url, 0));
+    queue.push_back((root_url.clone(), 0));
 
     let now = Utc::now().timestamp();
 
@@ -224,21 +287,16 @@ pub async fn scan_webdav_folder(
             break;
         }
 
-        let mut req = http
-            .request(propfind_method.clone(), dir_url.clone())
-            .timeout(Duration::from_secs(15))
-            .header("Depth", "1")
-            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
-            .header(USER_AGENT, "BitChord/0.1")
-            .body(PROPFIND_BODY);
-        if let Some(ref auth) = auth_header {
-            req = req.header(AUTHORIZATION, auth);
-        }
+        let dir_auth = auth_header
+            .as_deref()
+            .filter(|_| is_same_origin(&root_url, &dir_url));
 
-        let resp = match req.send().await {
+        let resp = match send_propfind_safe(&safe_http, &propfind_method, dir_url.clone(), dir_auth)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
-                errors.push(format!("WebDAV PROPFIND failed for {dir_url}: {e}"));
+                errors.push(e);
                 continue;
             }
         };
@@ -299,10 +357,13 @@ pub async fn scan_webdav_folder(
             }
 
             // Probe initial bytes with HTTP Range request to extract tags & format without downloading whole file.
+            let file_auth = auth_header
+                .as_deref()
+                .filter(|_| is_same_origin(&root_url, &resolved));
             let probed_bytes = fetch_webdav_probe_bytes(
-                http,
+                &safe_http,
                 &file_url_str,
-                auth_header.as_deref(),
+                file_auth,
             )
             .await
             .unwrap_or_default();
@@ -349,15 +410,35 @@ async fn fetch_webdav_probe_bytes(
     url: &str,
     auth_header: Option<&str>,
 ) -> Option<Vec<u8>> {
-    let mut req = http
-        .get(url)
-        .timeout(Duration::from_secs(10))
-        .header(USER_AGENT, "BitChord/0.1")
-        .header(RANGE, format!("bytes=0-{}", WEBDAV_PROBE_BYTES - 1));
-    if let Some(auth) = auth_header {
-        req = req.header(AUTHORIZATION, auth);
-    }
-    let resp = req.send().await.ok()?;
+    let mut current_url = Url::parse(url).ok()?;
+    let mut current_auth = auth_header.map(str::to_string);
+
+    let resp = 'redirects: {
+        for _hop in 0..=MAX_WEBDAV_REDIRECTS {
+            let mut req = http
+                .get(current_url.clone())
+                .timeout(Duration::from_secs(10))
+                .header(USER_AGENT, "BitChord/0.1")
+                .header(RANGE, format!("bytes=0-{}", WEBDAV_PROBE_BYTES - 1));
+            if let Some(auth) = current_auth.as_deref() {
+                req = req.header(AUTHORIZATION, auth);
+            }
+            let resp = req.send().await.ok()?;
+            if resp.status().is_redirection() {
+                if let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
+                    let next_url = current_url.join(loc).ok()?;
+                    if !is_same_origin(&current_url, &next_url) {
+                        current_auth = None;
+                    }
+                    current_url = next_url;
+                    continue;
+                }
+            }
+            break 'redirects resp;
+        }
+        return None;
+    };
+
     if !resp.status().is_success() {
         return None;
     }

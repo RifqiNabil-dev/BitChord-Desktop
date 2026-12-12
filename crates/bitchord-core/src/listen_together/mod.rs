@@ -200,15 +200,22 @@ impl ListenTogetherManager {
             .unwrap_or_else(|| DEFAULT_LISTEN_TOGETHER_RELAY_URL.to_string()))
     }
 
-    /// Saves (or clears with `None`/blank) the custom relay URL after validating its scheme.
+    /// Saves (or clears with `None`/blank) the custom relay URL after validating its scheme and host.
     pub fn update_relay_url(&self, url: Option<String>) -> CoreResult<Option<String>> {
         let cleaned = url
             .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty());
         if let Some(ref u) = cleaned {
-            if !(u.starts_with("ws://") || u.starts_with("wss://")) {
+            let parsed = url::Url::parse(u)
+                .map_err(|e| CoreError::InvalidInput(format!("Invalid relay URL: {e}")))?;
+            if !matches!(parsed.scheme(), "ws" | "wss") {
                 return Err(CoreError::InvalidInput(
-                    "Relay URL must start with ws:// or wss://".to_string(),
+                    "Relay URL must use ws:// or wss:// scheme".to_string(),
+                ));
+            }
+            if parsed.host().is_none() || parsed.host_str().is_none_or(|h| h.is_empty()) {
+                return Err(CoreError::InvalidInput(
+                    "Relay URL must include a valid host".to_string(),
                 ));
             }
         }
@@ -963,6 +970,9 @@ mod tests {
         let mgr = ListenTogetherManager::new(engine);
         assert_eq!(mgr.effective_relay_url().unwrap(), DEFAULT_LISTEN_TOGETHER_RELAY_URL);
         assert!(mgr.update_relay_url(Some("http://bad".into())).is_err());
+        assert!(mgr.update_relay_url(Some("ws://".into())).is_err());
+        assert!(mgr.update_relay_url(Some("wss://:8080/ws".into())).is_err());
+        assert!(mgr.update_relay_url(Some("ws://not a host/ws".into())).is_err());
         mgr.update_relay_url(Some(" wss://my.host/ws ".into())).unwrap();
         assert_eq!(mgr.effective_relay_url().unwrap(), "wss://my.host/ws");
         mgr.update_relay_url(None).unwrap();

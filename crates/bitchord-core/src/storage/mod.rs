@@ -3123,7 +3123,7 @@ mod tests {
                 "Spotify Mix",
                 "Imported",
                 None,
-                &[t1.clone()],
+                std::slice::from_ref(&t1),
             )
             .unwrap();
         assert_eq!(spotify_pl.track_count, 1);

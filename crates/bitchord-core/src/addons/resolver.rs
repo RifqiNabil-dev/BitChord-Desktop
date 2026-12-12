@@ -312,6 +312,7 @@ pub fn is_network_or_timeout_error(err: &CoreError) -> bool {
 
 /// Outcome of querying enabled external add-ons for a track, enabling callers such as `PlayerEngine`
 /// to distinguish between a resolved stream, skipped lookup, clean miss, and network/timeout failure.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum AddonLookupOutcome {
     /// Resolved a playable add-on stream.
@@ -326,6 +327,7 @@ pub enum AddonLookupOutcome {
 }
 
 /// Final resolved audio source ready for playback.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ResolvedSource {

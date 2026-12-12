@@ -222,7 +222,7 @@ pub fn extract_backdrop_trio_from_rgba(rgba: &[u8]) -> BackdropTrio {
             continue;
         }
         if bins[i].w >= best.w * 0.25
-            && second_idx.map_or(true, |cur| bins[i].w > bins[cur].w)
+            && second_idx.is_none_or(|cur| bins[i].w > bins[cur].w)
         {
             second_idx = Some(i);
         }

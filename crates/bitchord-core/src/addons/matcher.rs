@@ -150,7 +150,7 @@ fn is_neutral_segment(seg_lower: &str) -> bool {
     if trimmed.is_empty() || trimmed.starts_with("from ") || trimmed.starts_with("feat") || trimmed.starts_with("ft.") || trimmed.starts_with("ft ") {
         return true;
     }
-    if NEUTRAL_LABELS.iter().any(|&lbl| trimmed == lbl) {
+    if NEUTRAL_LABELS.contains(&trimmed) {
         return true;
     }
     // e.g. "2017 remaster" / "2020 remastered"
@@ -292,8 +292,7 @@ pub fn split_artists(raw: &str) -> Vec<String> {
         .replace(" & ", ",")
         .replace(" x ", ",")
         .replace(" X ", ",")
-        .replace(';', ",")
-        .replace('/', ",");
+        .replace([';', '/'], ",");
 
     let mut out = Vec::new();
     for part in replaced.split(',') {
@@ -352,12 +351,9 @@ fn core_matches(target: &ParsedTitle, cand: &ParsedTitle) -> bool {
         }
     }
     // Containment when both core titles are longer than 3 chars
-    if target.core.len() > 3 && cand.core.len() > 3 {
-        if target.core.contains(&cand.core) || cand.core.contains(&target.core) {
-            return true;
-        }
-    }
-    false
+    target.core.len() > 3
+        && cand.core.len() > 3
+        && (target.core.contains(&cand.core) || cand.core.contains(&target.core))
 }
 
 /// Evaluates whether an add-on candidate matches the target YouTube Music track.

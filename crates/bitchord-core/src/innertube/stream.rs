@@ -842,7 +842,7 @@ pub fn select_best_audio_format(
             "opus".to_string()
         } else if lower_mime.contains("mp4a")
             || lower_mime.starts_with("audio/mp4")
-            || matches!(itag, 141 | 140 | 139)
+            || matches!(itag, 139..=141)
         {
             "aac".to_string()
         } else {

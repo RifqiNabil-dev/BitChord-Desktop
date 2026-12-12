@@ -1029,7 +1029,7 @@ pub async fn fetch_lrclib(
             }
             _ => 0,
         };
-        if best_synced.map_or(true, |(best_diff, _)| diff_ms < best_diff) {
+        if best_synced.is_none_or(|(best_diff, _)| diff_ms < best_diff) {
             best_synced = Some((diff_ms, synced));
         }
     }

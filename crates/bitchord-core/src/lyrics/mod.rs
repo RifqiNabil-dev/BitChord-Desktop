@@ -157,13 +157,9 @@ pub(crate) fn timeline_fits_duration(
     let last_secs = last_ms / 1000;
     // For songs >= 90s, reject if timed lyrics end >75s early AND cover <80% of the track
     // (catches shorter original-song lyrics returned for longer cover/live versions).
-    if dur_secs >= 90
+    !(dur_secs >= 90
         && dur_secs.saturating_sub(last_secs) > 75
-        && (last_secs as f64) < (dur_secs as f64 * 0.80)
-    {
-        return false;
-    }
-    true
+        && (last_secs as f64) < (dur_secs as f64 * 0.80))
 }
 
 /// Selects the best winning candidate according to BitChord's race rules:

@@ -350,7 +350,7 @@ impl QueueTimeline {
             self.sync_playing_from();
             self.tracks.get(last)
         } else {
-            self.tracks.get(0)
+            self.tracks.first()
         }
     }
 
@@ -375,12 +375,10 @@ impl QueueTimeline {
                     self.current_index = Some(target_index);
                 } else {
                     let mut rebuilt = Vec::with_capacity(self.tracks.len());
-                    for i in 0..=cur {
-                        rebuilt.push(self.tracks[i].clone());
-                    }
-                    for i in (cur + 1)..target_index {
-                        if self.tracks[i].queue_tier == QueueTier::Context {
-                            rebuilt.push(self.tracks[i].clone());
+                    rebuilt.extend_from_slice(&self.tracks[..=cur]);
+                    for track in &self.tracks[(cur + 1)..target_index] {
+                        if track.queue_tier == QueueTier::Context {
+                            rebuilt.push(track.clone());
                         }
                     }
                     let new_target = rebuilt.len();
@@ -388,14 +386,14 @@ impl QueueTimeline {
                     for &i in &crossed_uq {
                         rebuilt.push(self.tracks[i].clone());
                     }
-                    for i in (target_index + 1)..self.tracks.len() {
-                        if self.tracks[i].queue_tier == QueueTier::UserQueue {
-                            rebuilt.push(self.tracks[i].clone());
+                    for track in &self.tracks[(target_index + 1)..] {
+                        if track.queue_tier == QueueTier::UserQueue {
+                            rebuilt.push(track.clone());
                         }
                     }
-                    for i in (target_index + 1)..self.tracks.len() {
-                        if self.tracks[i].queue_tier != QueueTier::UserQueue {
-                            rebuilt.push(self.tracks[i].clone());
+                    for track in &self.tracks[(target_index + 1)..] {
+                        if track.queue_tier != QueueTier::UserQueue {
+                            rebuilt.push(track.clone());
                         }
                     }
                     self.tracks = rebuilt;
@@ -405,9 +403,7 @@ impl QueueTimeline {
             QueueTier::UserQueue => {
                 // Prune bypassed manual queue items between cur and target.
                 let mut rebuilt = Vec::with_capacity(self.tracks.len());
-                for i in 0..=cur {
-                    rebuilt.push(self.tracks[i].clone());
-                }
+                rebuilt.extend_from_slice(&self.tracks[..=cur]);
                 let new_target = rebuilt.len();
                 rebuilt.extend_from_slice(&self.tracks[target_index..]);
                 self.tracks = rebuilt;

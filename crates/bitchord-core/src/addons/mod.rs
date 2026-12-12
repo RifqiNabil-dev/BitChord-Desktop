@@ -32,6 +32,38 @@ pub const STREAM_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_REDIRECTS: usize = 3;
 /// Maximum HTTP 429 retry attempts.
 const MAX_429_RETRIES: u32 = 2;
+/// Maximum JSON response body size accepted from remote add-on servers (2 MiB).
+pub const MAX_ADDON_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+/// Reads a JSON response body up to `MAX_ADDON_JSON_BYTES`, aborting early if exceeded.
+async fn read_json_bounded<T: serde::de::DeserializeOwned>(
+    mut resp: reqwest::Response,
+) -> CoreResult<T> {
+    if let Some(len) = resp.content_length() {
+        if len > MAX_ADDON_JSON_BYTES as u64 {
+            return Err(CoreError::Addon(format!(
+                "Add-on JSON response too large ({len} bytes > {MAX_ADDON_JSON_BYTES} byte limit)"
+            )));
+        }
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(MAX_ADDON_JSON_BYTES))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > MAX_ADDON_JSON_BYTES {
+            return Err(CoreError::Addon(format!(
+                "Add-on JSON response exceeded {MAX_ADDON_JSON_BYTES} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice(&buf)
+        .map_err(|e| CoreError::Addon(format!("Invalid add-on JSON response: {e}")))
+}
 
 /// Desired audio quality tier when constructing add-on query parameters from `settings[]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,7 +434,7 @@ impl AddonClient {
             )));
         }
 
-        let manifest: AddonManifest = resp.json().await?;
+        let manifest: AddonManifest = read_json_bounded(resp).await?;
         if manifest.id.trim().is_empty() {
             return Err(CoreError::Addon(
                 "Manifest responded without a valid 'id'".to_string(),
@@ -495,7 +527,7 @@ impl AddonClient {
             #[serde(default)]
             tracks: Vec<AddonTrack>,
         }
-        let parsed: SearchResp = resp.json().await?;
+        let parsed: SearchResp = read_json_bounded(resp).await?;
 
         {
             let mut guard = self.cache.lock().expect("addon cache lock poisoned");
@@ -552,7 +584,7 @@ impl AddonClient {
                 resp.status()
             )));
         }
-        let stream: AddonStream = resp.json().await?;
+        let stream: AddonStream = read_json_bounded(resp).await?;
         let result = if stream.is_valid_playable() {
             Some(stream)
         } else {

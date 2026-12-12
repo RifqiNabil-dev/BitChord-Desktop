@@ -185,6 +185,7 @@ pub fn build_presence_snapshot(
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum DiscordCommand {
     UpdatePlayback {
         state: PlaybackState,

@@ -133,6 +133,9 @@ impl Drop for ActiveRuntime {
     }
 }
 
+type AudioEventCallback = Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>;
+type SharedEventCallback = Arc<RwLock<Option<AudioEventCallback>>>;
+
 /// Pure Rust audio engine coordinating Symphonia Dual-Deck decoding, `DspChain`,
 /// lock-free `ringbuf`, and `cpal` WASAPI output.
 #[derive(Clone)]
@@ -142,7 +145,7 @@ pub struct AudioEngine {
     atomics: Arc<RealtimeAudioAtomics>,
     repeat_one: Arc<AtomicBool>,
     runtime: Arc<Mutex<Option<ActiveRuntime>>>,
-    event_callback: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
+    event_callback: SharedEventCallback,
 }
 
 /// Non-owning handle to `AudioEngine` used inside `event_callback` closures so background
@@ -154,7 +157,7 @@ pub struct WeakAudioEngine {
     atomics: Arc<RealtimeAudioAtomics>,
     repeat_one: Arc<AtomicBool>,
     runtime: Weak<Mutex<Option<ActiveRuntime>>>,
-    event_callback: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
+    event_callback: SharedEventCallback,
 }
 
 impl WeakAudioEngine {
@@ -774,7 +777,7 @@ fn run_dual_deck_decoder_loop(
     state: Arc<RwLock<PlaybackState>>,
     atomics: Arc<RealtimeAudioAtomics>,
     repeat_one: Arc<AtomicBool>,
-    event_cb: Arc<RwLock<Option<Arc<dyn Fn(AudioPipelineEvent) + Send + Sync>>>>,
+    event_cb: SharedEventCallback,
     initial_dsp_settings: DspSettings,
 ) {
     let mut active_deck: Option<DecodedDeck> = None;
@@ -1232,8 +1235,7 @@ fn run_dual_deck_decoder_loop(
                 }
             }
             Ok(_) => {
-                let to_push: &[f32] = if crossfade_active && standby_deck.is_some() {
-                    let sb = standby_deck.as_mut().unwrap();
+                let to_push: &[f32] = if let (true, Some(sb)) = (crossfade_active, standby_deck.as_mut()) {
                     let frames_read = active_buf.len() / device.channels.max(1);
                     let standby_samples_read = sb
                         .read_adapted_samples(
