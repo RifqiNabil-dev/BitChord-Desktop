@@ -17,6 +17,28 @@ pub mod state;
 use state::AppState;
 
 fn init_engine(app: &tauri::AppHandle) -> Arc<PlayerEngine> {
+    if let Ok(custom_path) = std::env::var("BITCHORD_DB_PATH") {
+        let trimmed = custom_path.trim();
+        if !trimmed.is_empty() {
+            match PlayerEngine::new(trimmed) {
+                Ok(engine) => {
+                    tracing::info!(
+                        db_path = trimmed,
+                        "Initialized PlayerEngine using BITCHORD_DB_PATH"
+                    );
+                    return Arc::new(engine);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        db_path = trimmed,
+                        "Failed to open BITCHORD_DB_PATH; falling back to default database path"
+                    );
+                }
+            }
+        }
+    }
+
     if let Ok(mut dir) = app.path().app_local_data_dir() {
         dir.push("bitchord.db");
         if let Ok(engine) = PlayerEngine::new(&dir) {

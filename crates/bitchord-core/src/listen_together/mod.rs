@@ -23,6 +23,7 @@ pub const DEFAULT_LISTEN_TOGETHER_RELAY_URL: &str = "wss://listen.example.com/ws
 /// Guests only correct playback position when drift exceeds this many milliseconds.
 pub const DRIFT_THRESHOLD_MS: u64 = 1200;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 const MAX_RECONNECT_ATTEMPTS: u32 = 6;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_SYNC_QUEUE: usize = 30;
@@ -59,7 +60,12 @@ pub enum SyncEvent {
     Play { position_ms: u64 },
     Pause { position_ms: u64 },
     Seek { position_ms: u64, playing: bool },
-    Heartbeat { position_ms: u64, playing: bool },
+    Heartbeat {
+        position_ms: u64,
+        playing: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        track: Option<Track>,
+    },
     QueueChanged { tracks: Vec<Track> },
 }
 
@@ -422,12 +428,13 @@ async fn run_connection(
             _ = ticker.tick() => {
                 let ok = if is_host && registered {
                     let st = ctx.engine.playback_state();
-                    if st.current_track.is_some() {
+                    if let Some(track) = st.current_track.clone() {
                         let playing = is_playing(&st);
                         last_pos = Some((st.position_ms, Instant::now(), playing));
                         send_sync(&mut sink, &SyncEvent::Heartbeat {
                             position_ms: st.position_ms,
                             playing,
+                            track: Some(track),
                         }).await
                     } else {
                         send_json(&mut sink, json!({"type": "ping"})).await
@@ -598,35 +605,187 @@ fn queue_apply(tx: &mpsc::UnboundedSender<ApplyItem>, item: &Value) {
     }
 }
 
+fn is_track_synced(
+    current_video_id: Option<&str>,
+    host_video_id: &str,
+    synced_pair: Option<&(String, String)>,
+) -> bool {
+    let Some(cur) = current_video_id else {
+        return false;
+    };
+    if cur == host_video_id {
+        return true;
+    }
+    synced_pair.is_some_and(|(host_id, actual_id)| host_id == host_video_id && actual_id == cur)
+}
+
+async fn ensure_track_loaded(
+    engine: &PlayerEngine,
+    track: &Track,
+    last_queue: &[Track],
+    applied_queue_key: &mut Vec<String>,
+    synced_pair: &mut Option<(String, String)>,
+    last_retry_at: &mut Option<Instant>,
+    enforce_cooldown: bool,
+) -> bool {
+    let current_id = engine
+        .playback_state()
+        .current_track
+        .map(|t| t.video_id);
+    if is_track_synced(current_id.as_deref(), &track.video_id, synced_pair.as_ref()) {
+        return true;
+    }
+    if enforce_cooldown && last_retry_at.is_some_and(|at| at.elapsed() < RETRY_COOLDOWN) {
+        return false;
+    }
+    *last_retry_at = Some(Instant::now());
+    match engine.play_track(track.clone(), true).await {
+        Ok(_) => {
+            let actual_id = engine
+                .playback_state()
+                .current_track
+                .map(|t| t.video_id)
+                .unwrap_or_else(|| track.video_id.clone());
+            *synced_pair = Some((track.video_id.clone(), actual_id));
+            applied_queue_key.clear();
+            apply_queue(engine, last_queue, applied_queue_key);
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%err, video_id = %track.video_id, "Listen Together: failed to load host track");
+            let mut state = engine.playback_state();
+            if state.current_track.is_none() {
+                state.current_track = Some(track.clone());
+                if state.duration_ms == 0 {
+                    state.duration_ms = track.duration_ms.unwrap_or(0);
+                }
+            }
+            engine.publish_event(EngineEvent::PlaybackError {
+                message: format!("Listen Together: failed to load host track: {err}"),
+                state,
+            });
+            false
+        }
+    }
+}
+
 async fn apply_worker(engine: Arc<PlayerEngine>, mut rx: mpsc::UnboundedReceiver<ApplyItem>) {
     let mut last_queue: Vec<Track> = Vec::new();
     let mut applied_queue_key: Vec<String> = Vec::new();
+    let mut pending_track: Option<(Track, u64, bool)> = None;
+    let mut synced_pair: Option<(String, String)> = None;
+    let mut last_retry_at: Option<Instant> = None;
+
     while let Some((event, age_ms, received)) = rx.recv().await {
         match event {
             SyncEvent::TrackChanged { track, position_ms, playing } => {
-                let current = engine
-                    .playback_state()
-                    .current_track
-                    .map(|t| t.video_id);
-                if current.as_deref() != Some(track.video_id.as_str()) {
-                    if let Err(err) = engine.play_track(track, true).await {
-                        tracing::warn!(%err, "Listen Together: failed to load host track");
-                        continue;
-                    }
-                    applied_queue_key.clear();
+                let is_new = pending_track
+                    .as_ref()
+                    .map(|(t, _, _)| t.video_id.as_str())
+                    != Some(track.video_id.as_str());
+                if is_new {
+                    last_retry_at = None;
+                }
+                pending_track = Some((track.clone(), position_ms, playing));
+                if !ensure_track_loaded(
+                    &engine,
+                    &track,
+                    &last_queue,
+                    &mut applied_queue_key,
+                    &mut synced_pair,
+                    &mut last_retry_at,
+                    false,
+                )
+                .await
+                {
+                    continue;
                 }
                 apply_queue(&engine, &last_queue, &mut applied_queue_key);
                 sync_playback(&engine, position_ms, playing, age_ms, received);
             }
             SyncEvent::Play { position_ms } => {
-                sync_playback(&engine, position_ms, true, age_ms, received)
+                if let Some((_, pos, is_playing)) = pending_track.as_mut() {
+                    *pos = position_ms;
+                    *is_playing = true;
+                }
+                if let Some((ref track, _, _)) = pending_track {
+                    if !ensure_track_loaded(
+                        &engine,
+                        track,
+                        &last_queue,
+                        &mut applied_queue_key,
+                        &mut synced_pair,
+                        &mut last_retry_at,
+                        true,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                }
+                sync_playback(&engine, position_ms, true, age_ms, received);
             }
             SyncEvent::Pause { position_ms } => {
-                sync_playback(&engine, position_ms, false, age_ms, received)
+                if let Some((_, pos, is_playing)) = pending_track.as_mut() {
+                    *pos = position_ms;
+                    *is_playing = false;
+                }
+                sync_playback(&engine, position_ms, false, age_ms, received);
             }
-            SyncEvent::Seek { position_ms, playing }
-            | SyncEvent::Heartbeat { position_ms, playing } => {
-                sync_playback(&engine, position_ms, playing, age_ms, received)
+            SyncEvent::Seek { position_ms, playing } => {
+                if let Some((_, pos, is_playing)) = pending_track.as_mut() {
+                    *pos = position_ms;
+                    *is_playing = playing;
+                }
+                if let Some((ref track, _, _)) = pending_track {
+                    if !ensure_track_loaded(
+                        &engine,
+                        track,
+                        &last_queue,
+                        &mut applied_queue_key,
+                        &mut synced_pair,
+                        &mut last_retry_at,
+                        true,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                }
+                sync_playback(&engine, position_ms, playing, age_ms, received);
+            }
+            SyncEvent::Heartbeat { position_ms, playing, track } => {
+                let mut enforce_cooldown = true;
+                if let Some(host_track) = track {
+                    let is_new = pending_track
+                        .as_ref()
+                        .map(|(t, _, _)| t.video_id.as_str())
+                        != Some(host_track.video_id.as_str());
+                    if is_new {
+                        last_retry_at = None;
+                        enforce_cooldown = false;
+                    }
+                    pending_track = Some((host_track, position_ms, playing));
+                } else if let Some((_, pos, is_playing)) = pending_track.as_mut() {
+                    *pos = position_ms;
+                    *is_playing = playing;
+                }
+                if let Some((ref track, _, _)) = pending_track {
+                    if !ensure_track_loaded(
+                        &engine,
+                        track,
+                        &last_queue,
+                        &mut applied_queue_key,
+                        &mut synced_pair,
+                        &mut last_retry_at,
+                        enforce_cooldown,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                }
+                sync_playback(&engine, position_ms, playing, age_ms, received);
             }
             SyncEvent::QueueChanged { tracks } => {
                 last_queue = tracks;
@@ -699,9 +858,76 @@ mod tests {
 
     #[test]
     fn test_drift_threshold() {
+        assert!(!needs_seek_correction(10_000, 10_000));
         assert!(!needs_seek_correction(10_000, 11_200));
+        assert!(!needs_seek_correction(11_200, 10_000));
         assert!(needs_seek_correction(10_000, 11_201));
         assert!(needs_seek_correction(12_000, 10_000));
+        assert!(!needs_seek_correction(0, DRIFT_THRESHOLD_MS));
+        assert!(needs_seek_correction(0, DRIFT_THRESHOLD_MS + 1));
+    }
+
+    #[test]
+    fn test_heartbeat_serialization_with_and_without_track() {
+        let sample_track = Track {
+            video_id: "dQw4w9WgXcQ".into(),
+            title: "Never Gonna Give You Up".into(),
+            artist: "Rick Astley".into(),
+            artists: Vec::new(),
+            album_id: None,
+            album_name: Some("Whenever You Need Somebody".into()),
+            duration_ms: Some(213_000),
+            thumbnail_url: None,
+            is_video: false,
+            is_explicit: None,
+            queue_tier: crate::models::QueueTier::Context,
+            queue_entry_id: None,
+            playback_source: None,
+        };
+
+        // Heartbeat with track: Some(...)
+        let with_track = SyncEvent::Heartbeat {
+            position_ms: 42_500,
+            playing: true,
+            track: Some(sample_track.clone()),
+        };
+        let v_with = serde_json::to_value(&with_track).unwrap();
+        assert_eq!(v_with["kind"], "heartbeat");
+        assert_eq!(v_with["positionMs"], 42_500);
+        assert_eq!(v_with["playing"], true);
+        assert_eq!(v_with["track"]["videoId"], "dQw4w9WgXcQ");
+        let back_with: SyncEvent = serde_json::from_value(v_with).unwrap();
+        assert_eq!(back_with, with_track);
+
+        // Heartbeat with track: None omits the `track` field in JSON
+        let without_track = SyncEvent::Heartbeat {
+            position_ms: 15_000,
+            playing: false,
+            track: None,
+        };
+        let v_without = serde_json::to_value(&without_track).unwrap();
+        assert_eq!(v_without["kind"], "heartbeat");
+        assert_eq!(v_without["positionMs"], 15_000);
+        assert_eq!(v_without["playing"], false);
+        assert!(v_without.get("track").is_none());
+        let back_without: SyncEvent = serde_json::from_value(v_without).unwrap();
+        assert_eq!(back_without, without_track);
+
+        // Backward compatibility: legacy Heartbeat payload without `track` field
+        let legacy_json = json!({
+            "kind": "heartbeat",
+            "positionMs": 9_000,
+            "playing": true
+        });
+        let parsed_legacy: SyncEvent = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(
+            parsed_legacy,
+            SyncEvent::Heartbeat {
+                position_ms: 9_000,
+                playing: true,
+                track: None,
+            }
+        );
     }
 
     #[test]

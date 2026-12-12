@@ -1563,6 +1563,12 @@ impl PlayerEngine {
             Err(err) => {
                 if self.play_request_gen.load(Ordering::Acquire) == req_gen {
                     let mut failed_state = self.audio.playback_state();
+                    if failed_state.current_track.is_none() {
+                        failed_state.current_track = Some(track.clone());
+                        if failed_state.duration_ms == 0 {
+                            failed_state.duration_ms = track.duration_ms.unwrap_or(0);
+                        }
+                    }
                     if failed_state.status == PlaybackStatus::Buffering {
                         failed_state.status = PlaybackStatus::Paused;
                     }
@@ -1598,6 +1604,12 @@ impl PlayerEngine {
             Err(err) => {
                 if self.play_request_gen.load(Ordering::Acquire) == req_gen {
                     let mut failed_state = self.audio.playback_state();
+                    if failed_state.current_track.is_none() {
+                        failed_state.current_track = Some(track.clone());
+                        if failed_state.duration_ms == 0 {
+                            failed_state.duration_ms = track.duration_ms.unwrap_or(0);
+                        }
+                    }
                     if failed_state.status == PlaybackStatus::Buffering {
                         failed_state.status = PlaybackStatus::Paused;
                     }
