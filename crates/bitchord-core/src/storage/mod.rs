@@ -1,3 +1,5 @@
+pub mod dpapi;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -17,7 +19,7 @@ use crate::models::{
     VALID_UI_ZOOM_LEVELS, ArtistRef,
 };
 
-const CURRENT_SCHEMA_VERSION: i32 = 7;
+const CURRENT_SCHEMA_VERSION: i32 = 8;
 /// Default 24-hour TTL for cached Moods & Genres category cover URLs.
 pub const MOOD_COVER_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
 pub const SETTING_ADDON_RESOLUTION_MODE: &str = "addon_resolution_mode";
@@ -98,7 +100,7 @@ impl Database {
     }
 
     fn init_schema(&self, enable_wal: bool) -> CoreResult<()> {
-        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
@@ -334,7 +336,7 @@ impl Database {
                 "#,
             )?;
         }
-        if version < CURRENT_SCHEMA_VERSION {
+        if version < 7 {
             // Safe v6 -> v7 migration adding Apple Music metadata cache (24h TTL).
             conn.execute_batch(
                 r#"
@@ -348,6 +350,69 @@ impl Database {
                 PRAGMA user_version = 7;
                 "#,
             )?;
+        }
+        if version < CURRENT_SCHEMA_VERSION {
+            // Safe v7 -> v8 migration encrypting legacy plaintext credentials at rest via DPAPI.
+            let tx = conn.transaction()?;
+
+            {
+                let mut auth_rows: Vec<(String, String, String)> = Vec::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT account_id, cookie_header, sapisid FROM auth_sessions",
+                    )?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        auth_rows.push(row?);
+                    }
+                }
+                for (account_id, cookie_header, sapisid) in auth_rows {
+                    let needs_cookie =
+                        !cookie_header.is_empty() && !dpapi::is_encrypted(&cookie_header);
+                    let needs_sapisid = !sapisid.is_empty() && !dpapi::is_encrypted(&sapisid);
+                    if needs_cookie || needs_sapisid {
+                        let enc_cookie = dpapi::encrypt_string(&cookie_header)?;
+                        let enc_sapisid = dpapi::encrypt_string(&sapisid)?;
+                        tx.execute(
+                            "UPDATE auth_sessions SET cookie_header = ?1, sapisid = ?2 WHERE account_id = ?3",
+                            params![enc_cookie, enc_sapisid, account_id],
+                        )?;
+                    }
+                }
+            }
+
+            {
+                let mut folder_rows: Vec<(String, String)> = Vec::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, password FROM local_folders WHERE password IS NOT NULL AND password != ''",
+                    )?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        folder_rows.push(row?);
+                    }
+                }
+                for (id, password) in folder_rows {
+                    if !dpapi::is_encrypted(&password) {
+                        let enc_password = dpapi::encrypt_string(&password)?;
+                        tx.execute(
+                            "UPDATE local_folders SET password = ?1 WHERE id = ?2",
+                            params![enc_password, id],
+                        )?;
+                    }
+                }
+            }
+
+            tx.execute_batch("PRAGMA user_version = 8;")?;
+            tx.commit()?;
         }
         Ok(())
     }
@@ -1009,11 +1074,19 @@ impl Database {
     }
 
     fn map_auth_session_row(row: &Row<'_>) -> rusqlite::Result<StoredAuthSession> {
+        let raw_cookie_header: String = row.get(2)?;
+        let raw_sapisid: String = row.get(3)?;
+        let cookie_header = dpapi::decrypt_string(&raw_cookie_header).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        let sapisid = dpapi::decrypt_string(&raw_sapisid).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+        })?;
         Ok(StoredAuthSession {
             account_id: row.get(0)?,
             provider: row.get(1)?,
-            cookie_header: row.get(2)?,
-            sapisid: row.get(3)?,
+            cookie_header,
+            sapisid,
             auth_user: row.get(4)?,
             display_name: row.get(5)?,
             email: row.get(6)?,
@@ -1090,6 +1163,8 @@ impl Database {
         } else {
             Utc::now().timestamp()
         };
+        let encrypted_cookie_header = dpapi::encrypt_string(&session.cookie_header)?;
+        let encrypted_sapisid = dpapi::encrypt_string(&session.sapisid)?;
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction()?;
         if session.is_active {
@@ -1118,8 +1193,8 @@ impl Database {
             params![
                 session.account_id,
                 session.provider,
-                session.cookie_header,
-                session.sapisid,
+                encrypted_cookie_header,
+                encrypted_sapisid,
                 session.auth_user,
                 session.display_name,
                 session.email,
@@ -1739,7 +1814,10 @@ impl Database {
 
     fn map_local_folder_row(row: &Row<'_>) -> rusqlite::Result<LocalFolder> {
         let kind_str: String = row.get(1)?;
-        let password: Option<String> = row.get(5)?;
+        let raw_password: Option<String> = row.get(5)?;
+        let password = dpapi::decrypt_optional(raw_password).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+        })?;
         let has_password = password.as_deref().is_some_and(|p| !p.is_empty());
         Ok(LocalFolder {
             id: row.get(0)?,
@@ -1817,6 +1895,7 @@ impl Database {
     /// Inserts or updates a local folder or network share by normalized `path`.
     pub fn upsert_local_folder(&self, folder: &LocalFolder) -> CoreResult<LocalFolder> {
         let now = Utc::now().timestamp();
+        let encrypted_password = dpapi::encrypt_optional(folder.password.as_deref())?;
         let conn = self.conn.lock().expect("database mutex poisoned");
         conn.execute(
             r#"
@@ -1838,7 +1917,7 @@ impl Database {
                 folder.name,
                 folder.path,
                 folder.username,
-                folder.password,
+                encrypted_password,
                 i64::from(folder.enabled),
                 folder.last_scanned_at,
                 folder.track_count as i64,
@@ -3145,5 +3224,185 @@ mod tests {
         assert!(db
             .add_track_to_local_playlist("local:playlist:does-not-exist", &t1)
             .is_err());
+    }
+
+    #[test]
+    fn test_sensitive_columns_are_dpapi_encrypted_at_rest() {
+        let db = Database::open_in_memory().unwrap();
+
+        let session = StoredAuthSession {
+            account_id: "youtube_music:sec@example.com:0".to_string(),
+            provider: "youtube_music".to_string(),
+            cookie_header: "SID=top-secret-sid; SAPISID=top-secret-sapisid".to_string(),
+            sapisid: "top-secret-sapisid".to_string(),
+            auth_user: "0".to_string(),
+            display_name: Some("Sec User".to_string()),
+            email: Some("sec@example.com".to_string()),
+            avatar_url: None,
+            is_active: true,
+            updated_at: 1_700_000_000,
+        };
+        db.upsert_auth_session(&session).unwrap();
+
+        let folder = LocalFolder {
+            id: "folder-webdav-sec".to_string(),
+            kind: LocalSourceKind::WebDav,
+            name: "NAS Music".to_string(),
+            path: "https://nas.local/music".to_string(),
+            username: Some("nasuser".to_string()),
+            password: Some("super-secret-nas-pass".to_string()),
+            has_password: true,
+            enabled: true,
+            last_scanned_at: None,
+            track_count: 0,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        };
+        let saved_folder = db.upsert_local_folder(&folder).unwrap();
+        assert_eq!(saved_folder.password.as_deref(), Some("super-secret-nas-pass"));
+        assert!(saved_folder.has_password);
+
+        // Inspect raw SQLite columns directly to verify encryption at rest.
+        {
+            let conn = db.conn.lock().unwrap();
+            let (raw_cookie, raw_sapisid): (String, String) = conn
+                .query_row(
+                    "SELECT cookie_header, sapisid FROM auth_sessions WHERE account_id = ?1",
+                    params![session.account_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let raw_password: String = conn
+                .query_row(
+                    "SELECT password FROM local_folders WHERE id = ?1",
+                    params![folder.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+
+            #[cfg(windows)]
+            {
+                assert!(
+                    raw_cookie.starts_with(dpapi::DPAPI_V1_PREFIX),
+                    "raw cookie_header should be DPAPI-encrypted: {raw_cookie}"
+                );
+                assert!(
+                    raw_sapisid.starts_with(dpapi::DPAPI_V1_PREFIX),
+                    "raw sapisid should be DPAPI-encrypted: {raw_sapisid}"
+                );
+                assert!(
+                    raw_password.starts_with(dpapi::DPAPI_V1_PREFIX),
+                    "raw password should be DPAPI-encrypted: {raw_password}"
+                );
+                assert!(!raw_cookie.contains("top-secret-sid"));
+                assert!(!raw_sapisid.contains("top-secret-sapisid"));
+                assert!(!raw_password.contains("super-secret-nas-pass"));
+            }
+        }
+
+        // Verify getters transparently return decrypted original values.
+        let fetched_session = db
+            .get_auth_session_by_id(&session.account_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched_session.cookie_header, session.cookie_header);
+        assert_eq!(fetched_session.sapisid, session.sapisid);
+
+        let fetched_folder = db.get_local_folder(&folder.id).unwrap().unwrap();
+        assert_eq!(
+            fetched_folder.password.as_deref(),
+            Some("super-secret-nas-pass")
+        );
+        assert!(fetched_folder.has_password);
+    }
+
+    #[test]
+    fn test_v7_to_v8_migration_encrypts_legacy_plaintext_rows() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("bitchord-v8-mig-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("bitchord.db");
+
+        // Seed a simulated v7 database containing legacy plaintext credentials.
+        {
+            let db = Database::open(&db_path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                r#"
+                INSERT INTO auth_sessions (
+                    account_id, provider, cookie_header, sapisid, auth_user,
+                    display_name, email, avatar_url, is_active, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1700000000)
+                "#,
+                params![
+                    "youtube_music:legacy@example.com:0",
+                    "youtube_music",
+                    "SID=legacy-sid; SAPISID=legacy-sapisid",
+                    "legacy-sapisid",
+                    "0",
+                    "Legacy",
+                    "legacy@example.com",
+                    Option::<String>::None,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                r#"
+                INSERT INTO local_folders (
+                    id, kind, name, path, username, password, enabled,
+                    last_scanned_at, track_count, created_at, updated_at
+                ) VALUES (?1, 'smb', 'Legacy Share', '//nas/music', 'user', ?2, 1, NULL, 0, 1700000000, 1700000000)
+                "#,
+                params!["folder-legacy-smb", "legacy-smb-pass"],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 7;").unwrap();
+        }
+
+        // Re-opening runs v7 -> v8 migration.
+        let migrated = Database::open(&db_path).unwrap();
+        assert_eq!(migrated.schema_version().unwrap(), 8);
+
+        {
+            let conn = migrated.conn.lock().unwrap();
+            let (raw_cookie, raw_sapisid): (String, String) = conn
+                .query_row(
+                    "SELECT cookie_header, sapisid FROM auth_sessions WHERE account_id = ?1",
+                    params!["youtube_music:legacy@example.com:0"],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let raw_password: String = conn
+                .query_row(
+                    "SELECT password FROM local_folders WHERE id = ?1",
+                    params!["folder-legacy-smb"],
+                    |row| row.get(0),
+                )
+                .unwrap();
+
+            #[cfg(windows)]
+            {
+                assert!(raw_cookie.starts_with(dpapi::DPAPI_V1_PREFIX));
+                assert!(raw_sapisid.starts_with(dpapi::DPAPI_V1_PREFIX));
+                assert!(raw_password.starts_with(dpapi::DPAPI_V1_PREFIX));
+            }
+        }
+
+        let session = migrated
+            .get_auth_session_by_id("youtube_music:legacy@example.com:0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.cookie_header, "SID=legacy-sid; SAPISID=legacy-sapisid");
+        assert_eq!(session.sapisid, "legacy-sapisid");
+
+        let folder = migrated
+            .get_local_folder("folder-legacy-smb")
+            .unwrap()
+            .unwrap();
+        assert_eq!(folder.password.as_deref(), Some("legacy-smb-pass"));
+        assert!(folder.has_password);
+
+        drop(migrated);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

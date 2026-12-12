@@ -1032,12 +1032,14 @@ pub struct YouTubeAccountSummary {
 }
 
 /// Persisted authentication session row stored in SQLite (`auth_sessions`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredAuthSession {
     pub account_id: String,
     pub provider: String,
+    #[serde(skip_serializing, default)]
     pub cookie_header: String,
+    #[serde(skip_serializing, default)]
     pub sapisid: String,
     pub auth_user: String,
     pub display_name: Option<String>,
@@ -1045,6 +1047,23 @@ pub struct StoredAuthSession {
     pub avatar_url: Option<String>,
     pub is_active: bool,
     pub updated_at: i64,
+}
+
+impl std::fmt::Debug for StoredAuthSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredAuthSession")
+            .field("account_id", &self.account_id)
+            .field("provider", &self.provider)
+            .field("cookie_header", &"[REDACTED]")
+            .field("sapisid", &"[REDACTED]")
+            .field("auth_user", &self.auth_user)
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("avatar_url", &self.avatar_url)
+            .field("is_active", &self.is_active)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Official BitChord Discord Application Client ID (from upstream `BitChord`).
@@ -1428,7 +1447,7 @@ impl LocalSourceKind {
 }
 
 /// Configured local folder or network share (SMB / WebDAV) persisted in SQLite (`local_folders`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalFolder {
     pub id: String,
@@ -1436,9 +1455,9 @@ pub struct LocalFolder {
     pub name: String,
     pub path: String,
     pub username: Option<String>,
-    /// Stored for WebDAV/SMB authentication; omitted when serializing to frontend if desired,
-    /// or indicated via `has_password`.
-    #[serde(skip_serializing)]
+    /// Stored for WebDAV/SMB authentication; omitted when serializing to frontend,
+    /// indicated via `has_password`.
+    #[serde(skip_serializing, default)]
     pub password: Option<String>,
     pub has_password: bool,
     pub enabled: bool,
@@ -1446,6 +1465,26 @@ pub struct LocalFolder {
     pub track_count: usize,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl std::fmt::Debug for LocalFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_password: Option<&str> = self.password.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("LocalFolder")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("path", &self.path)
+            .field("username", &self.username)
+            .field("password", &redacted_password)
+            .field("has_password", &self.has_password)
+            .field("enabled", &self.enabled)
+            .field("last_scanned_at", &self.last_scanned_at)
+            .field("track_count", &self.track_count)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Request payload to configure an SMB or WebDAV network share.
@@ -1830,4 +1869,66 @@ pub struct PersistedPlaybackSession {
     #[serde(default)]
     pub is_video: bool,
     pub updated_at: i64,
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn test_stored_auth_session_redacts_debug_and_skips_secret_serialization() {
+        let session = StoredAuthSession {
+            account_id: "youtube_music:alice@example.com:0".to_string(),
+            provider: "youtube_music".to_string(),
+            cookie_header: "SID=secret-cookie-val; SAPISID=secret-sapisid-val".to_string(),
+            sapisid: "secret-sapisid-val".to_string(),
+            auth_user: "0".to_string(),
+            display_name: Some("Alice".to_string()),
+            email: Some("alice@example.com".to_string()),
+            avatar_url: None,
+            is_active: true,
+            updated_at: 1_700_000_000,
+        };
+
+        let dbg = format!("{session:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("secret-cookie-val"));
+        assert!(!dbg.contains("secret-sapisid-val"));
+
+        let json = serde_json::to_value(&session).expect("serialize StoredAuthSession");
+        let obj = json.as_object().expect("JSON object");
+        assert!(!obj.contains_key("cookieHeader"));
+        assert!(!obj.contains_key("sapisid"));
+        assert_eq!(
+            obj.get("accountId").and_then(|v| v.as_str()),
+            Some("youtube_music:alice@example.com:0")
+        );
+    }
+
+    #[test]
+    fn test_local_folder_redacts_debug_and_skips_password_serialization() {
+        let folder = LocalFolder {
+            id: "folder-1".to_string(),
+            kind: LocalSourceKind::Smb,
+            name: "NAS".to_string(),
+            path: "//nas/music".to_string(),
+            username: Some("alice".to_string()),
+            password: Some("ultra-secret-smb-password".to_string()),
+            has_password: true,
+            enabled: true,
+            last_scanned_at: None,
+            track_count: 10,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        };
+
+        let dbg = format!("{folder:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("ultra-secret-smb-password"));
+
+        let json = serde_json::to_value(&folder).expect("serialize LocalFolder");
+        let obj = json.as_object().expect("JSON object");
+        assert!(!obj.contains_key("password"));
+        assert_eq!(obj.get("hasPassword").and_then(|v| v.as_bool()), Some(true));
+    }
 }
