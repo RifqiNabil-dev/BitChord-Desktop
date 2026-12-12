@@ -19,7 +19,10 @@ use crate::models::{PlaybackState, PlaybackStatus, Track};
 
 /// Default relay used when the user has not configured a custom URL.
 /// Replace with your own host (see `relay-server/README.md`).
-pub const DEFAULT_LISTEN_TOGETHER_RELAY_URL: &str = "wss://listen.example.com/ws";
+pub const DEFAULT_LISTEN_TOGETHER_RELAY_URL: &str = match option_env!("BITCHORD_DEFAULT_RELAY_URL") {
+    Some(url) if !url.is_empty() => url,
+    _ => "wss://listen.example.com/ws",
+};
 /// Guests only correct playback position when drift exceeds this many milliseconds.
 pub const DRIFT_THRESHOLD_MS: u64 = 1200;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);

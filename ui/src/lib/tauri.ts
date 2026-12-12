@@ -1553,7 +1553,9 @@ export async function getAppleAlbumArtwork(
 }
 
 let previewListenTogetherRelayUrl: string | null = null;
-const PREVIEW_DEFAULT_RELAY_URL = 'wss://listen.example.com/ws';
+const PREVIEW_DEFAULT_RELAY_URL =
+  (import.meta.env.BITCHORD_DEFAULT_RELAY_URL as string | undefined)?.trim() ||
+  'wss://listen.example.com/ws';
 const DISCONNECTED_STATE: ListenTogetherState = { status: 'disconnected', error: null };
 
 export async function getListenTogetherState(): Promise<ListenTogetherState> {
