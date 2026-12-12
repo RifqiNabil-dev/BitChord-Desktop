@@ -32,3 +32,4 @@ Thumbs.db
 
 bitchord-snapshot.md
 pack-snapshots.ps1
+audit-deps.ps1
