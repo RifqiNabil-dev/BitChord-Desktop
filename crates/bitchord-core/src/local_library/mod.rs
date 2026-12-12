@@ -273,6 +273,7 @@ impl LocalLibraryManager {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self { db, http })
     }
@@ -453,11 +454,17 @@ impl LocalLibraryManager {
                 let mut headers = HashMap::new();
                 headers.insert("User-Agent".to_string(), "BitChord/0.1".to_string());
                 if let Ok(Some(folder)) = self.db.get_local_folder(&track.folder_id) {
-                    if let Some(auth) = build_basic_auth_header(
-                        folder.username.as_deref(),
-                        folder.password.as_deref(),
-                    ) {
-                        headers.insert("Authorization".to_string(), auth);
+                    let same_origin = Url::parse(&folder.path)
+                        .ok()
+                        .zip(Url::parse(&track.file_path).ok())
+                        .is_some_and(|(root, target)| webdav::is_within_webdav_root(&root, &target));
+                    if same_origin {
+                        if let Some(auth) = build_basic_auth_header(
+                            folder.username.as_deref(),
+                            folder.password.as_deref(),
+                        ) {
+                            headers.insert("Authorization".to_string(), auth);
+                        }
                     }
                 }
                 let hint_ext = Path::new(&track.file_path)

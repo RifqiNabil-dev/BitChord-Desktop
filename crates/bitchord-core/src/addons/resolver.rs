@@ -3,7 +3,8 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use reqwest::header::{RANGE, USER_AGENT};
+use reqwest::header::{LOCATION, RANGE, USER_AGENT};
+use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use symphonia::core::codecs::{
@@ -19,13 +20,54 @@ use symphonia::core::probe::Hint;
 use url::Url;
 
 use crate::addons::matcher::{build_queries, MatchConfig, TrackMatcher};
-use crate::addons::{AddonClient, AddonQualityTier, ADDON_TIMEOUT_SECS};
+use crate::addons::{
+    validate_public_http_url, validate_public_http_url_and_dns, AddonClient, AddonQualityTier,
+    ADDON_TIMEOUT_SECS,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::innertube::{InnerTubeClient, ResolvedInnerTubeStream};
 use crate::models::{
     AddonConfig, AddonResolutionMode, AddonStream, AddonTrack, AudioFormatInfo, Track,
 };
 use crate::storage::Database;
+
+/// Maximum manual redirect hops when probing lossless audio headers.
+const MAX_PROBE_REDIRECTS: usize = 3;
+/// Maximum bytes read during lossless header probing (64 KiB, matching `Range: bytes=0-65535`).
+const MAX_PROBE_BYTES: usize = 65_536;
+
+/// Sanitizes stream HTTP headers supplied by external add-ons using a strict case-insensitive
+/// allowlist (`user-agent`, `referer`, `origin`, `accept`, `accept-language`, `range`).
+/// Drops all other headers (including `authorization`, `cookie`, `host`, `x-forwarded-*`)
+/// and any header containing CR/LF control characters.
+pub fn sanitize_stream_headers(headers: &HashMap<String, String>) -> HashMap<String, String> {
+    const ALLOWED_HEADERS: &[&str] = &[
+        "user-agent",
+        "referer",
+        "origin",
+        "accept",
+        "accept-language",
+        "range",
+    ];
+
+    let mut sanitized = HashMap::new();
+    for (raw_name, raw_value) in headers {
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if name.is_empty()
+            || value.is_empty()
+            || name.contains(['\r', '\n'])
+            || value.contains(['\r', '\n'])
+        {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if ALLOWED_HEADERS.contains(&lower.as_str()) {
+            sanitized.insert(name.to_string(), value.to_string());
+        }
+    }
+    sanitized
+}
 
 /// Stream transport kind derived from `AddonStream`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +95,7 @@ impl AddonStream {
         }
     }
 
-    /// Returns true if `url` is a valid HTTP(S) URL and no fatal error is present.
+    /// Returns true if `url` is a valid public HTTP(S) URL and no fatal error is present.
     pub fn is_valid_playable(&self) -> bool {
         if self.is_encrypted() {
             return false;
@@ -63,7 +105,7 @@ impl AddonStream {
             return false;
         }
         Url::parse(trimmed)
-            .map(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| validate_public_http_url(&u).is_ok())
             .unwrap_or(false)
     }
 
@@ -359,6 +401,7 @@ impl SourceResolver {
     pub fn new(db: Arc<Database>, innertube: InnerTubeClient) -> CoreResult<Self> {
         let probe_http = reqwest::Client::builder()
             .timeout(Duration::from_secs(ADDON_TIMEOUT_SECS))
+            .redirect(Policy::none())
             .build()?;
         Ok(Self {
             db,
@@ -695,6 +738,10 @@ impl SourceResolver {
             return Ok(None);
         }
 
+        let validated_stream_url = Url::parse(stream_desc.url.trim())
+            .map_err(|e| CoreError::Addon(format!("Invalid add-on stream URL: {e}")))?;
+        validate_public_http_url_and_dns(&validated_stream_url).await?;
+
         let transport = stream_desc.transport();
         let mut audio_format = stream_desc.to_audio_format_info(&addon.name);
 
@@ -702,7 +749,7 @@ impl SourceResolver {
             if transport != StreamTransport::Progressive {
                 return Ok(None);
             }
-            let header_bytes = self.fetch_header_bytes(&stream_desc.url).await?;
+            let header_bytes = self.fetch_header_bytes(validated_stream_url.as_str()).await?;
             let ext_hint = if !stream_desc.format.is_empty() {
                 Some(stream_desc.format.as_str())
             } else {
@@ -711,32 +758,70 @@ impl SourceResolver {
             audio_format = verify_lossless_header(&header_bytes, ext_hint, &addon.name)?;
         }
 
+        let sanitized_headers = sanitize_stream_headers(&HashMap::new());
+
         Ok(Some(ResolvedSource::Addon {
             addon_id: addon.id.clone(),
             addon_name: addon.name.clone(),
             matched_track: matched,
-            stream_url: stream_desc.url,
+            stream_url: validated_stream_url.to_string(),
             transport,
             audio_format,
-            headers: HashMap::new(),
+            headers: sanitized_headers,
         }))
     }
 
     async fn fetch_header_bytes(&self, url: &str) -> CoreResult<Vec<u8>> {
-        let resp = self
-            .probe_http
-            .get(url)
-            .header(USER_AGENT, concat!("BitChord/v", env!("CARGO_PKG_VERSION")))
-            .header(RANGE, "bytes=0-65535")
-            .send()
-            .await?;
+        let mut current_url = Url::parse(url.trim())
+            .map_err(|e| CoreError::Addon(format!("Invalid lossless probe URL: {e}")))?;
+        validate_public_http_url_and_dns(&current_url).await?;
+
+        let mut resp = 'redirects: {
+            for _hop in 0..=MAX_PROBE_REDIRECTS {
+                let resp = self
+                    .probe_http
+                    .get(current_url.clone())
+                    .header(USER_AGENT, concat!("BitChord/v", env!("CARGO_PKG_VERSION")))
+                    .header(RANGE, "bytes=0-65535")
+                    .send()
+                    .await?;
+                if resp.status().is_redirection() {
+                    if let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
+                        let next_url = current_url.join(loc).map_err(|e| {
+                            CoreError::Addon(format!("Invalid lossless probe redirect URL: {e}"))
+                        })?;
+                        validate_public_http_url_and_dns(&next_url).await?;
+                        current_url = next_url;
+                        continue;
+                    }
+                }
+                break 'redirects resp;
+            }
+            return Err(CoreError::Addon(
+                "Too many redirects during lossless header probe".to_string(),
+            ));
+        };
+
         if !resp.status().is_success() {
             return Err(CoreError::Addon(format!(
                 "Lossless header probe failed with HTTP {}",
                 resp.status()
             )));
         }
-        Ok(resp.bytes().await?.to_vec())
+
+        let mut buf = Vec::with_capacity(MAX_PROBE_BYTES.min(65_536));
+        while let Some(chunk) = resp.chunk().await? {
+            let remaining = MAX_PROBE_BYTES.saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.len() >= MAX_PROBE_BYTES {
+                break;
+            }
+        }
+        Ok(buf)
     }
 }
 
@@ -866,5 +951,74 @@ mod tests {
 
         resolver.clear_network_cooldown(&addon.id);
         assert!(!resolver.is_in_network_cooldown(&addon.id));
+    }
+
+    #[test]
+    fn test_sanitize_stream_headers_allowlist() {
+        let mut raw = HashMap::new();
+        raw.insert("User-Agent".to_string(), "BitChord/0.1".to_string());
+        raw.insert("referer".to_string(), "https://music.example.com/".to_string());
+        raw.insert("ORIGIN".to_string(), "https://music.example.com".to_string());
+        raw.insert("Accept".to_string(), "audio/flac".to_string());
+        raw.insert("Accept-Language".to_string(), "en-US".to_string());
+        raw.insert("Range".to_string(), "bytes=0-1023".to_string());
+
+        // Forbidden / credential / injection headers
+        raw.insert("Authorization".to_string(), "Bearer secret-token".to_string());
+        raw.insert("cookie".to_string(), "session=abc123".to_string());
+        raw.insert("Host".to_string(), "internal.local".to_string());
+        raw.insert("X-Forwarded-For".to_string(), "127.0.0.1".to_string());
+        raw.insert("X-Custom-Header".to_string(), "value".to_string());
+
+        let sanitized = sanitize_stream_headers(&raw);
+        assert_eq!(sanitized.len(), 6);
+        assert_eq!(sanitized.get("User-Agent").map(String::as_str), Some("BitChord/0.1"));
+        assert_eq!(sanitized.get("referer").map(String::as_str), Some("https://music.example.com/"));
+        assert_eq!(sanitized.get("ORIGIN").map(String::as_str), Some("https://music.example.com"));
+        assert_eq!(sanitized.get("Accept").map(String::as_str), Some("audio/flac"));
+        assert_eq!(sanitized.get("Accept-Language").map(String::as_str), Some("en-US"));
+        assert_eq!(sanitized.get("Range").map(String::as_str), Some("bytes=0-1023"));
+
+        assert!(!sanitized.contains_key("Authorization"));
+        assert!(!sanitized.contains_key("cookie"));
+        assert!(!sanitized.contains_key("Host"));
+        assert!(!sanitized.contains_key("X-Forwarded-For"));
+        assert!(!sanitized.contains_key("X-Custom-Header"));
+    }
+
+    #[test]
+    fn test_addon_stream_rejects_ssrf_urls() {
+        for bad_url in [
+            "http://127.0.0.1/track.flac",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.1/track.flac",
+            "http://localhost:8080/track.flac",
+        ] {
+            let stream = AddonStream {
+                url: bad_url.to_string(),
+                format: "flac".to_string(),
+                quality: String::new(),
+                stream_quality: String::new(),
+                audio_quality: String::new(),
+                codec: None,
+                file_codec: None,
+                container: None,
+                container_format: None,
+                manifest: None,
+                media_type: None,
+                mime_type: None,
+                encrypted: None,
+                sample_rate: None,
+                bit_depth: None,
+                bitrate: None,
+                audio_mode: None,
+                audio_modes: vec![],
+                error: None,
+            };
+            assert!(
+                !stream.is_valid_playable(),
+                "expected SSRF stream URL to be rejected: {bad_url}"
+            );
+        }
     }
 }

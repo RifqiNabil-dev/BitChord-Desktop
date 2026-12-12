@@ -2,13 +2,14 @@ pub mod matcher;
 pub mod resolver;
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, LOCATION, RETRY_AFTER, USER_AGENT};
 use reqwest::redirect::Policy;
 use serde_json::Value;
-use url::Url;
+use url::{Host, Url};
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
@@ -18,8 +19,9 @@ use crate::storage::Database;
 
 pub use matcher::{build_queries, parse_title, split_artists, MatchConfig, MatchEvaluation, ParsedTitle, TrackMatcher};
 pub use resolver::{
-    is_network_or_timeout_error, verify_lossless_header, AddonLookupOutcome, ResolvedSource,
-    SourceResolver, StreamTransport, ADDON_NETWORK_COOLDOWN_SECS,
+    is_network_or_timeout_error, sanitize_stream_headers, verify_lossless_header,
+    AddonLookupOutcome, ResolvedSource, SourceResolver, StreamTransport,
+    ADDON_NETWORK_COOLDOWN_SECS,
 };
 
 /// Strict HTTP timeout for remote add-on calls (5-8 seconds per rule).
@@ -34,6 +36,115 @@ const MAX_REDIRECTS: usize = 3;
 const MAX_429_RETRIES: u32 = 2;
 /// Maximum JSON response body size accepted from remote add-on servers (2 MiB).
 pub const MAX_ADDON_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 0 // 0.0.0.0/8 (unspecified / "this" network)
+        || ip.is_loopback() // 127.0.0.0/8
+        || ip.is_private() // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+        || ip.is_link_local() // 169.254.0.0/16 (incl. cloud metadata)
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 (CGNAT)
+        || ip.is_multicast() // 224.0.0.0/4
+        || ip.is_broadcast() // 255.255.255.255
+        || o[0] >= 240 // 240.0.0.0/4 reserved/broadcast
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_loopback() // ::1
+        || ip.is_unspecified() // ::
+        || ip.is_multicast() // ff00::/8
+        || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+        || (seg0 & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+}
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+    }
+}
+
+/// Validates that `url` uses `http`/`https` and does not target localhost, loopback,
+/// private RFC1918, link-local/metadata, unspecified, CGNAT, unique-local, or multicast/broadcast addresses.
+pub fn validate_public_http_url(url: &Url) -> CoreResult<()> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(CoreError::InvalidInput(format!(
+            "Unsupported URL scheme '{}'; only http and https are allowed",
+            url.scheme()
+        )));
+    }
+
+    let Some(host) = url.host() else {
+        return Err(CoreError::InvalidInput(
+            "URL must contain a valid host".to_string(),
+        ));
+    };
+
+    match host {
+        Host::Domain(domain) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized.is_empty()
+                || normalized == "localhost"
+                || normalized.ends_with(".localhost")
+            {
+                return Err(CoreError::InvalidInput(format!(
+                    "Blocked SSRF target: host '{domain}' is not a public host"
+                )));
+            }
+            if let Ok(ip) = normalized.parse::<IpAddr>() {
+                if is_forbidden_ip(ip) {
+                    return Err(CoreError::InvalidInput(format!(
+                        "Blocked SSRF target: IP address '{ip}' is not publicly routable"
+                    )));
+                }
+            }
+        }
+        Host::Ipv4(v4) => {
+            if is_forbidden_ipv4(v4) {
+                return Err(CoreError::InvalidInput(format!(
+                    "Blocked SSRF target: IPv4 address '{v4}' is not publicly routable"
+                )));
+            }
+        }
+        Host::Ipv6(v6) => {
+            if is_forbidden_ipv6(v6) {
+                return Err(CoreError::InvalidInput(format!(
+                    "Blocked SSRF target: IPv6 address '{v6}' is not publicly routable"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates `url` statically via [`validate_public_http_url`] and resolves DNS via
+/// `tokio::net::lookup_host` to reject any domain resolving to a forbidden/non-public IP (anti DNS-rebinding).
+pub async fn validate_public_http_url_and_dns(url: &Url) -> CoreResult<()> {
+    validate_public_http_url(url)?;
+
+    if let Some(Host::Domain(domain)) = url.host() {
+        let port = url.port_or_known_default().unwrap_or(80);
+        let addrs = tokio::net::lookup_host((domain, port))
+            .await
+            .map_err(|e| CoreError::Addon(format!("DNS resolution failed for '{domain}': {e}")))?;
+        for addr in addrs {
+            if is_forbidden_ip(addr.ip()) {
+                return Err(CoreError::InvalidInput(format!(
+                    "Blocked SSRF target: host '{domain}' resolved to forbidden IP {}",
+                    addr.ip()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
 
 /// Reads a JSON response body up to `MAX_ADDON_JSON_BYTES`, aborting early if exceeded.
 async fn read_json_bounded<T: serde::de::DeserializeOwned>(
@@ -274,11 +385,30 @@ pub struct AddonClient {
     pub raw_url: String,
     pub base_url: String,
     cache: Arc<Mutex<AddonClientCache>>,
+    #[cfg(test)]
+    allow_loopback_for_tests: bool,
 }
 
 impl AddonClient {
     pub fn new(raw_url: &str) -> CoreResult<Self> {
         let base_url = normalize_base_url(raw_url)?;
+        let parsed = Url::parse(&base_url)
+            .map_err(|e| CoreError::InvalidInput(format!("Invalid add-on URL: {e}")))?;
+        validate_public_http_url(&parsed)?;
+        Self::build_internal(raw_url, base_url, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_allowing_loopback(raw_url: &str) -> CoreResult<Self> {
+        let base_url = normalize_base_url(raw_url)?;
+        Self::build_internal(raw_url, base_url, true)
+    }
+
+    fn build_internal(
+        raw_url: &str,
+        base_url: String,
+        #[allow(unused_variables)] allow_loopback: bool,
+    ) -> CoreResult<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(ADDON_TIMEOUT_SECS))
             .redirect(Policy::none())
@@ -289,7 +419,22 @@ impl AddonClient {
             raw_url: raw_url.trim().to_string(),
             base_url,
             cache: Arc::new(Mutex::new(AddonClientCache::default())),
+            #[cfg(test)]
+            allow_loopback_for_tests: allow_loopback,
         })
+    }
+
+    async fn validate_request_url(&self, url: &Url) -> CoreResult<()> {
+        #[cfg(test)]
+        if self.allow_loopback_for_tests {
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(CoreError::InvalidInput(
+                    "URL must use http or https".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        validate_public_http_url_and_dns(url).await
     }
 
     /// Executes an HTTP GET with manual redirect handling (max 3 hops, stripping auth across origins)
@@ -299,6 +444,8 @@ impl AddonClient {
         initial_url: Url,
         auth_header: Option<&str>,
     ) -> CoreResult<reqwest::Response> {
+        self.validate_request_url(&initial_url).await?;
+
         {
             let guard = self.cache.lock().expect("addon cache lock poisoned");
             if let Some(until) = guard.quiet_until {
@@ -332,6 +479,7 @@ impl AddonClient {
                             let next_url = current_url.join(loc).map_err(|e| {
                                 CoreError::Addon(format!("Invalid redirect URL: {e}"))
                             })?;
+                            self.validate_request_url(&next_url).await?;
                             let same_origin = next_url.scheme() == current_url.scheme()
                                 && next_url.host_str() == current_url.host_str()
                                 && next_url.port_or_known_default()
@@ -752,5 +900,64 @@ mod tests {
 
         let high_params = manifest.settings_for_tier(AddonQualityTier::High, None, false);
         assert!(high_params.contains(&("quality".to_string(), "HIGH_320".to_string())));
+    }
+
+    #[test]
+    fn test_validate_public_http_url_rejects_ssrf_targets() {
+        let blocked = [
+            "http://127.0.0.1/manifest.json",
+            "http://127.0.0.2:8080/manifest.json",
+            "http://[::1]/manifest.json",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.1/manifest.json",
+            "http://10.0.0.1/manifest.json",
+            "http://172.16.0.1/manifest.json",
+            "http://localhost/manifest.json",
+            "http://api.localhost:3000/manifest.json",
+            "http://0.0.0.0/manifest.json",
+            "http://[::]/manifest.json",
+            "http://100.64.0.1/manifest.json",
+            "http://[fc00::1]/manifest.json",
+            "http://[fd12:3456::1]/manifest.json",
+            "http://[fe80::1]/manifest.json",
+            "http://[::ffff:127.0.0.1]/manifest.json",
+            "http://224.0.0.1/manifest.json",
+            "http://255.255.255.255/manifest.json",
+            "ftp://example.com/manifest.json",
+            "file:///etc/passwd",
+        ];
+
+        for raw in blocked {
+            let parsed = Url::parse(raw).expect("valid test URL syntax");
+            assert!(
+                validate_public_http_url(&parsed).is_err(),
+                "expected SSRF/invalid URL to be rejected: {raw}"
+            );
+            assert!(
+                AddonClient::new(raw).is_err(),
+                "expected AddonClient::new to reject: {raw}"
+            );
+        }
+
+        let allowed = [
+            "https://addon.example.com/manifest.json",
+            "https://1.1.1.1/manifest.json",
+            "http://[2606:4700:4700::1111]/manifest.json",
+        ];
+
+        for raw in allowed {
+            let parsed = Url::parse(raw).expect("valid test URL syntax");
+            assert!(
+                validate_public_http_url(&parsed).is_ok(),
+                "expected public URL to be allowed: {raw}"
+            );
+            assert!(
+                AddonClient::new(raw).is_ok(),
+                "expected AddonClient::new to allow: {raw}"
+            );
+        }
+
+        // Internal test helper still allows loopback for mock server tests.
+        assert!(AddonClient::new_allowing_loopback("http://127.0.0.1:8080/manifest.json").is_ok());
     }
 }

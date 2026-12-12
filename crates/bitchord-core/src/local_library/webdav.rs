@@ -16,11 +16,73 @@ const MAX_WEBDAV_DEPTH: usize = 8;
 const MAX_WEBDAV_FILES: usize = 5000;
 const WEBDAV_PROBE_BYTES: u64 = 131_072; // 128 KiB initial header/tag probe
 const MAX_WEBDAV_REDIRECTS: usize = 5;
+/// Maximum XML response body size accepted from WebDAV `PROPFIND` (4 MiB).
+pub const MAX_WEBDAV_XML_BYTES: usize = 4 * 1024 * 1024;
 
-fn is_same_origin(a: &Url, b: &Url) -> bool {
+pub(crate) fn is_same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str() == b.host_str()
         && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Returns `true` if `candidate` has the exact same origin (`scheme`, `host`, `port_or_known_default`)
+/// as `root_url` and its path stays within `root_url.path()` (preventing cross-origin leaks and
+/// directory traversal outside the configured WebDAV folder).
+pub fn is_within_webdav_root(root_url: &Url, candidate: &Url) -> bool {
+    if !is_same_origin(root_url, candidate) {
+        return false;
+    }
+    let trimmed_root = root_url.path().trim_end_matches('/');
+    let cand_path = candidate.path();
+    if trimmed_root.is_empty() {
+        return cand_path.starts_with('/');
+    }
+    cand_path == trimmed_root
+        || (cand_path.starts_with(trimmed_root)
+            && cand_path.as_bytes().get(trimmed_root.len()) == Some(&b'/'))
+}
+
+/// Resolves a WebDAV `<d:href>` relative to `dir_url` and rejects any result that escapes
+/// `root_url`'s origin or path prefix.
+pub fn resolve_webdav_href(root_url: &Url, dir_url: &Url, href: &str) -> Option<Url> {
+    let resolved = dir_url.join(href).ok()?;
+    if !is_within_webdav_root(root_url, &resolved) {
+        return None;
+    }
+    Some(resolved)
+}
+
+async fn read_text_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "WebDAV XML response too large ({len} bytes > {max_bytes} byte limit)"
+            ));
+        }
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed to read WebDAV XML response chunk: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "WebDAV XML response exceeded {max_bytes} byte limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn build_no_redirect_client() -> CoreResult<reqwest::Client> {
@@ -33,11 +95,14 @@ fn build_no_redirect_client() -> CoreResult<reqwest::Client> {
 async fn send_propfind_safe(
     client: &reqwest::Client,
     propfind_method: &Method,
+    root_url: &Url,
     initial_url: Url,
     auth_header: Option<&str>,
 ) -> Result<reqwest::Response, String> {
     let mut current_url = initial_url;
-    let mut current_auth = auth_header.map(str::to_string);
+    let mut current_auth = auth_header
+        .filter(|_| is_same_origin(root_url, &current_url))
+        .map(str::to_string);
 
     for _hop in 0..=MAX_WEBDAV_REDIRECTS {
         let mut req = client
@@ -47,8 +112,10 @@ async fn send_propfind_safe(
             .header(CONTENT_TYPE, "application/xml; charset=utf-8")
             .header(USER_AGENT, "BitChord/0.1")
             .body(PROPFIND_BODY);
-        if let Some(auth) = current_auth.as_deref() {
-            req = req.header(AUTHORIZATION, auth);
+        if is_same_origin(root_url, &current_url) {
+            if let Some(auth) = current_auth.as_deref() {
+                req = req.header(AUTHORIZATION, auth);
+            }
         }
 
         let resp = req
@@ -61,7 +128,7 @@ async fn send_propfind_safe(
                 let next_url = current_url
                     .join(loc)
                     .map_err(|e| format!("Invalid WebDAV redirect URL '{loc}': {e}"))?;
-                if !is_same_origin(&current_url, &next_url) {
+                if !is_same_origin(root_url, &next_url) {
                     current_auth = None;
                 }
                 current_url = next_url;
@@ -291,8 +358,14 @@ pub async fn scan_webdav_folder(
             .as_deref()
             .filter(|_| is_same_origin(&root_url, &dir_url));
 
-        let resp = match send_propfind_safe(&safe_http, &propfind_method, dir_url.clone(), dir_auth)
-            .await
+        let resp = match send_propfind_safe(
+            &safe_http,
+            &propfind_method,
+            &root_url,
+            dir_url.clone(),
+            dir_auth,
+        )
+        .await
         {
             Ok(r) => r,
             Err(e) => {
@@ -307,7 +380,7 @@ pub async fn scan_webdav_folder(
             continue;
         }
 
-        let body = match resp.text().await {
+        let body = match read_text_bounded(resp, MAX_WEBDAV_XML_BYTES).await {
             Ok(t) => t,
             Err(e) => {
                 errors.push(format!("Failed to read WebDAV response for {dir_url}: {e}"));
@@ -317,7 +390,7 @@ pub async fn scan_webdav_folder(
 
         let dir_norm = normalize_dir_url(&dir_url);
         for entry in parse_propfind_xml(&body) {
-            let Ok(resolved) = dir_url.join(&entry.href) else {
+            let Some(resolved) = resolve_webdav_href(&root_url, &dir_url, &entry.href) else {
                 continue;
             };
 
@@ -362,6 +435,7 @@ pub async fn scan_webdav_folder(
                 .filter(|_| is_same_origin(&root_url, &resolved));
             let probed_bytes = fetch_webdav_probe_bytes(
                 &safe_http,
+                &root_url,
                 &file_url_str,
                 file_auth,
             )
@@ -407,27 +481,32 @@ pub async fn scan_webdav_folder(
 
 async fn fetch_webdav_probe_bytes(
     http: &reqwest::Client,
+    root_url: &Url,
     url: &str,
     auth_header: Option<&str>,
 ) -> Option<Vec<u8>> {
     let mut current_url = Url::parse(url).ok()?;
-    let mut current_auth = auth_header.map(str::to_string);
+    let mut current_auth = auth_header
+        .filter(|_| is_same_origin(root_url, &current_url))
+        .map(str::to_string);
 
-    let resp = 'redirects: {
+    let mut resp = 'redirects: {
         for _hop in 0..=MAX_WEBDAV_REDIRECTS {
             let mut req = http
                 .get(current_url.clone())
                 .timeout(Duration::from_secs(10))
                 .header(USER_AGENT, "BitChord/0.1")
                 .header(RANGE, format!("bytes=0-{}", WEBDAV_PROBE_BYTES - 1));
-            if let Some(auth) = current_auth.as_deref() {
-                req = req.header(AUTHORIZATION, auth);
+            if is_same_origin(root_url, &current_url) {
+                if let Some(auth) = current_auth.as_deref() {
+                    req = req.header(AUTHORIZATION, auth);
+                }
             }
             let resp = req.send().await.ok()?;
             if resp.status().is_redirection() {
                 if let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
                     let next_url = current_url.join(loc).ok()?;
-                    if !is_same_origin(&current_url, &next_url) {
+                    if !is_same_origin(root_url, &next_url) {
                         current_auth = None;
                     }
                     current_url = next_url;
@@ -442,7 +521,55 @@ async fn fetch_webdav_probe_bytes(
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
-    let cap = (WEBDAV_PROBE_BYTES as usize).min(bytes.len());
-    Some(bytes[..cap].to_vec())
+    let max_bytes = WEBDAV_PROBE_BYTES as usize;
+    let mut buf = Vec::with_capacity(max_bytes.min(32_768));
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_webdav_href_origin_and_path_prefix_lock() {
+        let root = Url::parse("https://nas.example.com/dav/Music").unwrap();
+        let dir = Url::parse("https://nas.example.com/dav/Music/Album/").unwrap();
+
+        // Valid same-origin paths within the configured WebDAV root prefix
+        assert!(resolve_webdav_href(&root, &dir, "/dav/Music/01.flac").is_some());
+        assert!(resolve_webdav_href(&root, &dir, "/dav/Music/Album/02.flac").is_some());
+        assert!(resolve_webdav_href(&root, &dir, "03.flac").is_some());
+        assert!(resolve_webdav_href(&root, &dir, "/dav/Music/").is_some());
+        assert!(resolve_webdav_href(&root, &dir, "/dav/Music").is_some());
+
+        // Cross-origin, scheme mismatch, or port mismatch must be rejected
+        assert!(
+            resolve_webdav_href(&root, &dir, "https://evil.example.com/dav/Music/01.flac").is_none()
+        );
+        assert!(
+            resolve_webdav_href(&root, &dir, "http://nas.example.com/dav/Music/01.flac").is_none()
+        );
+        assert!(
+            resolve_webdav_href(&root, &dir, "https://nas.example.com:8443/dav/Music/01.flac")
+                .is_none()
+        );
+
+        // Path traversal or sibling prefix escapes outside root_url.path() must be rejected
+        assert!(resolve_webdav_href(&root, &dir, "/dav/Music/../Secrets/key.flac").is_none());
+        assert!(resolve_webdav_href(&root, &dir, "../../Secrets/key.flac").is_none());
+        assert!(resolve_webdav_href(&root, &dir, "/dav/Music2/01.flac").is_none());
+        assert!(resolve_webdav_href(&root, &dir, "/dav/Other/01.flac").is_none());
+        assert!(resolve_webdav_href(&root, &dir, "/").is_none());
+    }
 }
