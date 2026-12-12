@@ -30,6 +30,8 @@ const RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 const MAX_RECONNECT_ATTEMPTS: u32 = 6;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_SYNC_QUEUE: usize = 30;
+/// Maximum permitted length of a custom Listen Together relay URL.
+pub const MAX_RELAY_URL_LEN: usize = 512;
 
 /// Observable Listen Together connection state (emitted via `EngineEvent::ListenTogetherChanged`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +72,67 @@ pub enum SyncEvent {
         track: Option<Track>,
     },
     QueueChanged { tracks: Vec<Track> },
+}
+
+/// Validates a Listen Together relay WebSocket URL.
+///
+/// Enforces:
+/// - Maximum length of [`MAX_RELAY_URL_LEN`] (512) characters.
+/// - Valid URL syntax with a non-empty host.
+/// - No embedded userinfo (`username`/`password`).
+/// - `wss://` scheme for all public/non-loopback hosts.
+/// - `ws://` scheme permitted ONLY for local loopback hosts (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn validate_relay_url(raw: &str) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "Relay URL cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.len() > MAX_RELAY_URL_LEN {
+        return Err(CoreError::InvalidInput(format!(
+            "Relay URL exceeds maximum length of {MAX_RELAY_URL_LEN} characters"
+        )));
+    }
+
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| CoreError::InvalidInput(format!("Invalid relay URL: {e}")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::InvalidInput(
+            "Relay URL must not contain embedded credentials".to_string(),
+        ));
+    }
+
+    let host = parsed.host().ok_or_else(|| {
+        CoreError::InvalidInput("Relay URL must include a valid host".to_string())
+    })?;
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(CoreError::InvalidInput(
+            "Relay URL must include a valid host".to_string(),
+        ));
+    }
+
+    match parsed.scheme() {
+        "wss" => Ok(trimmed.to_string()),
+        "ws" => {
+            let is_loopback = match host {
+                url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            };
+            if is_loopback {
+                Ok(trimmed.to_string())
+            } else {
+                Err(CoreError::InvalidInput(
+                    "Insecure ws:// relay URL is only allowed for loopback hosts (localhost, 127.0.0.1, [::1]); use wss:// for public relays".to_string(),
+                ))
+            }
+        }
+        _ => Err(CoreError::InvalidInput(
+            "Relay URL must use wss:// (or ws:// for localhost only)".to_string(),
+        )),
+    }
 }
 
 /// Normalizes user input (`bc-ab12`, `BCAB12`, `BC-AB12`) to `BC-XXXX`.
@@ -202,23 +265,10 @@ impl ListenTogetherManager {
 
     /// Saves (or clears with `None`/blank) the custom relay URL after validating its scheme and host.
     pub fn update_relay_url(&self, url: Option<String>) -> CoreResult<Option<String>> {
-        let cleaned = url
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty());
-        if let Some(ref u) = cleaned {
-            let parsed = url::Url::parse(u)
-                .map_err(|e| CoreError::InvalidInput(format!("Invalid relay URL: {e}")))?;
-            if !matches!(parsed.scheme(), "ws" | "wss") {
-                return Err(CoreError::InvalidInput(
-                    "Relay URL must use ws:// or wss:// scheme".to_string(),
-                ));
-            }
-            if parsed.host().is_none() || parsed.host_str().is_none_or(|h| h.is_empty()) {
-                return Err(CoreError::InvalidInput(
-                    "Relay URL must include a valid host".to_string(),
-                ));
-            }
-        }
+        let cleaned = match url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+            Some(u) => Some(validate_relay_url(&u)?),
+            None => None,
+        };
         self.ctx
             .engine
             .db
@@ -274,8 +324,8 @@ impl ListenTogetherManager {
     }
 
     async fn start(&self, role: Role, name: Option<String>) -> CoreResult<ListenTogetherState> {
+        let url = validate_relay_url(&self.effective_relay_url()?)?;
         self.stop_session();
-        let url = self.effective_relay_url()?;
         let name = name
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty())
@@ -1037,5 +1087,41 @@ mod tests {
         assert_eq!(reconnect["type"], "create");
         assert_eq!(reconnect["room"], "BC-ABCD");
         assert_eq!(reconnect["hostToken"], "0123456789abcdef0123456789abcdef");
+    }
+
+    #[test]
+    fn test_validate_relay_url_enforces_wss_for_public_and_allows_loopback_ws() {
+        // Public wss:// relay accepted
+        assert_eq!(
+            validate_relay_url("wss://relay.alfath.work/ws").unwrap(),
+            "wss://relay.alfath.work/ws"
+        );
+        // Loopback ws:// relays accepted for local testing
+        assert_eq!(
+            validate_relay_url("ws://localhost:8787/ws").unwrap(),
+            "ws://localhost:8787/ws"
+        );
+        assert_eq!(
+            validate_relay_url("ws://127.0.0.1:8787/ws").unwrap(),
+            "ws://127.0.0.1:8787/ws"
+        );
+        assert_eq!(
+            validate_relay_url("ws://[::1]:8787/ws").unwrap(),
+            "ws://[::1]:8787/ws"
+        );
+
+        // Public/non-loopback ws:// relay rejected
+        assert!(validate_relay_url("ws://relay.alfath.work/ws").is_err());
+        assert!(validate_relay_url("ws://192.168.1.50:8787/ws").is_err());
+
+        // Embedded userinfo credentials rejected
+        assert!(validate_relay_url("wss://user:secret@relay.alfath.work/ws").is_err());
+        assert!(validate_relay_url("wss://user@relay.alfath.work/ws").is_err());
+
+        // Overlong URL (> 512 chars) rejected
+        let long_path = "a".repeat(MAX_RELAY_URL_LEN);
+        let overlong = format!("wss://relay.alfath.work/{long_path}");
+        assert!(overlong.len() > MAX_RELAY_URL_LEN);
+        assert!(validate_relay_url(&overlong).is_err());
     }
 }

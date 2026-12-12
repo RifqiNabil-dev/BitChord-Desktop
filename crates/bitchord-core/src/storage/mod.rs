@@ -37,6 +37,40 @@ pub const SETTING_LAST_PLAYBACK_SESSION: &str = "last_playback_session";
 pub const SETTING_LISTEN_TOGETHER_RELAY_URL: &str = "listen_together_relay_url";
 /// 24-hour TTL for cached Apple Music artist/album metadata.
 pub const APPLE_MUSIC_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
+/// Maximum allowed byte size of a backup JSON payload (16 MiB).
+pub const MAX_BACKUP_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of playback history records accepted in a single backup import.
+pub const MAX_BACKUP_PLAYBACK_HISTORY: usize = 50_000;
+/// Maximum number of playlists accepted in a single backup import.
+pub const MAX_BACKUP_PLAYLISTS: usize = 1_000;
+/// Maximum number of playlist track records accepted in a single backup import.
+pub const MAX_BACKUP_PLAYLIST_TRACKS: usize = 50_000;
+/// Maximum number of add-ons accepted in a single backup import.
+pub const MAX_BACKUP_ADDONS: usize = 50;
+/// Maximum number of app_settings entries accepted in a single backup import.
+pub const MAX_BACKUP_APP_SETTINGS: usize = 200;
+
+/// Allowlist of official application setting keys permitted during backup import.
+const ALLOWED_BACKUP_SETTING_KEYS: &[&str] = &[
+    "crossfade_seconds",
+    "ui_theme",
+    SETTING_ADDON_RESOLUTION_MODE,
+    "discord_rpc_settings",
+    SETTING_DISCORD_RPC_ENABLED,
+    SETTING_DISCORD_SHOW_LOSSLESS_BADGE,
+    SETTING_DISCORD_CLEAR_ON_PAUSE,
+    SETTING_DISCORD_CLIENT_ID,
+    "dsp_settings",
+    SETTING_AUDIO_DSP_SETTINGS,
+    SETTING_AUDIO_OUTPUT_DEVICE,
+    SETTING_AUTOPLAY_ENABLED,
+    SETTING_UI_CONTENT_PREFERENCES,
+    SETTING_LYRICS_SOURCES_CONFIG,
+    "local_library_settings",
+    SETTING_LOCAL_FILTER_NON_MUSIC,
+    SETTING_LAST_PLAYBACK_SESSION,
+    SETTING_LISTEN_TOGETHER_RELAY_URL,
+];
 
 /// Thread-safe SQLite persistence layer backed by `rusqlite` (`bundled`).
 pub struct Database {
@@ -1680,6 +1714,14 @@ impl Database {
     /// `app_settings` from a structured JSON backup using a single SQLite transaction.
     /// Existing authentication sessions (`auth_sessions`) are preserved untouched.
     pub fn import_backup_json(&self, json_str: &str) -> CoreResult<BackupImportSummary> {
+        if json_str.len() > MAX_BACKUP_JSON_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "Backup JSON exceeds maximum allowed size of {} bytes (got {} bytes)",
+                MAX_BACKUP_JSON_BYTES,
+                json_str.len()
+            )));
+        }
+
         let payload: BackupPayload = serde_json::from_str(json_str).map_err(|e| {
             CoreError::InvalidInput(format!("Invalid backup JSON format: {e}"))
         })?;
@@ -1689,6 +1731,77 @@ impl Database {
                 "Unsupported backup format version: {} (expected 1..={})",
                 payload.version, BACKUP_FORMAT_VERSION
             )));
+        }
+
+        if payload.playback_history.len() > MAX_BACKUP_PLAYBACK_HISTORY {
+            return Err(CoreError::InvalidInput(format!(
+                "Backup playback_history exceeds maximum limit of {} entries (got {})",
+                MAX_BACKUP_PLAYBACK_HISTORY,
+                payload.playback_history.len()
+            )));
+        }
+        if payload.playlists.len() > MAX_BACKUP_PLAYLISTS {
+            return Err(CoreError::InvalidInput(format!(
+                "Backup playlists exceeds maximum limit of {} entries (got {})",
+                MAX_BACKUP_PLAYLISTS,
+                payload.playlists.len()
+            )));
+        }
+        if payload.playlist_tracks.len() > MAX_BACKUP_PLAYLIST_TRACKS {
+            return Err(CoreError::InvalidInput(format!(
+                "Backup playlist_tracks exceeds maximum limit of {} entries (got {})",
+                MAX_BACKUP_PLAYLIST_TRACKS,
+                payload.playlist_tracks.len()
+            )));
+        }
+        if payload.addons.len() > MAX_BACKUP_ADDONS {
+            return Err(CoreError::InvalidInput(format!(
+                "Backup addons exceeds maximum limit of {} entries (got {})",
+                MAX_BACKUP_ADDONS,
+                payload.addons.len()
+            )));
+        }
+        if payload.app_settings.len() > MAX_BACKUP_APP_SETTINGS {
+            return Err(CoreError::InvalidInput(format!(
+                "Backup app_settings exceeds maximum limit of {} entries (got {})",
+                MAX_BACKUP_APP_SETTINGS,
+                payload.app_settings.len()
+            )));
+        }
+
+        // Validate every add-on base_url against the anti-SSRF public HTTP(S) validator before
+        // touching the database so malicious backups cannot inject local/private targets.
+        for addon in &payload.addons {
+            let parsed_url = url::Url::parse(addon.base_url.trim()).map_err(|e| {
+                CoreError::InvalidInput(format!(
+                    "Invalid add-on base_url '{}' in backup: {e}",
+                    addon.base_url
+                ))
+            })?;
+            crate::addons::validate_public_http_url(&parsed_url)?;
+        }
+
+        // Filter app_settings through the official key allowlist and validate relay URLs.
+        let mut allowed_settings: Vec<&BackupAppSettingRecord> =
+            Vec::with_capacity(payload.app_settings.len());
+        for setting in &payload.app_settings {
+            if !ALLOWED_BACKUP_SETTING_KEYS.contains(&setting.key.as_str()) {
+                continue;
+            }
+            if setting.key == SETTING_LISTEN_TOGETHER_RELAY_URL {
+                let parsed_val: Option<String> = serde_json::from_str(&setting.value_json)
+                    .map_err(|e| {
+                        CoreError::InvalidInput(format!(
+                            "Invalid listen_together_relay_url JSON in backup: {e}"
+                        ))
+                    })?;
+                if let Some(ref raw_url) = parsed_val {
+                    if !raw_url.trim().is_empty() {
+                        crate::listen_together::validate_relay_url(raw_url)?;
+                    }
+                }
+            }
+            allowed_settings.push(setting);
         }
 
         let mut conn = self.conn.lock().expect("database mutex poisoned");
@@ -1791,7 +1904,7 @@ impl Database {
             )?;
         }
 
-        for setting in &payload.app_settings {
+        for setting in &allowed_settings {
             tx.execute(
                 r#"
                 INSERT INTO app_settings (key, value_json, updated_at)
@@ -1808,7 +1921,7 @@ impl Database {
             playlists_count: payload.playlists.len(),
             playlist_tracks_count: payload.playlist_tracks.len(),
             addons_count: payload.addons.len(),
-            app_settings_count: payload.app_settings.len(),
+            app_settings_count: allowed_settings.len(),
         })
     }
 
@@ -3404,5 +3517,127 @@ mod tests {
 
         drop(migrated);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_backup_import_rejects_oversized_payload() {
+        let db = Database::open_in_memory().unwrap();
+        let oversized = " ".repeat(MAX_BACKUP_JSON_BYTES + 1);
+        let err = db.import_backup_json(&oversized).unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidInput(ref msg) if msg.contains("maximum allowed size")),
+            "expected InvalidInput for oversized backup, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_backup_import_rejects_ssrf_addon_base_urls() {
+        let db = Database::open_in_memory().unwrap();
+        let forbidden_urls = [
+            "http://127.0.0.1:8080",
+            "https://192.168.1.10/addon",
+            "http://localhost:3000",
+            "file:///etc/passwd",
+        ];
+
+        for bad_url in forbidden_urls {
+            let payload = serde_json::json!({
+                "version": BACKUP_FORMAT_VERSION,
+                "exportedAt": 1700000000,
+                "app": "BitChord Desktop",
+                "playbackHistory": [],
+                "playlists": [],
+                "playlistTracks": [],
+                "addons": [{
+                    "id": "com.evil.addon",
+                    "name": "Evil Addon",
+                    "baseUrl": bad_url,
+                    "version": "1.0.0",
+                    "description": "SSRF attempt",
+                    "enabled": true,
+                    "priority": 0,
+                    "allowDownloads": true,
+                    "checkValidLossless": false,
+                    "bitchordAuth": false,
+                    "qualityOptionsJson": "[]",
+                    "pickedQuality": null,
+                    "createdAt": 1700000000,
+                    "updatedAt": 1700000000
+                }],
+                "appSettings": []
+            })
+            .to_string();
+
+            assert!(
+                db.import_backup_json(&payload).is_err(),
+                "expected backup import to reject forbidden add-on base_url: {bad_url}"
+            );
+            assert!(
+                db.list_addons().unwrap().is_empty(),
+                "rejected backup must not insert any add-on rows"
+            );
+        }
+    }
+
+    #[test]
+    fn test_backup_import_filters_app_settings_allowlist_and_validates_relay_url() {
+        let db = Database::open_in_memory().unwrap();
+
+        let valid_payload = serde_json::json!({
+            "version": BACKUP_FORMAT_VERSION,
+            "exportedAt": 1700000000,
+            "app": "BitChord Desktop",
+            "playbackHistory": [],
+            "playlists": [],
+            "playlistTracks": [],
+            "addons": [],
+            "appSettings": [
+                {
+                    "key": "autoplay_enabled",
+                    "valueJson": "false",
+                    "updatedAt": 1700000000
+                },
+                {
+                    "key": "listen_together_relay_url",
+                    "valueJson": "\"wss://relay.alfath.work/ws\"",
+                    "updatedAt": 1700000000
+                },
+                {
+                    "key": "untrusted_injected_key",
+                    "valueJson": "\"malicious\"",
+                    "updatedAt": 1700000000
+                }
+            ]
+        })
+        .to_string();
+
+        let summary = db.import_backup_json(&valid_payload).unwrap();
+        assert_eq!(summary.app_settings_count, 2);
+        assert!(!db.get_autoplay_enabled().unwrap());
+        assert_eq!(
+            db.get_listen_together_relay_url().unwrap().as_deref(),
+            Some("wss://relay.alfath.work/ws")
+        );
+        assert!(db.get_setting("untrusted_injected_key").unwrap().is_none());
+
+        // Insecure public ws:// relay URL inside backup must be rejected.
+        let insecure_relay_payload = serde_json::json!({
+            "version": BACKUP_FORMAT_VERSION,
+            "exportedAt": 1700000000,
+            "app": "BitChord Desktop",
+            "playbackHistory": [],
+            "playlists": [],
+            "playlistTracks": [],
+            "addons": [],
+            "appSettings": [
+                {
+                    "key": "listen_together_relay_url",
+                    "valueJson": "\"ws://relay.alfath.work/ws\"",
+                    "updatedAt": 1700000000
+                }
+            ]
+        })
+        .to_string();
+        assert!(db.import_backup_json(&insecure_relay_payload).is_err());
     }
 }
