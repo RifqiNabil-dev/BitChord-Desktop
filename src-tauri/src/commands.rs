@@ -1512,11 +1512,7 @@ pub async fn check_for_update() -> Result<crate::updater::UpdateCheckResult, Ipc
 }
 
 #[tauri::command]
-pub async fn download_and_install_update(
-    app: AppHandle,
-    installer_url: String,
-    installer_name: String,
-    checksum_url: Option<String>,
-) -> Result<(), IpcError> {
-    crate::updater::download_and_install_update(app, installer_url, installer_name, checksum_url).await
+pub async fn download_and_install_update(app: AppHandle) -> Result<(), IpcError> {
+    // No URL parameters on purpose: the updater installs only the last verified check result.
+    crate::updater::download_and_install_update(app).await
 }

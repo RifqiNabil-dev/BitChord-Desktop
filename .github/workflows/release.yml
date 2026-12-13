@@ -12,23 +12,29 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
-    shell: pwsh
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Determine release version
+      - name: Determine and validate release version
         id: version
         run: |
           if ($env:GITHUB_REF -like "refs/tags/v*") {
-            $ver = $env:GITHUB_REF_NAME.TrimStart("v")
+            $ver = $env:GITHUB_REF_NAME.Substring(1)
           } else {
             $conf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
-            $ver = $conf.version
+            $ver = [string]$conf.version
           }
-          echo "app_version=$ver" >> $env:GITHUB_OUTPUT
-          echo "Building BitChord v$ver"
+          # Strict SemVer: blocks PowerShell / ISCC argument injection via crafted tag names.
+          if ($ver -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid version '$ver': must match SemVer (e.g. 1.2.3 or 1.2.3-beta.1)."
+          }
+          "app_version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Building BitChord v$ver"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -49,35 +55,41 @@ jobs:
 
       - name: Build BitChord desktop binary (Tauri --no-bundle)
         env:
-          # Ditanamkan saat compile oleh crates/bitchord-core/build.rs
+          # Embedded at compile time by crates/bitchord-core/build.rs. Never echo/log this value.
           BITCHORD_DEFAULT_RELAY_URL: ${{ secrets.BITCHORD_DEFAULT_RELAY_URL }}
         run: |
           .\ui\node_modules\.bin\tauri build --no-bundle
 
       - name: Compile Inno Setup installer
-              run: |
-                function Find-Iscc {
-                  @(
-                    (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-                    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-                    "C:\Program Files\Inno Setup 6\ISCC.exe",
-                    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-                  ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-                }
+        env:
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
+        run: |
+          function Find-Iscc {
+            @(
+              (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
 
-                $iscc = Find-Iscc
-                if (-not $iscc) {
-                  choco install innosetup -y --no-progress
-                  $iscc = Find-Iscc
-                }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Find-Iscc
+          }
 
-                if (-not $iscc) { throw "ISCC.exe not found after installation." }
-                & $iscc "/DMyAppVersion=${{ steps.version.outputs.app_version }}" ".\installer\bitchord.iss"
+          if (-not $iscc) { throw "ISCC.exe not found after installation." }
+          if ($env:APP_VERSION -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "Invalid version." }
+          & $iscc "/DMyAppVersion=$env:APP_VERSION" ".\installer\bitchord.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
       - name: Generate SHA-256 checksum
+        env:
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
         run: |
           $dir = "target\release\bundle\inno"
-          $installer = "BitChord_${{ steps.version.outputs.app_version }}_x64-setup.exe"
+          $installer = "BitChord_${env:APP_VERSION}_x64-setup.exe"
           $hash = (Get-FileHash (Join-Path $dir $installer) -Algorithm SHA256).Hash.ToLower()
           "$hash  $installer" | Out-File -FilePath (Join-Path $dir "SHA256SUMS.txt") -Encoding ascii
           Get-Content (Join-Path $dir "SHA256SUMS.txt")

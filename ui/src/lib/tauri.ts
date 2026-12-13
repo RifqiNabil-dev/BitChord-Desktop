@@ -1772,13 +1772,10 @@ export async function checkForUpdate(): Promise<UpdateCheckResult> {
   return invoke<UpdateCheckResult>('check_for_update');
 }
 
-export async function downloadAndInstallUpdate(
-  installerUrl: string,
-  installerName: string,
-  checksumUrl: string | null,
-): Promise<void> {
+/** Installs the update last returned by `checkForUpdate()`; the backend takes no URLs from the UI. */
+export async function downloadAndInstallUpdate(): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke<void>('download_and_install_update', { installerUrl, installerName, checksumUrl });
+  await invoke<void>('download_and_install_update');
 }
 
 export async function listenUpdaterProgress(

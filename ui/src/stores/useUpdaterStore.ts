@@ -68,11 +68,7 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
       set({ progress: p, status: p.phase });
     });
     try {
-      await downloadAndInstallUpdate(
-        updateInfo.installerUrl,
-        updateInfo.installerName,
-        updateInfo.checksumUrl,
-      );
+      await downloadAndInstallUpdate();
     } catch (e) {
       set({ status: 'available', progress: null, error: errorMessage(e) });
     } finally {
