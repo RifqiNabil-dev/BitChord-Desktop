@@ -21,6 +21,7 @@ import { SettingsView } from '@/components/SettingsView';
 import { Sidebar } from '@/components/Sidebar';
 import { StatsForNerdsPopover } from '@/components/StatsForNerdsPopover';
 import { TitleBar } from '@/components/TitleBar';
+import { useUpdaterStore } from '@/stores/useUpdaterStore';
 import { TopSearchBar } from '@/components/TopSearchBar';
 import {
   useAppInfoQuery,
@@ -73,6 +74,14 @@ export function App() {
   const { data: uiPrefs } = useUiContentPreferencesQuery();
   const setZoomMutation = useSetUiZoomLevelMutation();
   const zoomRef = useRef<number>(DEFAULT_UI_CONTENT_PREFERENCES.uiZoomPercent);
+
+  // Silent update check shortly after launch (offline / rate-limit errors are ignored)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void useUpdaterStore.getState().check(true);
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, []);
   const setZoomMutateRef = useRef(setZoomMutation.mutate);
 
   useEffect(() => {

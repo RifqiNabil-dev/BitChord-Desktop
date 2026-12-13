@@ -1735,3 +1735,55 @@ export async function listenDiscordRpcStatusChanged(
   if (!isTauriRuntime()) return () => {};
   return listen<DiscordRpcStatus>('discord://status-changed', (e) => handler(e.payload));
 }
+
+/* -- Auto-Updater -- */
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseNotes: string | null;
+  releaseUrl: string;
+  installerUrl: string | null;
+  installerName: string | null;
+  checksumUrl: string | null;
+}
+
+export interface UpdateProgressPayload {
+  phase: 'downloading' | 'verifying' | 'installing';
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+}
+
+export async function checkForUpdate(): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    return {
+      currentVersion: '0.1.0',
+      latestVersion: '0.1.0',
+      updateAvailable: false,
+      releaseNotes: null,
+      releaseUrl: '',
+      installerUrl: null,
+      installerName: null,
+      checksumUrl: null,
+    };
+  }
+  return invoke<UpdateCheckResult>('check_for_update');
+}
+
+export async function downloadAndInstallUpdate(
+  installerUrl: string,
+  installerName: string,
+  checksumUrl: string | null,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('download_and_install_update', { installerUrl, installerName, checksumUrl });
+}
+
+export async function listenUpdaterProgress(
+  handler: (payload: UpdateProgressPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<UpdateProgressPayload>('updater://progress', (e) => handler(e.payload));
+}

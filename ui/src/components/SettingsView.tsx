@@ -69,6 +69,8 @@ import {
   useYouTubeAuthQuery,
 } from '@/hooks/useMusicQueries';
 import { useI18n } from '@/lib/i18n';
+import { ArrowDownCircle as UpdateArrowIcon, Loader2 as UpdateSpinnerIcon } from 'lucide-react';
+import { useUpdaterStore } from '@/stores/useUpdaterStore';
 import {
   DEFAULT_DISCORD_CLIENT_ID,
   DEFAULT_DSP_SETTINGS,
@@ -262,6 +264,14 @@ export function SettingsView() {
   const setAddonModalOpen = usePlayerStore((s) => s.setAddonModalOpen);
   const setReplayModalOpen = usePlayerStore((s) => s.setReplayModalOpen);
   const { data: appInfo } = useAppInfoQuery();
+  const updStatus = useUpdaterStore((s) => s.status);
+  const updInfo = useUpdaterStore((s) => s.updateInfo);
+  const updProgress = useUpdaterStore((s) => s.progress);
+  const updError = useUpdaterStore((s) => s.error);
+  const checkUpdate = useUpdaterStore((s) => s.check);
+  const installUpdate = useUpdaterStore((s) => s.installUpdate);
+  const updBusy =
+    updStatus === 'downloading' || updStatus === 'verifying' || updStatus === 'installing';
   const { data: uiPrefsData } = useUiContentPreferencesQuery();
   const updateUiPrefsMutation = useUpdateUiContentPreferencesMutation();
   const setUiZoomMutation = useSetUiZoomLevelMutation();
@@ -2259,6 +2269,95 @@ export function SettingsView() {
               </button>
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* App Updates */}
+      <section className="space-y-3">
+        <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemTertiary)] uppercase">
+          {t('updateSectionTitle')}
+        </div>
+        <div className="space-y-3 rounded-[14px] border border-[var(--labelDivider)] bg-[var(--systemQuinary)] p-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <UpdateArrowIcon className="h-4 w-4 text-[var(--keyColor)]" />
+              <div>
+                <div className="text-[14px] font-semibold text-[var(--systemPrimary)]">
+                  {t('updateCurrentVersion')}
+                </div>
+                <div className="tabular-nums text-[12px] text-[var(--systemSecondary)]">
+                  v{appInfo?.coreVersion ?? '0.1.0'}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={updStatus === 'checking' || updBusy}
+              onClick={() => void checkUpdate(false)}
+              className="rounded-full bg-[var(--button-pill-bg)] px-4 py-1.5 text-[12px] font-semibold text-[var(--button-pill-color)] transition-transform active:scale-95 disabled:opacity-60"
+            >
+              {updStatus === 'checking' ? t('updateChecking') : t('updateCheckBtn')}
+            </button>
+          </div>
+
+          {updStatus === 'upToDate' && (
+            <span className="inline-block rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-500">
+              {t('updateUpToDate')}
+            </span>
+          )}
+
+          {(updStatus === 'available' || updBusy) && updInfo && (
+            <div className="space-y-3">
+              <span className="inline-block rounded-full bg-[#1d7afc]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#1d7afc]">
+                {t('updateAvailableBadge', { version: updInfo.latestVersion })}
+              </span>
+              {updInfo.releaseNotes && (
+                <details className="text-[12px] text-[var(--systemSecondary)]">
+                  <summary className="cursor-pointer font-semibold text-[var(--systemPrimary)]">
+                    {t('updateReleaseNotes')}
+                  </summary>
+                  <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap font-sans">
+                    {updInfo.releaseNotes}
+                  </pre>
+                </details>
+              )}
+              {!updInfo.installerUrl && (
+                <p className="text-[11px] text-[#ff6961]">{t('updateNoInstaller')}</p>
+              )}
+              <button
+                type="button"
+                disabled={updBusy || !updInfo.installerUrl}
+                onClick={() => void installUpdate()}
+                className="flex items-center gap-2 rounded-full bg-[#1d7afc] px-4 py-1.5 text-[12px] font-bold text-white transition-transform active:scale-95 disabled:opacity-60"
+              >
+                {updBusy && <UpdateSpinnerIcon className="h-3.5 w-3.5 animate-spin" />}
+                {updStatus === 'downloading'
+                  ? t('updateDownloading', { percent: Math.round(updProgress?.percent ?? 0) })
+                  : updStatus === 'verifying'
+                    ? t('updateVerifying')
+                    : updStatus === 'installing'
+                      ? t('updateInstalling')
+                      : t('updateInstallBtn')}
+              </button>
+              {updBusy && (
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--labelDivider)]">
+                  <div
+                    className="h-full rounded-full bg-[#1d7afc] transition-[width] duration-150"
+                    style={{
+                      width: `${updStatus === 'downloading' ? (updProgress?.percent ?? 0) : 100}%`,
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {updError && (
+            <p className="text-[11px] text-[#ff6961]">
+              {updStatus === 'error' ? `${t('updateCheckFailed')}: ` : ''}
+              {updError === 'NO_INSTALLER' ? t('updateNoInstaller') : updError}
+            </p>
+          )}
         </div>
       </section>
 

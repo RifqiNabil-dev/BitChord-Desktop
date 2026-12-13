@@ -1,4 +1,4 @@
-#define MyAppName "BitChord"
+﻿#define MyAppName "BitChord"
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
 #endif
@@ -21,6 +21,7 @@ DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 ; Install per-user (tanpa popup Admin/UAC), sama seperti currentUser di NSIS
 PrivilegesRequired=lowest
+CloseApplications=yes
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\target\release\bundle\inno
 OutputBaseFilename=BitChord_{#MyAppVersion}_x64-setup
@@ -50,6 +51,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall skipifnotsilent
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillBitChord"

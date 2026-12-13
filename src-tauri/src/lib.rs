@@ -13,6 +13,7 @@ pub mod commands;
 #[cfg(target_os = "windows")]
 pub mod smtc;
 pub mod state;
+pub mod updater;
 
 use state::AppState;
 
@@ -644,6 +645,8 @@ pub fn run() {
         commands::leave_listen_together_room,
         commands::update_listen_together_relay_url,
             commands::set_ui_zoom_level,
+            commands::check_for_update,
+            commands::download_and_install_update,
             commands::get_lyrics_sources_config,
             commands::update_lyrics_sources_config,
         ])
