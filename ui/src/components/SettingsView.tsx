@@ -368,7 +368,7 @@ export function SettingsView() {
   const effectiveDiscordSettings: DiscordRpcSettings = discordSettings ?? {
     enabled: true,
     showLosslessBadge: true,
-    clearOnPause: false,
+    clearOnPause: true,
     clientId: null,
   };
 

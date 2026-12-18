@@ -809,7 +809,7 @@ impl Database {
         self.set_setting(
             SETTING_DISCORD_CLEAR_ON_PAUSE,
             &serde_json::to_string(&normalized.clear_on_pause)
-                .unwrap_or_else(|_| "false".to_string()),
+                .unwrap_or_else(|_| "true".to_string()),
         )?;
         let client_id_json = serde_json::to_string(&normalized.client_id).map_err(|e| {
             crate::error::CoreError::InvalidInput(format!(
@@ -2875,7 +2875,7 @@ mod tests {
         let initial = db.get_discord_rpc_settings().unwrap();
         assert!(initial.enabled);
         assert!(initial.show_lossless_badge);
-        assert!(!initial.clear_on_pause);
+        assert!(initial.clear_on_pause);
         assert!(initial.client_id.is_none());
         assert_eq!(
             initial.effective_client_id(),
@@ -2885,13 +2885,13 @@ mod tests {
         let updated = DiscordRpcSettings {
             enabled: false,
             show_lossless_badge: false,
-            clear_on_pause: true,
+            clear_on_pause: false,
             client_id: Some("  123456789012345678  ".to_string()),
         };
         let saved = db.set_discord_rpc_settings(&updated).unwrap();
         assert!(!saved.enabled);
         assert!(!saved.show_lossless_badge);
-        assert!(saved.clear_on_pause);
+        assert!(!saved.clear_on_pause);
         assert_eq!(saved.client_id.as_deref(), Some("123456789012345678"));
         assert_eq!(saved.effective_client_id(), "123456789012345678");
 

@@ -105,7 +105,7 @@
   --labelDivider: #00000026;
   --vibrantDivider: #3c3c434a;
 
-  --glassMaterialBackground: #f5f5f7e0;
+  --glassMaterialBackground: #f5f5f7bf;
   --glassMaterialShadowColor: #0000001a;
   --glassMaterialInnerStroke: #000000;
   --glassMaterialInnerStrokeAlpha: 0.05;
@@ -113,8 +113,8 @@
   --liquidGlassTint: #0000000a;
 
   --systemStandardThinMaterialSover: #f6f6f67a;
-  --systemStandardThickMaterialSover: #f6f6f6eb;
-  --menuMaterialBackground: #fffffff0;
+  --systemStandardThickMaterialSover: #f6f6f6cc;
+  --menuMaterialBackground: #ffffffd6;
   --systemHeaderMaterialSover: #ffffffeb;
 
   --navSidebarSelectedState: #3c3c431a;
@@ -184,16 +184,16 @@
   --labelDivider: #ffffff1a;
   --vibrantDivider: #ebebf530;
 
-  --glassMaterialBackground: #1a1a1ee6;
+  --glassMaterialBackground: #1c1c2094;
   --glassMaterialShadowColor: #00000033;
   --glassMaterialInnerStroke: #ffffff;
-  --glassMaterialInnerStrokeAlpha: 0.25;
+  --glassMaterialInnerStrokeAlpha: 0.14;
   --liquidGlassTint: #ffffff0f;
 
   --systemStandardThinMaterialSover: #28282880;
-  --systemStandardThickMaterialSover: #1a1a1ef0;
-  --menuMaterialBackground: #1c1c20f2;
-  --systemHeaderMaterialSover: #1f1f1fe6;
+  --systemStandardThickMaterialSover: #1b1b1fb8;
+  --menuMaterialBackground: #1c1c20cc;
+  --systemHeaderMaterialSover: #1f1f1fcc;
 
   --navSidebarSelectedState: #ffffff0d;
   --tracklistHoverColor: #ffffff0f;

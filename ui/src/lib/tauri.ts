@@ -1275,7 +1275,7 @@ export async function setTrackLiked(videoId: string, liked: boolean): Promise<vo
 let previewDiscordSettings: DiscordRpcSettings = {
   enabled: true,
   showLosslessBadge: true,
-  clearOnPause: false,
+  clearOnPause: true,
   clientId: null,
 };
 

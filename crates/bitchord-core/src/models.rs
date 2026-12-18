@@ -1084,7 +1084,7 @@ impl Default for DiscordRpcSettings {
         Self {
             enabled: true,
             show_lossless_badge: true,
-            clear_on_pause: false,
+            clear_on_pause: true,
             client_id: None,
         }
     }

@@ -731,6 +731,11 @@ mod tests {
     fn test_paused_respects_clear_on_pause_setting() {
         let state = playback(PlaybackStatus::Paused, 42_000, 354_000, Some(lossless_format()));
 
+        assert!(
+            build_presence_snapshot(&state, &DiscordRpcSettings::default(), 1_700_000_000)
+                .is_none()
+        );
+
         let keep_paused = DiscordRpcSettings {
             clear_on_pause: false,
             ..Default::default()
