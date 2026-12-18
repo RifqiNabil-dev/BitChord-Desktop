@@ -7,7 +7,7 @@ use tokio::time::timeout;
 use crate::innertube::InnerTubeClient;
 use crate::lyrics::parsers::{
     base64_decode, is_valid_isrc, parse_lrc, parse_plain_lyrics, parse_timestamp_ms, parse_ttml,
-    unescape_xml,
+    strip_genius_header, unescape_xml,
 };
 use crate::lyrics::{
     select_winning_lyrics_with_priority, timeline_fits_duration, LyricsProviderKind,
@@ -1053,19 +1053,7 @@ pub async fn fetch_genius(
     }
     let val: Value = resp.json().await.ok()?;
     let sections = val.pointer("/response/sections").and_then(Value::as_array)?;
-    let mut song_url: Option<String> = None;
-    for section in sections {
-        if section.get("type").and_then(Value::as_str) == Some("song") {
-            if let Some(url) = section
-                .pointer("/hits/0/result/url")
-                .and_then(Value::as_str)
-            {
-                song_url = Some(url.to_string());
-                break;
-            }
-        }
-    }
-    let url = song_url?;
+    let url = select_genius_song_url(sections, q)?;
     if !is_allowed_genius_url(&url) {
         return None;
     }
@@ -1076,7 +1064,103 @@ pub async fn fetch_genius(
     let bytes = read_body_bounded(html_resp, MAX_GENIUS_HTML_BYTES).await?;
     let html = String::from_utf8_lossy(&bytes);
     let extracted = extract_genius_lyrics_html(&html)?;
-    parse_plain_lyrics(&extracted, "genius")
+    parse_plain_lyrics(&strip_genius_header(&extracted), "genius")
+}
+
+/// Title tokens with parenthetical/bracketed segments (feat., remix tags) removed.
+fn core_title_tokens(raw: &str) -> Vec<String> {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for c in raw.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => stripped.push(c),
+            _ => {}
+        }
+    }
+    let toks = norm_tokens(&stripped);
+    if toks.is_empty() {
+        norm_tokens(raw)
+    } else {
+        toks
+    }
+}
+
+/// Strict title + artist validation of a Genius search hit `result` object.
+pub(crate) fn genius_result_matches_query(result: &Value, q: &NormalizedLyricsQuery) -> bool {
+    let title = result
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let q_toks = core_title_tokens(&q.title);
+    let r_toks = core_title_tokens(title);
+    if q_toks.is_empty() || r_toks.is_empty() {
+        return false;
+    }
+    let overlap = q_toks.iter().filter(|t| r_toks.contains(t)).count();
+    // Require >= 75% token overlap relative to the longer title.
+    if overlap * 4 < q_toks.len().max(r_toks.len()) * 3 {
+        return false;
+    }
+
+    let mut artist_text = String::new();
+    for key in ["artist_names", "primary_artist_names"] {
+        if let Some(s) = result.get(key).and_then(Value::as_str) {
+            artist_text.push(' ');
+            artist_text.push_str(s);
+        }
+    }
+    if let Some(s) = result.pointer("/primary_artist/name").and_then(Value::as_str) {
+        artist_text.push(' ');
+        artist_text.push_str(s);
+    }
+    // Featured-artist credit may appear in the full title ("Song (feat. X) by Y").
+    if let Some(s) = result.get("full_title").and_then(Value::as_str) {
+        artist_text.push(' ');
+        artist_text.push_str(s);
+    }
+    let r_art = norm_tokens(&artist_text);
+    let sig = |toks: Vec<String>| -> Vec<String> {
+        toks.into_iter()
+            .filter(|t| t.len() >= 2 && !ARTIST_FILLER_TOKENS.contains(&t.as_str()))
+            .collect()
+    };
+    let q_art = sig(norm_tokens(&q.artist));
+    if q_art.is_empty() {
+        return true;
+    }
+    if r_art.is_empty() {
+        return false;
+    }
+    q_art.iter().any(|t| r_art.contains(t))
+}
+
+/// Picks the first `song` hit that passes strict title + artist validation.
+pub(crate) fn select_genius_song_url(
+    sections: &[Value],
+    q: &NormalizedLyricsQuery,
+) -> Option<String> {
+    for section in sections {
+        if section.get("type").and_then(Value::as_str) != Some("song") {
+            continue;
+        }
+        let Some(hits) = section.get("hits").and_then(Value::as_array) else {
+            continue;
+        };
+        for hit in hits {
+            let Some(result) = hit.get("result") else {
+                continue;
+            };
+            if !genius_result_matches_query(result, q) {
+                continue;
+            }
+            if let Some(url) = result.get("url").and_then(Value::as_str) {
+                return Some(url.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Maximum Genius lyrics page size read into memory.
@@ -1436,6 +1520,31 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn test_genius_rejects_unrelated_hit_and_accepts_match() {
+        let q = NormalizedLyricsQuery {
+            title: "Dumes (feat. Wawes)".to_string(),
+            artist: "Denny Caknan".to_string(),
+            album: None,
+            duration_ms: None,
+            ..sample_query(None)
+        };
+        let sections = serde_json::json!([{"type": "song", "hits": [
+            {"result": {"title": "Dreams", "artist_names": "Fleetwood Mac", "url": "https://genius.com/fm-dreams-lyrics"}},
+            {"result": {"title": "Dumes", "artist_names": "Denny Caknan & Wawes", "url": "https://genius.com/dc-dumes-lyrics"}}
+        ]}]);
+        let arr = sections.as_array().unwrap();
+        assert_eq!(
+            select_genius_song_url(arr, &q).as_deref(),
+            Some("https://genius.com/dc-dumes-lyrics")
+        );
+        let only_wrong = serde_json::json!([{"type": "song", "hits": [
+            {"result": {"title": "Dumb", "artist_names": "Nirvana", "url": "https://genius.com/x"}},
+            {"result": {"title": "Dumes", "artist_names": "Someone Else", "url": "https://genius.com/y"}}
+        ]}]);
+        assert!(select_genius_song_url(only_wrong.as_array().unwrap(), &q).is_none());
+    }
 
     #[test]
     fn test_genius_url_host_validation() {

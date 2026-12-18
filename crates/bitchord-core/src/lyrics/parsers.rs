@@ -760,6 +760,62 @@ fn is_credit_header_line(line: &str) -> bool {
     prefixes.iter().any(|p| line.starts_with(p))
 }
 
+/// If `line` starts with `<digits> Contributor(s)`, returns the text following the first
+/// `Lyrics` marker (possibly empty); `None` if the line is not a Genius contributor header.
+fn genius_contributor_header_remainder(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = t[digits..].trim_start();
+    if !rest.to_ascii_lowercase().starts_with("contributor") {
+        return None;
+    }
+    match rest.find("Lyrics") {
+        Some(i) => Some(&rest[i + "Lyrics".len()..]),
+        None => Some(""),
+    }
+}
+
+/// Strips Genius page header noise (`"N Contributors ... Lyrics"`, translation lists and
+/// `"... Read More"` descriptions) that precedes the actual lyrics.
+pub fn strip_genius_header(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    // Only inspect the first few non-empty lines so real lyrics are never cut.
+    let mut seen = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        seen += 1;
+        if seen > 8 {
+            break;
+        }
+        if let Some(rem) = genius_contributor_header_remainder(line) {
+            let mut kept: Vec<&str> = Vec::new();
+            let rem = rem.trim();
+            // Description blurb ending in "Read More" precedes the lyrics.
+            let mut tail_start = idx + 1;
+            if !rem.is_empty() && !rem.ends_with("Read More") {
+                kept.push(rem);
+            }
+            if !rem.ends_with("Read More") {
+                if let Some(pos) = lines[tail_start..]
+                    .iter()
+                    .take(6)
+                    .position(|l| l.trim_end().ends_with("Read More"))
+                {
+                    tail_start += pos + 1;
+                }
+            }
+            kept.extend(lines[tail_start..].iter().copied());
+            return kept.join("\n");
+        }
+    }
+    text.to_string()
+}
+
 /// Converts plain-text lyrics (e.g. Genius or YouTube Music description) into a `LyricDocument`.
 pub fn parse_plain_lyrics(text: &str, provider: &str) -> Option<LyricDocument> {
     let lines: Vec<LyricLine> = text
@@ -791,6 +847,19 @@ pub fn parse_plain_lyrics(text: &str, provider: &str) -> Option<LyricDocument> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_strip_genius_header_variants() {
+        let a = "1 ContributorDumes (feat. Wawes) Lyrics\n[Intro]\nHallo Welt";
+        assert_eq!(strip_genius_header(a), "[Intro]\nHallo Welt");
+        let b = "12 Contributors\nTranslationsEnglish\nDumes Lyrics\n[Verse]\nzeile";
+        // No inline "Lyrics" on contributor line: header line is dropped only.
+        assert!(strip_genius_header(b).ends_with("[Verse]\nzeile"));
+        let c = "3 ContributorsSong Lyrics\nA blurb about it… Read More\n[Verse 1]\nline one";
+        assert_eq!(strip_genius_header(c), "[Verse 1]\nline one");
+        let d = "No header here\nline two";
+        assert_eq!(strip_genius_header(d), d);
+    }
 
     #[test]
     fn test_base64_roundtrip() {

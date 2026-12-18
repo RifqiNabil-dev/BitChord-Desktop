@@ -47,6 +47,19 @@ impl PlayerClientKind {
     /// followed by `IOS` and `WEB_REMIX` (with cookie & `SAPISIDHASH` when signed in).
     pub const FALLBACK_CHAIN: [Self; 3] = [Self::VisionOs, Self::Ios, Self::WebRemix];
 
+    /// Chain used when the user is signed in: authenticated clients first so Premium
+    /// formats (`itag 141` / `774`) are preferred; anonymous `VisionOs` remains last resort.
+    pub const AUTH_FALLBACK_CHAIN: [Self; 3] = [Self::Ios, Self::WebRemix, Self::VisionOs];
+
+    /// Selects the client fallback chain for the given session state.
+    pub fn chain_for(is_signed_in: bool) -> [Self; 3] {
+        if is_signed_in {
+            Self::AUTH_FALLBACK_CHAIN
+        } else {
+            Self::FALLBACK_CHAIN
+        }
+    }
+
     pub fn client_name(self) -> &'static str {
         match self {
             Self::VisionOs => "VISIONOS",
@@ -458,7 +471,7 @@ impl StreamResolver {
 
         let mut last_error: Option<String> = None;
 
-        for client in PlayerClientKind::FALLBACK_CHAIN {
+        for client in PlayerClientKind::chain_for(is_signed_in) {
             let excluded = {
                 let mut st = self.state.lock().expect("stream resolver mutex poisoned");
                 st.is_client_excluded(client)
@@ -674,7 +687,7 @@ pub fn compute_probe_range(content_length: Option<u64>) -> String {
 
 fn check_playability_status(
     payload: &Value,
-    client: PlayerClientKind,
+    _client: PlayerClientKind,
 ) -> Option<ClientAttemptError> {
     let status = payload
         .pointer("/playabilityStatus/status")
@@ -691,17 +704,16 @@ fn check_playability_status(
         .to_string();
     let lower = reason.to_ascii_lowercase();
 
+    if status.eq_ignore_ascii_case("LOGIN_REQUIRED") {
+        return Some(ClientAttemptError::SoftFailure(format!("{status}: {reason}")));
+    }
+
     // Permanent unplayable conditions (geo-block, private, unavailable, premium-only)
     if lower.contains("private video")
         || lower.contains("not available in your country")
         || lower.contains("video unavailable")
         || lower.contains("music premium")
     {
-        return Some(ClientAttemptError::PermanentUnplayable(reason));
-    }
-
-    // Age-restricted or login-required on native clients can fall through to WEB_REMIX.
-    if client == PlayerClientKind::WebRemix && status.eq_ignore_ascii_case("LOGIN_REQUIRED") {
         return Some(ClientAttemptError::PermanentUnplayable(reason));
     }
 
@@ -895,6 +907,42 @@ fn _assert_music_base() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_chain_selection_auth_vs_anonymous() {
+        assert_eq!(
+            PlayerClientKind::chain_for(true),
+            [
+                PlayerClientKind::Ios,
+                PlayerClientKind::WebRemix,
+                PlayerClientKind::VisionOs
+            ]
+        );
+        assert_eq!(
+            PlayerClientKind::chain_for(false),
+            [
+                PlayerClientKind::VisionOs,
+                PlayerClientKind::Ios,
+                PlayerClientKind::WebRemix
+            ]
+        );
+    }
+
+    #[test]
+    fn test_client_specific_rejections_are_soft() {
+        let login = serde_json::json!({"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in"}});
+        for client in PlayerClientKind::AUTH_FALLBACK_CHAIN {
+            assert!(matches!(
+                check_playability_status(&login, client),
+                Some(ClientAttemptError::SoftFailure(_))
+            ));
+        }
+        // signatureCipher-only formats (no direct url) yield no candidate -> soft failure upstream.
+        let cipher = serde_json::json!({"streamingData": {"adaptiveFormats": [
+            {"itag": 141, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "signatureCipher": "s=abc&url=x"}
+        ]}});
+        assert!(select_best_audio_format(&cipher, "v", PlayerClientKind::Ios).is_none());
+    }
 
     #[test]
     fn test_player_body_never_contains_ad_playback_context() {
