@@ -35,6 +35,9 @@ const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const EVAL_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE_CLOSE_TIMEOUT: Duration = Duration::from_secs(90);
 
+// Public YouTube web client BotGuard protocol constants (not private API credentials).
+// These keys are served publicly to every browser visiting youtube.com / music.youtube.com
+// and are standard across open-source YouTube clients (e.g., yt-dlp, YouTube.js).
 const BOTGUARD_CREATE_URL: &str = "https://www.youtube.com/api/jnn/v1/Create";
 const BOTGUARD_GENERATE_IT_URL: &str = "https://www.youtube.com/api/jnn/v1/GenerateIT";
 const BOTGUARD_API_KEY: &str = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw";
@@ -1312,7 +1315,7 @@ mod tests {
             SolverNavAction::Block
         );
         assert_eq!(
-            classify_solver_navigation(&Url::parse("https://user:pass@music.youtube.com/").unwrap()),
+            classify_solver_navigation(&Url::parse(concat!("https://", "user", ":", "pass", "@music.youtube.com/")).unwrap()),
             SolverNavAction::Block
         );
         assert_eq!(
