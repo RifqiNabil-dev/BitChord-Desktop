@@ -35,7 +35,7 @@ function rgbStr(c: RgbColor, alpha = 1): string {
 
 /**
  * 3-pool Ambient Mesh Gradient canvas driven by `BackdropTrio` (`deep`, `prim`, `acc`).
- * Capped at 30 FPS and automatically halts when paused, hidden, or reduced-motion is enabled.
+ * Capped at 15 FPS, 64x36 backing store and automatically halts when paused, hidden, or reduced-motion is enabled.
  */
 function AmbientMeshBackdrop({
   backdrop,
@@ -54,8 +54,9 @@ function AmbientMeshBackdrop({
     if (!ctx) return;
 
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const w = 320;
-    const h = 180;
+    // Tiny backing store; CSS bilinear upscaling smooths the gradients at a fraction of the fill cost.
+    const w = 64;
+    const h = 36;
     canvas.width = w;
     canvas.height = h;
 
@@ -102,7 +103,7 @@ function AmbientMeshBackdrop({
 
     let rafId = 0;
     let lastRender = performance.now();
-    const minFrameMs = 1000 / 24; // Smooth ambient drift capped at 24 FPS
+    const minFrameMs = 1000 / 15; // Slow ambient drift capped at 15 FPS
 
     const stopLoop = () => {
       if (rafId) {
@@ -154,7 +155,8 @@ function AmbientMeshBackdrop({
     >
       <canvas
         ref={canvasRef}
-        className="h-full w-full scale-110 object-cover blur-[56px] saturate-[1.25] transition-opacity duration-[800ms] ease-out"
+        className="h-full w-full scale-110 saturate-[1.25]"
+        style={{ imageRendering: 'auto' }}
       />
       <div
         className="absolute inset-0"

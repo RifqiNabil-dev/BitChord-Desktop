@@ -57,7 +57,7 @@ export function ReplayModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modalScrimColor)] p-4 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modalScrimColor)] p-4"
       onClick={() => setOpen(false)}
     >
       <div
@@ -140,7 +140,7 @@ export function ReplayModal() {
             <div className="space-y-6">
               {/* Hero Summary Card: Minutes Listened */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div className="rounded-[16px] border border-white/12 bg-white/[0.06] p-5 backdrop-blur-md sm:col-span-2">
+                <div className="rounded-[16px] border border-white/12 bg-white/[0.06] p-5 sm:col-span-2">
                   <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--systemSecondary)] uppercase">
                     {t('replayMinutesListenedHeading')}
                   </div>
@@ -173,7 +173,7 @@ export function ReplayModal() {
                 </div>
 
                 {/* #1 Highlight Pill */}
-                <div className="flex flex-col justify-between rounded-[16px] border border-white/12 bg-white/[0.06] p-5 backdrop-blur-md">
+                <div className="flex flex-col justify-between rounded-[16px] border border-white/12 bg-white/[0.06] p-5">
                   <div className="text-[11px] font-semibold tracking-[0.12em] text-[var(--keyColor)] uppercase">
                     {t('replayTopArtistBadge')}
                   </div>

@@ -195,7 +195,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
   return (
     <nav
       aria-label="Main"
-      className="glass-pill absolute inset-y-0 left-0 z-30 flex w-[var(--web-navigation-width)] flex-col overflow-hidden rounded-none shadow-none! [contain:layout_style] after:shadow-[inset_-1px_0_0_var(--glassMaterialInnerStroke)]!"
+      className="glass-pill absolute inset-y-0 left-0 z-30 flex w-[var(--web-navigation-width)] flex-col overflow-hidden rounded-none shadow-none! after:shadow-[inset_-1px_0_0_var(--glassMaterialInnerStroke)]!"
     >
       {/* Brand Wordmark */}
       <div className="relative z-1 mt-1 flex h-[56px] shrink-0 items-center px-[18px]">
@@ -477,8 +477,9 @@ export function Sidebar({ addonCount }: SidebarProps) {
             role="menu"
             aria-label="Switch Account"
             style={{ left: `${switcherPos.left}px`, bottom: `${switcherPos.bottom}px` }}
-            className="glass-pill animate-menu-in fixed z-50 max-h-[calc(100vh-24px)] w-[264px] overflow-y-auto rounded-[14px] p-1.5 text-[12.5px] text-[var(--systemPrimary)]"
+            className="glass-pill animate-menu-in fixed z-50 w-[264px] rounded-[14px] text-[12.5px] text-[var(--systemPrimary)]"
           >
+            <div className="relative max-h-[calc(100vh-24px)] overflow-y-auto rounded-[14px] p-1.5">
             <div className="px-2.5 pt-1.5 pb-1 text-[10.5px] font-semibold tracking-[0.08em] text-[var(--systemTertiary)] uppercase">
               {t('navSwitchAccount')}
             </div>
@@ -670,6 +671,7 @@ export function Sidebar({ addonCount }: SidebarProps) {
                 </div>
               </button>
             )}
+            </div>
           </div>,
           document.body,
         )}

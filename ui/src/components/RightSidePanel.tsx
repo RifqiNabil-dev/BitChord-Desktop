@@ -299,7 +299,7 @@ export const RightSidePanel = memo(function RightSidePanel() {
   return (
     <aside
       aria-label={sidePanel === 'queue' ? 'Up Next' : t('playerLyrics')}
-      className="glass-material shadow-glass animate-slide-in absolute inset-y-0 right-0 z-30 flex w-[var(--side-panel-width)] flex-col border-l border-[var(--labelDivider)] will-change-transform [contain:layout_style]"
+      className="glass-material shadow-glass animate-slide-in absolute inset-y-0 right-0 z-30 flex w-[var(--side-panel-width)] flex-col border-l border-[var(--labelDivider)]"
     >
       {sidePanel === 'lyrics' ? (
         <>

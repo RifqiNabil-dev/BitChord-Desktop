@@ -574,7 +574,12 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
                 : 'text-[19px]';
 
             const blurPx =
-              blurUnfocusedLyrics && isSynced && !isUserScrolling && activeLineIndex >= 0 && !isActive
+              blurUnfocusedLyrics &&
+              isSynced &&
+              !isUserScrolling &&
+              activeLineIndex >= 0 &&
+              !isActive &&
+              distance <= 3 // distant lines rely on opacity only (no compositor blur layer)
                 ? DISTANCE_BLUR_PX[distance]
                 : 0;
             const syllables = effectiveSyllablesByLine[idx] ?? [];

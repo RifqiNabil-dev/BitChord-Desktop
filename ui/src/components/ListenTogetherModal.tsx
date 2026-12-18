@@ -197,7 +197,7 @@ export function ListenTogetherModal() {
   if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modalScrimColor)] p-4 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modalScrimColor)] p-4"
       onClick={() => setOpen(false)}
     >
       <div

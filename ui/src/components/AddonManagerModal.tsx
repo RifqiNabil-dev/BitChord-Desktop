@@ -71,7 +71,7 @@ export function AddonManagerModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modalScrimColor)] p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--modalScrimColor)] p-4"
       onClick={() => setOpen(false)}
     >
       <div

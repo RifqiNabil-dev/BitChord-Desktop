@@ -6,7 +6,7 @@
 
 @theme {
   --animate-menu-in: menu-in 0.12s ease-out;
-  --animate-slide-in: slide-in var(--duration-panel) var(--ease-out-panel) forwards;
+  --animate-slide-in: slide-in var(--duration-panel) var(--ease-out-panel);
   --animate-fade: fade 0.15s ease-out;
   --animate-zoom: zoom 0.2s ease-out;
   --animate-fade-in: fade-in 0.4s ease;
@@ -195,19 +195,21 @@
   font: --value([*]) var(--font-family);
 }
 
-@utility glass-material {
-  background-color: var(--glassMaterialBackground);
-  backdrop-filter: var(--glassMaterialBackdropFilter);
-  -webkit-backdrop-filter: var(--glassMaterialBackdropFilter);
-}
+@layer components {
+  .glass-material {
+    background-color: var(--glassMaterialBackground);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+    backdrop-filter: blur(28px) saturate(180%);
+  }
 
-@utility glass-pill {
-  background-color: var(--glassMaterialBackground);
-  backdrop-filter: saturate(2.2) blur(16px);
-  -webkit-backdrop-filter: saturate(2.2) blur(16px);
-  box-shadow: 0 10px 40px var(--glassMaterialShadowColor);
+  .glass-pill {
+    background-color: var(--glassMaterialBackground);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+    backdrop-filter: blur(28px) saturate(180%);
+    box-shadow: 0 10px 40px var(--glassMaterialShadowColor);
+  }
 
-  &::after {
+  .glass-pill::after {
     content: '';
     position: absolute;
     inset: 0;
@@ -220,25 +222,25 @@
       inset -0.5px -0.5px 0 var(--glassMaterialInnerStroke);
     opacity: var(--glassMaterialInnerStrokeAlpha);
   }
-}
 
-@utility liquid-glass {
-  position: relative;
-  background-color: var(--systemStandardThickMaterialSover);
-  background-image: linear-gradient(
-    180deg,
-    color-mix(in srgb, #fff 7%, transparent),
-    color-mix(in srgb, #fff 1%, transparent) 45%,
-    transparent
-  );
-  backdrop-filter: blur(16px) saturate(180%) brightness(1.04);
-  -webkit-backdrop-filter: blur(16px) saturate(180%) brightness(1.04);
-  box-shadow:
-    inset 0 0.5px 0 color-mix(in srgb, #fff 38%, transparent),
-    inset 0 -0.5px 0 color-mix(in srgb, #000 6%, transparent),
-    0 10px 32px var(--glassMaterialShadowColor);
+  .liquid-glass {
+    position: relative;
+    background-color: var(--systemStandardThickMaterialSover);
+    background-image: linear-gradient(
+      180deg,
+      color-mix(in srgb, #fff 7%, transparent),
+      color-mix(in srgb, #fff 1%, transparent) 45%,
+      transparent
+    );
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+    backdrop-filter: blur(28px) saturate(180%);
+    box-shadow:
+      inset 0 0.5px 0 color-mix(in srgb, #fff 38%, transparent),
+      inset 0 -0.5px 0 color-mix(in srgb, #000 6%, transparent),
+      0 10px 32px var(--glassMaterialShadowColor);
+  }
 
-  &::before {
+  .liquid-glass::before {
     content: '';
     position: absolute;
     inset: 0;
@@ -252,7 +254,6 @@
     opacity: 0.45;
   }
 }
-
 @utility artwork-stroke {
   &::after {
     content: '';
