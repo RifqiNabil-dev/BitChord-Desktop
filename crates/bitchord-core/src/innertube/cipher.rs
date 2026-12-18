@@ -769,6 +769,50 @@ fn extract_n_export_expr(js: &str) -> Option<String> {
         }
     }
 
+    // 4d. XOR-indexed string-table setter: res=fn(key^A,key^B,arg),obj[tbl[key^SET_XOR]](tbl[key^N_XOR],res)
+    if let Ok(re) = Regex::new(
+        r#"(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*\]\s*\]\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*\]\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)"#,
+    ) {
+        for c in re.captures_iter(js) {
+            let key = &c[3];
+            let tbl = &c[7];
+            if &c[5] != key
+                || &c[8] != key
+                || &c[11] != key
+                || &c[10] != tbl
+                || &c[1] != &c[13]
+            {
+                continue;
+            }
+            let (Ok(a_xor), Ok(b_xor), Ok(set_xor), Ok(n_xor)) = (
+                c[4].parse::<usize>(),
+                c[6].parse::<usize>(),
+                c[9].parse::<usize>(),
+                c[12].parse::<usize>(),
+            ) else {
+                continue;
+            };
+            for (raw_str, delim) in find_string_table_splits(js, tbl) {
+                let entries: Vec<&str> = raw_str.split(&delim).collect();
+                for (set_idx, &entry) in entries.iter().enumerate() {
+                    if entry != "set" {
+                        continue;
+                    }
+                    let key_val = set_xor ^ set_idx;
+                    let n_idx = key_val ^ n_xor;
+                    if entries.get(n_idx).copied() == Some("n") {
+                        let arg_a = key_val ^ a_xor;
+                        let arg_b = key_val ^ b_xor;
+                        return Some(format!(
+                            "function(v){{return {}({arg_a},{arg_b},v);}}",
+                            &c[2]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // 5. Fallback: enclosing function containing "enhanced_except_" (or its string-table reference) outside string tables.
     let ranges = string_table_ranges(js);
     let marker = find_outside_ranges(js, "enhanced_except_", &ranges).or_else(|| {
@@ -885,9 +929,17 @@ fn find_iife_footer(js: &str) -> Option<usize> {
     re.find_iter(js).last().map(|m| m.start())
 }
 
+/// Result of patching a `base.js` bundle to expose cipher transform helpers on `window`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchedPlayerJs {
+    pub code: String,
+    pub has_n: bool,
+    pub has_s: bool,
+}
+
 /// Patches a `base.js` bundle to export `window.__bc_n` and/or `window.__bc_s` immediately before
-/// the final `_yt_player` IIFE footer so a browser context can invoke them directly.
-pub fn patch_player_js_exports(js: &str) -> Option<String> {
+/// the final `_yt_player` IIFE footer, returning export presence flags alongside the patched code.
+pub fn patch_player_js_exports_detailed(js: &str) -> Option<PatchedPlayerJs> {
     let footer_idx = find_iife_footer(js)?;
     let n_expr = extract_n_export_expr(js);
     let s_expr = extract_s_export_expr(js);
@@ -895,6 +947,8 @@ pub fn patch_player_js_exports(js: &str) -> Option<String> {
         return None;
     }
 
+    let has_n = n_expr.is_some();
+    let has_s = s_expr.is_some();
     let mut exports = String::new();
     if let Some(n) = n_expr {
         exports.push_str(&format!(";try{{window.__bc_n={n};}}catch(_){{}}"));
@@ -903,11 +957,17 @@ pub fn patch_player_js_exports(js: &str) -> Option<String> {
         exports.push_str(&format!(";try{{window.__bc_s={s};}}catch(_){{}}"));
     }
 
-    let mut out = String::with_capacity(js.len() + exports.len());
-    out.push_str(&js[..footer_idx]);
-    out.push_str(&exports);
-    out.push_str(&js[footer_idx..]);
-    Some(out)
+    let mut code = String::with_capacity(js.len() + exports.len());
+    code.push_str(&js[..footer_idx]);
+    code.push_str(&exports);
+    code.push_str(&js[footer_idx..]);
+    Some(PatchedPlayerJs { code, has_n, has_s })
+}
+
+/// Patches a `base.js` bundle to export `window.__bc_n` and/or `window.__bc_s` immediately before
+/// the final `_yt_player` IIFE footer so a browser context can invoke them directly.
+pub fn patch_player_js_exports(js: &str) -> Option<String> {
+    patch_player_js_exports_detailed(js).map(|p| p.code)
 }
 
 /// Evaluates `entry(input)` after `snippet` in a bounded, fresh JS context.
@@ -1596,5 +1656,50 @@ var run=function(c){var b;(b=c.get(y[1]))&&(b=myN(b),c.set(y[1],b));};
             eval_patched_iife(&patched_this, "window.__bc_n('yo');"),
             "yo!"
         );
+    }
+
+    #[test]
+    fn patch_player_js_exports_supports_xor_indexed_string_table_n_dispatcher() {
+        let js = r#"(function(g){
+var tbl="a;set;b;n;c".split(";");
+var fnN=function(a,b,c){if(a!==17||b!==42)throw new Error("bad args");return "ok:"+c.split("").reverse().join("");};
+var run=function(d,f,c){var h;(h=fnN(f^117,f^78,c),d[tbl[f^101]](tbl[f^103],h));};
+})(_yt_player);"#;
+
+        let patched = patch_player_js_exports_detailed(js).unwrap();
+        assert!(patched.has_n);
+        assert!(!patched.has_s);
+        assert!(patched
+            .code
+            .contains("window.__bc_n=function(v){return fnN(17,42,v);}"));
+        assert_eq!(
+            patch_player_js_exports(js).as_deref(),
+            Some(patched.code.as_str())
+        );
+        assert_eq!(
+            eval_patched_iife(&patched.code, "window.__bc_n('abc');"),
+            "ok:cba"
+        );
+
+        let spaced = r#"(function(g){
+var $tbl="a;set;b;n;c".split(";");
+var $fn=function(a,b,c){if(a!==17||b!==42)throw new Error("bad args");return c+"_ok";};
+var run=function(obj,$key,arg){var _res;(_res = $fn( $key ^ 117 , $key ^ 78 , arg ) , obj[ $tbl[ $key ^ 101 ] ]( $tbl[ $key ^ 103 ] , _res ));};
+})(_yt_player);"#;
+        let patched_spaced = patch_player_js_exports_detailed(spaced).unwrap();
+        assert!(patched_spaced.has_n);
+        assert!(patched_spaced
+            .code
+            .contains("window.__bc_n=function(v){return $fn(17,42,v);}"));
+        assert_eq!(
+            eval_patched_iife(&patched_spaced.code, "window.__bc_n('xyz');"),
+            "xyz_ok"
+        );
+
+        let bad_xor = js.replace("f^103", "f^102");
+        assert!(patch_player_js_exports_detailed(&bad_xor).is_none());
+
+        let bad_key = js.replace("tbl[f^103]", "tbl[g^103]");
+        assert!(patch_player_js_exports_detailed(&bad_key).is_none());
     }
 }

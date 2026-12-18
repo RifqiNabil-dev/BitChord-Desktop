@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBui
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use bitchord_core::innertube::cipher::patch_player_js_exports;
+use bitchord_core::innertube::cipher::patch_player_js_exports_detailed;
 use bitchord_core::innertube::{
     WebRemixSolveRequest, WebRemixSolveResult, WebRemixSolver, WEB_USER_AGENT,
 };
@@ -96,9 +96,8 @@ fn is_allowed_player_js_url(raw: &str) -> bool {
     classify_solver_navigation(&url) == SolverNavAction::Allow
 }
 
-fn sanitize_log_error(err: &CoreError) -> String {
-    let cleaned: String = err
-        .to_string()
+fn sanitize_log_str(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
         .split_whitespace()
         .map(|tok| {
             let lower = tok.to_ascii_lowercase();
@@ -116,7 +115,11 @@ fn sanitize_log_error(err: &CoreError) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    cleaned.chars().take(200).collect()
+    cleaned.chars().take(max_chars).collect()
+}
+
+fn sanitize_log_error(err: &CoreError) -> String {
+    sanitize_log_str(&err.to_string(), 200)
 }
 
 fn base64_decode_lenient(input: &str) -> Result<Vec<u8>, String> {
@@ -265,6 +268,7 @@ const PO_TOKEN_AND_BRIDGE_JS: &str = r#"(function () {
   window.__bc_poTokenMinter = null;
   window.__bc_n = null;
   window.__bc_s = null;
+  window.__bc_patch_err = null;
 
   window.__bc_send = function (id, nonce, obj) {
     try {
@@ -836,12 +840,23 @@ impl WebView2RemixSolver {
                     "rejected untrusted player_js_url".to_string(),
                 ));
             }
-            let Some(patched) = patch_player_js_exports(&req.player_js_body) else {
+            let Some(patched) = patch_player_js_exports_detailed(&req.player_js_body) else {
                 tracing::warn!("Could not patch base.js exports for WebView2 cipher solving");
                 return Ok((HashMap::new(), HashMap::new()));
             };
-            let stubs = "window._yt_player=window._yt_player||{};window.ytcfg=window.ytcfg||{d:function(){return {};},get:function(){return undefined;},set:function(){}};window.__bc_n=null;window.__bc_s=null;";
-            win.eval(&format!("{stubs}\n{patched}")).map_err(|e| {
+            tracing::debug!(
+                video_id = %req.video_id,
+                patch_has_n = patched.has_n,
+                patch_has_s = patched.has_s,
+                "Patched base.js exports for WebView2 cipher solving"
+            );
+            let wrapped_script = format!(
+                r#"window._yt_player=window._yt_player||{{}};window.ytcfg=window.ytcfg||{{d:function(){{return {{}};}},get:function(){{return undefined;}},set:function(){{}}}};window.__bc_n=null;window.__bc_s=null;window.__bc_patch_err=null;try{{
+{code}
+}}catch(e){{var m=String(e&&e.message?e.message:e);m=m.replace(/https?:\/\/\S+/gi,"[redacted]").replace(/\b(?:sig|pot|key|n|sapisid)=\S+/gi,"[redacted]");window.__bc_patch_err=m.slice(0,120);}}"#,
+                code = patched.code
+            );
+            win.eval(&wrapped_script).map_err(|e| {
                 CoreError::InnerTube(format!("failed to evaluate patched player script: {e}"))
             })?;
             let mut st = self.state.lock().expect("solver state lock poisoned");
@@ -858,23 +873,33 @@ impl WebView2RemixSolver {
                 format!(
                     r#"(function(){{
                         var id={id},nonce={nonce_q},ns={n_json},ss={s_json};
+                        function redact(e,tok){{
+                            var m=String(e&&e.message?e.message:e);
+                            if(tok){{m=m.split(tok).join("[redacted]");}}
+                            return m.replace(/https?:\/\/\S+/gi,"[redacted]").replace(/\b(?:sig|pot|key|n|sapisid)=\S+/gi,"[redacted]").slice(0,120);
+                        }}
                         try{{
-                            var outN={{}},outS={{}};
-                            if(typeof window.__bc_n==="function"){{
+                            var outN={{}},outS={{}},nErr=null;
+                            var hasN=typeof window.__bc_n==="function",hasS=typeof window.__bc_s==="function";
+                            if(hasN){{
                                 for(var i=0;i<ns.length;i++){{
-                                    var r=window.__bc_n(ns[i]);
-                                    if(typeof r==="string"&&r.length>0&&r.indexOf("enhanced_except_")!==0){{outN[ns[i]]=r;}}
+                                    try{{
+                                        var r=window.__bc_n(ns[i]);
+                                        if(typeof r==="string"&&r.length>0&&r!==ns[i]&&r.indexOf("enhanced_except_")!==0){{outN[ns[i]]=r;}}
+                                    }}catch(ne){{
+                                        if(nErr===null){{nErr=redact(ne,ns[i]);}}
+                                    }}
                                 }}
                             }}
-                            if(typeof window.__bc_s==="function"){{
+                            if(hasS){{
                                 for(var j=0;j<ss.length;j++){{
                                     var sr=window.__bc_s(ss[j]);
                                     if(typeof sr==="string"&&sr.length>0){{outS[ss[j]]=sr;}}
                                 }}
                             }}
-                            window.__bc_send(id,nonce,{{ok:true,value:{{n:outN,s:outS}}}});
+                            window.__bc_send(id,nonce,{{ok:true,value:{{n:outN,s:outS,hasN:hasN,hasS:hasS,patchErr:window.__bc_patch_err||null,nErr:nErr}}}});
                         }}catch(e){{
-                            window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                            window.__bc_send(id,nonce,{{ok:false,error:redact(e,"")}});
                         }}
                     }})();"#,
                     nonce_q = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into())
@@ -882,11 +907,24 @@ impl WebView2RemixSolver {
             })
             .await?;
 
+        let has_n = result.get("hasN").and_then(Value::as_bool).unwrap_or(false);
+        let has_s = result.get("hasS").and_then(Value::as_bool).unwrap_or(false);
+        let patch_err = result
+            .get("patchErr")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_log_str(s, 120));
+        let n_err = result
+            .get("nErr")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_log_str(s, 120));
+
         let mut solved_n = HashMap::new();
         if let Some(obj) = result.get("n").and_then(Value::as_object) {
             for (k, v) in obj {
                 if let Some(s) = v.as_str() {
-                    if !s.is_empty() && !s.starts_with("enhanced_except_") {
+                    if !s.is_empty() && s != k && !s.starts_with("enhanced_except_") {
                         solved_n.insert(k.clone(), s.to_string());
                     }
                 }
@@ -901,6 +939,37 @@ impl WebView2RemixSolver {
                     }
                 }
             }
+        }
+
+        if patch_err.is_some()
+            || (!req.raw_n_params.is_empty() && (!has_n || n_err.is_some()))
+            || (!req.raw_s_params.is_empty() && !has_s)
+        {
+            tracing::warn!(
+                video_id = %req.video_id,
+                has_n,
+                has_s,
+                patch_err = ?patch_err,
+                n_err = ?n_err,
+                n_requested = req.raw_n_params.len(),
+                s_requested = req.raw_s_params.len(),
+                n_solved = solved_n.len(),
+                s_solved = solved_s.len(),
+                "WebView2 cipher evaluation reported export or runtime diagnostics"
+            );
+        } else {
+            tracing::debug!(
+                video_id = %req.video_id,
+                has_n,
+                has_s,
+                patch_err = ?patch_err,
+                n_err = ?n_err,
+                n_requested = req.raw_n_params.len(),
+                s_requested = req.raw_s_params.len(),
+                n_solved = solved_n.len(),
+                s_solved = solved_s.len(),
+                "WebView2 cipher evaluation diagnostics"
+            );
         }
         Ok((solved_n, solved_s))
     }
