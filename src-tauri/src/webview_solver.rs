@@ -96,6 +96,29 @@ fn is_allowed_player_js_url(raw: &str) -> bool {
     classify_solver_navigation(&url) == SolverNavAction::Allow
 }
 
+fn sanitize_log_error(err: &CoreError) -> String {
+    let cleaned: String = err
+        .to_string()
+        .split_whitespace()
+        .map(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            if lower.contains("http://")
+                || lower.contains("https://")
+                || lower.contains("sig=")
+                || lower.contains("pot=")
+                || lower.contains("sapisid")
+                || lower.contains("key=")
+            {
+                "[redacted]"
+            } else {
+                tok
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    cleaned.chars().take(200).collect()
+}
+
 fn base64_decode_lenient(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf: u32 = 0;
@@ -910,6 +933,13 @@ impl WebRemixSolver for WebView2RemixSolver {
                         .map(|(_, tok, _)| tok.clone())
                 };
                 if let Some(po_token) = cached {
+                    tracing::debug!(
+                        video_id = %req.video_id,
+                        pot_ok = true,
+                        n_solved_count = 0usize,
+                        s_solved_count = 0usize,
+                        "WebView2 solver served cached PO token"
+                    );
                     return Ok(WebRemixSolveResult {
                         solved_n: HashMap::new(),
                         solved_s: HashMap::new(),
@@ -920,18 +950,52 @@ impl WebRemixSolver for WebView2RemixSolver {
 
             let win = self.ensure_window_and_harness().await?;
 
+            let n_requested_count = req.raw_n_params.len();
+            let s_requested_count = req.raw_s_params.len();
             let (solved_n, solved_s) = match self.solve_ciphers(&win, &req).await {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    tracing::debug!(
+                        video_id = %req.video_id,
+                        n_requested_count,
+                        s_requested_count,
+                        n_solved_count = pair.0.len(),
+                        s_solved_count = pair.1.len(),
+                        "WebView2 cipher solve completed"
+                    );
+                    pair
+                }
                 Err(e) => {
-                    tracing::warn!(video_id = %req.video_id, error = %e, "WebView2 cipher solve failed");
+                    let sanitized = sanitize_log_error(&e);
+                    tracing::warn!(
+                        video_id = %req.video_id,
+                        n_requested_count,
+                        s_requested_count,
+                        n_solved_count = 0usize,
+                        s_solved_count = 0usize,
+                        error = %sanitized,
+                        "WebView2 cipher solve failed"
+                    );
                     (HashMap::new(), HashMap::new())
                 }
             };
 
             let po_token = match self.ensure_po_token(&win, &session_id).await {
-                Ok(tok) => Some(tok),
+                Ok(tok) => {
+                    tracing::debug!(
+                        video_id = %req.video_id,
+                        pot_ok = true,
+                        "WebView2 PO token ready"
+                    );
+                    Some(tok)
+                }
                 Err(e) => {
-                    tracing::warn!(video_id = %req.video_id, error = %e, "WebView2 PO token minting failed");
+                    let sanitized = sanitize_log_error(&e);
+                    tracing::warn!(
+                        video_id = %req.video_id,
+                        pot_ok = false,
+                        error = %sanitized,
+                        "WebView2 PO token minting failed"
+                    );
                     None
                 }
             };
@@ -941,11 +1005,29 @@ impl WebRemixSolver for WebView2RemixSolver {
 
             let missing_n = !req.raw_n_params.is_empty() && solved_n.is_empty();
             let missing_s = !req.raw_s_params.is_empty() && solved_s.is_empty();
+            let pot_ok = po_token.is_some();
             if po_token.is_none() && (missing_n || missing_s || (req.raw_n_params.is_empty() && req.raw_s_params.is_empty())) {
+                tracing::warn!(
+                    video_id = %req.video_id,
+                    pot_ok = false,
+                    n_solved_count = solved_n.len(),
+                    s_solved_count = solved_s.len(),
+                    missing_n,
+                    missing_s,
+                    "WebView2 solver failed to produce PO token or cipher solution"
+                );
                 return Err(CoreError::InnerTube(
                     "WebView2 solver failed to produce PO token or cipher solution".to_string(),
                 ));
             }
+
+            tracing::debug!(
+                video_id = %req.video_id,
+                pot_ok,
+                n_solved_count = solved_n.len(),
+                s_solved_count = solved_s.len(),
+                "WebView2 solver finished"
+            );
 
             Ok(WebRemixSolveResult {
                 solved_n,
@@ -1077,5 +1159,28 @@ mod tests {
         let (bytes, ttl) = parse_integrity_token_data(&raw).unwrap();
         assert_eq!(bytes, vec![1, 2, 3, 255]);
         assert_eq!(ttl, 43200);
+    }
+
+    #[test]
+    fn sanitizes_log_errors_without_leaking_urls_or_tokens() {
+        let sensitive = CoreError::InnerTube(
+            "failed fetching https://rr1.googlevideo.com/videoplayback?sig=SECRET&pot=TOK with key=AIza123 and SAPISID=abc".to_string(),
+        );
+        let sanitized = sanitize_log_error(&sensitive);
+        assert!(!sanitized.contains("https://"));
+        assert!(!sanitized.contains("SECRET"));
+        assert!(!sanitized.contains("TOK"));
+        assert!(!sanitized.contains("AIza123"));
+        assert!(!sanitized.contains("SAPISID=abc"));
+        assert!(sanitized.contains("[redacted]"));
+
+        let benign = CoreError::InnerTube("BotGuard endpoint returned HTTP 403".to_string());
+        assert_eq!(
+            sanitize_log_error(&benign),
+            "InnerTube API error: BotGuard endpoint returned HTTP 403"
+        );
+
+        let long = CoreError::InnerTube("x".repeat(350));
+        assert!(sanitize_log_error(&long).chars().count() <= 200);
     }
 }

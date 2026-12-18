@@ -181,12 +181,118 @@ fn identifier_tokens(body: &str) -> HashSet<&str> {
     out
 }
 
-/// Collects `X="a;b;c".split(";")` string-table globals (with or without `var`; modern
-/// players declare the name in a shared `var a,b,y;` list and assign it later) referenced by `body`.
+const STRING_TABLE_SPLIT_PAT: &str = r#"(?:^|[;,{}\n])\s*(?:(?:var|let|const)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')\s*\.split\(\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*\)"#;
+
+fn strip_js_quotes(lit: &str) -> &str {
+    if lit.len() >= 2
+        && ((lit.starts_with('"') && lit.ends_with('"'))
+            || (lit.starts_with('\'') && lit.ends_with('\'')))
+    {
+        &lit[1..lit.len() - 1]
+    } else {
+        lit
+    }
+}
+
+fn unescape_js_string(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            None => break,
+            Some('\n') => {}
+            Some('\r') => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000C}'),
+            Some('v') => out.push('\u{000B}'),
+            Some('0') => out.push('\0'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some('x') => {
+                let h1 = chars.next();
+                let h2 = chars.next();
+                if let (Some(a), Some(b)) = (h1, h2) {
+                    let hex = [a, b].into_iter().collect::<String>();
+                    if let Ok(v) = u8::from_str_radix(&hex, 16) {
+                        out.push(char::from(v));
+                    }
+                }
+            }
+            Some('u') => {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    let mut hex = String::new();
+                    while let Some(&nc) = chars.peek() {
+                        chars.next();
+                        if nc == '}' {
+                            break;
+                        }
+                        hex.push(nc);
+                    }
+                    if let Ok(v) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(v) {
+                            out.push(ch);
+                        }
+                    }
+                } else {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        if let Some(h) = chars.next() {
+                            hex.push(h);
+                        }
+                    }
+                    if hex.len() == 4 {
+                        if let Ok(v) = u32::from_str_radix(&hex, 16) {
+                            if let Some(ch) = char::from_u32(v) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(other) => out.push(other),
+        }
+    }
+    out
+}
+
+fn string_table_ranges(js: &str) -> Vec<(usize, usize)> {
+    let Ok(re) = Regex::new(STRING_TABLE_SPLIT_PAT) else {
+        return Vec::new();
+    };
+    re.captures_iter(js)
+        .filter_map(|c| c.get(2).map(|m| (m.start(), m.end())))
+        .collect()
+}
+
+fn find_outside_ranges(haystack: &str, needle: &str, ranges: &[(usize, usize)]) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let pos = offset + rel;
+        if !ranges.iter().any(|&(s, e)| pos >= s && pos < e) {
+            return Some(pos);
+        }
+        offset = pos + needle.len();
+    }
+    None
+}
+
+/// Collects `X="a;b;c".split(";")` string-table globals (with `var`/`let`/`const` or bare
+/// assignment from a shared `var a,b,y;` list, double- or single-quoted) referenced by `body`.
 fn referenced_string_tables(js: &str, body: &str) -> String {
-    let Ok(re) = Regex::new(
-        r#"(?:^|[;,{}\n])\s*(?:var\s+)?([A-Za-z0-9_$]+)\s*=\s*("(?:[^"\\\n]|\\.)*")\.split\("((?:[^"\\]|\\.)*)"\)"#,
-    ) else {
+    let Ok(re) = Regex::new(STRING_TABLE_SPLIT_PAT) else {
         return String::new();
     };
     let used = identifier_tokens(body);
@@ -194,124 +300,264 @@ fn referenced_string_tables(js: &str, body: &str) -> String {
     let mut out = String::new();
     for c in re.captures_iter(js) {
         if used.contains(&c[1]) && seen.insert(c[1].to_string()) {
-            out.push_str(&format!("var {}={}.split(\"{}\");", &c[1], &c[2], &c[3]));
+            out.push_str(&format!("var {}={}.split({});", &c[1], &c[2], &c[3]));
         }
     }
     out
 }
 
-/// Returns `name=function(...){...}` (as `var name=...;`) for the first assignment/declaration of `name`.
+/// Returns `name=function(...){...}` (as `var name=...;`) for the first assignment or declaration of `name`.
 fn extract_named_function(js: &str, name: &str) -> Option<String> {
-    let re = Regex::new(&format!(
-        r"(?:^|[^A-Za-z0-9_$.]){}\s*=\s*function\s*\(",
-        regex::escape(name)
-    ))
-    .ok()?;
-    let m = re.find(js)?;
+    let esc = regex::escape(name);
+    let re_assign = Regex::new(&format!(r"(?:^|[^A-Za-z0-9_$.]){esc}\s*=\s*function\s*\(")).ok()?;
+    let re_decl = Regex::new(&format!(r"(?:^|[^A-Za-z0-9_$.])function\s+{esc}\s*\(")).ok()?;
+    let m = match (re_assign.find(js), re_decl.find(js)) {
+        (Some(a), Some(b)) => Some(if a.start() <= b.start() { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }?;
     let f = extract_function_expr(js, m.start())?;
     Some(format!("var {name}={f};"))
+}
+
+#[derive(Debug, Clone)]
+enum SigCallKind {
+    Nested {
+        disp: String,
+        d_args: String,
+        wrap: String,
+        w_args: String,
+    },
+    WithDecode {
+        disp: String,
+        d_args: String,
+    },
+    Direct {
+        disp: String,
+        d_args: String,
+    },
+}
+
+impl SigCallKind {
+    fn disp(&self) -> &str {
+        match self {
+            Self::Nested { disp, .. }
+            | Self::WithDecode { disp, .. }
+            | Self::Direct { disp, .. } => disp,
+        }
+    }
+
+    fn wrap(&self) -> Option<&str> {
+        match self {
+            Self::Nested { wrap, .. } => Some(wrap),
+            Self::WithDecode { .. } | Self::Direct { .. } => None,
+        }
+    }
+
+    fn to_js_call(&self, arg: &str, wrap_defined: bool) -> String {
+        match self {
+            Self::Nested {
+                disp,
+                d_args,
+                wrap,
+                w_args,
+            } => {
+                if wrap_defined {
+                    format!("{disp}({d_args},{wrap}({w_args},{arg}))")
+                } else {
+                    format!("{disp}({d_args},{arg})")
+                }
+            }
+            Self::WithDecode { disp, d_args } => {
+                format!("{disp}({d_args},decodeURIComponent({arg}))")
+            }
+            Self::Direct { disp, d_args } => format!("{disp}({d_args},{arg})"),
+        }
+    }
+}
+
+fn compact_args(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+}
+
+fn find_sig_dispatcher_calls(js: &str) -> Vec<SigCallKind> {
+    let mut out = Vec::new();
+    if let Ok(re_nested) = Regex::new(
+        r#"([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\.s|\.get\(\s*["']s["']\s*\))\s*\)\s*\)"#,
+    ) {
+        for c in re_nested.captures_iter(js) {
+            out.push(SigCallKind::Nested {
+                disp: c[1].to_string(),
+                d_args: compact_args(&c[2]),
+                wrap: c[3].to_string(),
+                w_args: compact_args(&c[4]),
+            });
+        }
+    }
+    if let Ok(re_decode) = Regex::new(
+        r#"([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*decodeURIComponent\(\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\.s|\.get\(\s*["']s["']\s*\))\s*\)\s*\)"#,
+    ) {
+        for c in re_decode.captures_iter(js) {
+            out.push(SigCallKind::WithDecode {
+                disp: c[1].to_string(),
+                d_args: compact_args(&c[2]),
+            });
+        }
+    }
+    if let Ok(re_direct) = Regex::new(
+        r#"(?:^|[=,(&\s])([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\.s|\.get\(\s*["']s["']\s*\))\s*\)"#,
+    ) {
+        for c in re_direct.captures_iter(js) {
+            out.push(SigCallKind::Direct {
+                disp: c[1].to_string(),
+                d_args: compact_args(&c[2]),
+            });
+        }
+    }
+    out
 }
 
 /// Modern players route the signature through an opcode dispatcher with a string table:
 /// `let l=D(4,5967,W(9,6879,k.s));` where `D` indexes `y[k^N]` and calls a helper object.
 fn extract_sig_dispatcher(js: &str) -> Result<String, CipherError> {
     let err = |m: &str| CipherError::Extract(m.to_string());
-    let call = Regex::new(
-        r"([A-Za-z0-9_$]{2,})\((\d+),(\d+),([A-Za-z0-9_$]{2,})\((\d+),(\d+),[A-Za-z0-9_$]+\.s\)\)",
+    let calls = find_sig_dispatcher_calls(js);
+    if calls.is_empty() {
+        return Err(err("signature function not found"));
+    }
+    let obj_re = Regex::new(
+        r#"(?:^|[;,{}\n])\s*(?:(?:var|let|const)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\{\s*(?:[A-Za-z0-9_$]+|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*:\s*function"#,
     )
     .map_err(|e| err(&e.to_string()))?;
-    let c = call
-        .captures(js)
-        .ok_or_else(|| err("signature function not found"))?;
-    let (disp, a, b, wrap, wa, wb) = (&c[1], &c[2], &c[3], &c[4], &c[5], &c[6]);
-    let disp_def = extract_named_function(js, disp).ok_or_else(|| err("signature dispatcher"))?;
-    let wrap_def = extract_named_function(js, wrap).unwrap_or_default();
-    let code = format!("{disp_def}{wrap_def}");
 
-    // Helper objects (`var X={name:function(a,b){...}}`) referenced from the dispatcher.
-    let used = identifier_tokens(&code);
-    let obj_re = Regex::new(r"var\s+([A-Za-z0-9_$]{2,})\s*=\s*\{\s*[A-Za-z0-9_$]+\s*:\s*function")
-        .map_err(|e| err(&e.to_string()))?;
-    let mut helpers = String::new();
-    let mut seen = HashSet::new();
-    for h in obj_re.captures_iter(js) {
-        let name = &h[1];
-        if !used.contains(name) || !seen.insert(name.to_string()) {
+    let mut last_err: Option<CipherError> = None;
+    for call in calls {
+        let Some(disp_def) = extract_named_function(js, call.disp()) else {
+            last_err = Some(err("signature dispatcher"));
+            continue;
+        };
+        let wrap_def = call
+            .wrap()
+            .and_then(|w| extract_named_function(js, w))
+            .unwrap_or_default();
+        let code = format!("{disp_def}{wrap_def}");
+
+        // Helper objects (`var X={name:function(a,b){...}}` or bare `X={...}`) referenced from the dispatcher.
+        let used = identifier_tokens(&code);
+        let mut helpers = String::new();
+        let mut seen = HashSet::new();
+        let mut helper_err: Option<CipherError> = None;
+        for h in obj_re.captures_iter(js) {
+            let name = &h[1];
+            if !used.contains(name) || !seen.insert(name.to_string()) {
+                continue;
+            }
+            let Some(m) = h.get(0) else {
+                continue;
+            };
+            let Some(rel_open) = js[m.start()..m.end()].rfind('{') else {
+                helper_err = Some(err("signature helper"));
+                continue;
+            };
+            let open = m.start() + rel_open;
+            let Some(end) = balanced_end(js, open) else {
+                helper_err = Some(err("signature helper body"));
+                continue;
+            };
+            helpers.push_str(&format!("var {name}={};", &js[open..=end]));
+        }
+        if helpers.is_empty() {
+            last_err = Some(helper_err.unwrap_or_else(|| err("signature helper object missing")));
             continue;
         }
-        let brace = h.get(0).map_or(0, |m| m.end());
-        let open = js[..brace].rfind('{').ok_or_else(|| err("signature helper"))?;
-        let end = balanced_end(js, open).ok_or_else(|| err("signature helper body"))?;
-        helpers.push_str(&format!("var {name}={};", &js[open..=end]));
+        let scope = format!("{code}{helpers}");
+        let tables = referenced_string_tables(js, &scope);
+        if tables.is_empty() {
+            last_err = Some(err("signature string table missing"));
+            continue;
+        }
+        let call_js = call.to_js_call("s", !wrap_def.is_empty());
+        return Ok(format!(
+            "{tables}{helpers}{code}var __sigfn=function(s){{return {call_js};}};"
+        ));
     }
-    if helpers.is_empty() {
-        return Err(err("signature helper object missing"));
-    }
-    let tables = referenced_string_tables(js, &code);
-    if tables.is_empty() {
-        return Err(err("signature string table missing"));
-    }
-    let wrapped = if wrap_def.is_empty() {
-        "s".to_string()
-    } else {
-        format!("{wrap}({wa},{wb},s)")
-    };
-    Ok(format!(
-        "{tables}{helpers}{code}var __sigfn=function(s){{return {disp}({a},{b},{wrapped});}};"
-    ))
+
+    Err(last_err.unwrap_or_else(|| err("signature function not found")))
 }
 
-/// Builds a self-contained JS snippet defining `__sig(a)` from `base.js`.
+/// Builds a self-contained JS snippet defining `__sigfn(a)` from `base.js`.
 pub fn extract_sig_snippet(js: &str) -> Result<String, CipherError> {
     let err = |m: &str| CipherError::Extract(m.to_string());
     let re_assign = Regex::new(
-        r#"(?:^|[^A-Za-z0-9_$])[A-Za-z0-9_$]{2,}\s*=\s*function\(\s*([a-zA-Z])\s*\)\s*\{\s*[a-zA-Z]\s*=\s*[a-zA-Z]\.split\(\s*""\s*\)"#,
+        r#"(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*function\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\.split\(\s*(?:""|'')\s*\)"#,
     )
     .map_err(|e| err(&e.to_string()))?;
     let re_decl = Regex::new(
-        r#"function\s+[A-Za-z0-9_$]{2,}\(\s*([a-zA-Z])\s*\)\s*\{\s*[a-zA-Z]\s*=\s*[a-zA-Z]\.split\(\s*""\s*\)"#,
+        r#"(?:^|[^A-Za-z0-9_$.])function\s+([A-Za-z_$][A-Za-z0-9_$]*)\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\.split\(\s*(?:""|'')\s*\)"#,
     )
     .map_err(|e| err(&e.to_string()))?;
 
-    let Some(m) = re_assign.find(js).or_else(|| re_decl.find(js)) else {
-        return extract_sig_dispatcher(js);
-    };
-    let func = extract_function_expr(js, m.start()).ok_or_else(|| err("signature body"))?;
+    let mut classic_matches = Vec::new();
+    for c in re_assign.captures_iter(js) {
+        if &c[2] == &c[3] && &c[2] == &c[4] {
+            if let Some(m) = c.get(0) {
+                classic_matches.push((m.start(), c[2].to_string()));
+            }
+        }
+    }
+    for c in re_decl.captures_iter(js) {
+        if &c[2] == &c[3] && &c[2] == &c[4] {
+            if let Some(m) = c.get(0) {
+                classic_matches.push((m.start(), c[2].to_string()));
+            }
+        }
+    }
 
-    // Argument name used in the call chain (`a`).
-    let arg = func
-        .strip_prefix("function")
-        .and_then(|r| r.split('(').nth(1))
-        .and_then(|r| r.split(')').next())
-        .map(str::trim)
-        .unwrap_or("a")
-        .to_string();
-    let helper_re = Regex::new(&format!(
-        r"([A-Za-z0-9_$]{{2,}})\.[A-Za-z0-9_$]+\({}[,)]",
-        regex::escape(&arg)
-    ))
-    .map_err(|e| err(&e.to_string()))?;
-    let mut helpers = String::new();
-    let mut seen = HashSet::new();
-    for c in helper_re.captures_iter(&func) {
-        let name = c[1].to_string();
-        if !seen.insert(name.clone()) {
+    for (start, arg) in classic_matches {
+        let Some(func) = extract_function_expr(js, start) else {
+            continue;
+        };
+        let Ok(helper_re) = Regex::new(&format!(
+            r"([A-Za-z_$][A-Za-z0-9_$]*)\.[A-Za-z0-9_$]+\({}[,)]",
+            regex::escape(&arg)
+        )) else {
+            continue;
+        };
+        let mut helpers = String::new();
+        let mut seen = HashSet::new();
+        let mut missing_helper = false;
+        for c in helper_re.captures_iter(&func) {
+            let name = c[1].to_string();
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let Ok(decl) = Regex::new(&format!(
+                r"(?:^|[;,{{}}\n])\s*(?:(?:var|let|const)\s+)?{}\s*=\s*\{{",
+                regex::escape(&name)
+            )) else {
+                missing_helper = true;
+                break;
+            };
+            let Some(dm) = decl.find(js) else {
+                missing_helper = true;
+                break;
+            };
+            let brace = dm.end() - 1;
+            let Some(end) = balanced_end(js, brace) else {
+                missing_helper = true;
+                break;
+            };
+            helpers.push_str(&format!("var {name}={};", &js[brace..=end]));
+        }
+        if missing_helper || helpers.is_empty() {
             continue;
         }
-        let decl = Regex::new(&format!(r"var\s+{}\s*=\s*\{{", regex::escape(&name)))
-            .map_err(|e| err(&e.to_string()))?;
-        let dm = decl
-            .find(js)
-            .ok_or_else(|| err("signature helper object not found"))?;
-        let brace = dm.end() - 1;
-        let end = balanced_end(js, brace).ok_or_else(|| err("signature helper body"))?;
-        helpers.push_str(&format!("var {name}={};", &js[brace..=end]));
+        let tables = referenced_string_tables(js, &func);
+        return Ok(format!("{tables}{helpers}var __sigfn={func};"));
     }
-    if helpers.is_empty() {
-        return Err(err("signature helper object missing"));
-    }
-    let tables = referenced_string_tables(js, &func);
-    Ok(format!("{tables}{helpers}var __sigfn={func};"))
+
+    extract_sig_dispatcher(js)
 }
 
 /// Builds a self-contained JS snippet defining `__nfn(a)` (the `n` throttling transform).
@@ -348,9 +594,13 @@ pub fn extract_n_snippet(js: &str) -> Result<String, CipherError> {
         let m = def.find(js).ok_or_else(|| err("n function definition not found"))?;
         extract_function_expr(js, m.start()).ok_or_else(|| err("n function body"))?
     } else {
-        // Fallback: locate the function containing the "enhanced_except_" guard string.
-        let marker = js
-            .find("enhanced_except_")
+        // Fallback: locate the function containing the "enhanced_except_" guard string outside string tables.
+        let ranges = string_table_ranges(js);
+        let marker = find_outside_ranges(js, "enhanced_except_", &ranges)
+            .or_else(|| {
+                find_string_table_entry_with_prefix(js, "enhanced_except_")
+                    .and_then(|(tbl, idx)| find_outside_ranges(js, &format!("{tbl}[{idx}]"), &ranges))
+            })
             .ok_or_else(|| err("n function not found"))?;
         let start = js[..marker]
             .rfind("=function(")
@@ -362,23 +612,74 @@ pub fn extract_n_snippet(js: &str) -> Result<String, CipherError> {
     Ok(format!("{tables}var __nfn={func};"))
 }
 
-/// Looks up `tbl[idx]` in `X="a;b;c".split(";")` declarations inside `js`.
-fn string_table_entry(js: &str, table_name: &str, idx: usize) -> Option<String> {
+fn find_string_table_splits(js: &str, table_name: &str) -> Vec<(String, String)> {
     let pat = format!(
-        r#"(?:^|[;,{{\n])\s*(?:var\s+)?{}\s*=\s*("(?:[^"\\\n]|\\.)*")\.split\("((?:[^"\\]|\\.)*)"\)"#,
+        r#"(?:^|[;,{{\n])\s*(?:(?:var|let|const)\s+)?{}\s*=\s*("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')\s*\.split\(\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*\)"#,
         regex::escape(table_name)
     );
-    let re = Regex::new(&pat).ok()?;
-    let caps = re.captures(js)?;
-    let raw_str = serde_json::from_str::<String>(&caps[1]).ok()?;
-    let delim = serde_json::from_str::<String>(&format!("\"{}\"", &caps[2])).ok()?;
-    raw_str.split(&delim).nth(idx).map(str::to_string)
+    let Ok(re) = Regex::new(&pat) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<(usize, String, String)> = re
+        .captures_iter(js)
+        .map(|c| {
+            let raw_inner = strip_js_quotes(&c[1]);
+            let delim_inner = strip_js_quotes(&c[2]);
+            (
+                raw_inner.len(),
+                unescape_js_string(raw_inner),
+                unescape_js_string(delim_inner),
+            )
+        })
+        .collect();
+    matches.sort_by(|a, b| b.0.cmp(&a.0));
+    matches
+        .into_iter()
+        .map(|(_, raw, delim)| (raw, delim))
+        .collect()
+}
+
+/// Looks up `tbl[idx]` in `X="a;b;c".split(";")` declarations/assignments inside `js`.
+fn string_table_entry(js: &str, table_name: &str, idx: usize) -> Option<String> {
+    for (raw_str, delim) in find_string_table_splits(js, table_name) {
+        if let Some(entry) = raw_str.split(&delim).nth(idx) {
+            return Some(entry.to_string());
+        }
+    }
+    None
+}
+
+fn find_string_table_entry_with_prefix(js: &str, prefix: &str) -> Option<(String, usize)> {
+    let re = Regex::new(STRING_TABLE_SPLIT_PAT).ok()?;
+    let mut candidates: Vec<(usize, String, String, String)> = re
+        .captures_iter(js)
+        .map(|c| {
+            let name = c[1].to_string();
+            let raw_inner = strip_js_quotes(&c[2]);
+            let delim_inner = strip_js_quotes(&c[3]);
+            (
+                raw_inner.len(),
+                name,
+                unescape_js_string(raw_inner),
+                unescape_js_string(delim_inner),
+            )
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, name, raw_str, delim) in candidates {
+        for (idx, entry) in raw_str.split(&delim).enumerate() {
+            if entry.starts_with(prefix) {
+                return Some((name, idx));
+            }
+        }
+    }
+    None
 }
 
 fn extract_n_export_expr(js: &str) -> Option<String> {
     // 1. Array call: .get("n"))&&(b=fn[0](b)
     if let Ok(re) = Regex::new(
-        r#"\.get\("n"\)\)&&\([A-Za-z0-9_$]+=([A-Za-z0-9_$]+)\[(\d+)\]\([A-Za-z0-9_$]+\)"#,
+        r#"\.get\(\s*["']n["']\s*\)\s*\)&&\(\s*[A-Za-z0-9_$]+\s*=\s*([A-Za-z0-9_$]+)\[(\d+)\]\(\s*[A-Za-z0-9_$]+\s*\)"#,
     ) {
         if let Some(c) = re.captures(js) {
             return Some(format!("function(v){{return {}[{}](v);}}", &c[1], &c[2]));
@@ -387,41 +688,42 @@ fn extract_n_export_expr(js: &str) -> Option<String> {
 
     // 2. Direct call: .get("n"))&&(b=fn(b)
     if let Ok(re) = Regex::new(
-        r#"\.get\("n"\)\)&&\([A-Za-z0-9_$]+=([A-Za-z0-9_$]+)\([A-Za-z0-9_$]+\)"#,
+        r#"\.get\(\s*["']n["']\s*\)\s*\)&&\(\s*[A-Za-z0-9_$]+\s*=\s*([A-Za-z0-9_$]+)\(\s*[A-Za-z0-9_$]+\s*\)"#,
     ) {
         if let Some(c) = re.captures(js) {
             return Some(format!("function(v){{return {}(v);}}", &c[1]));
         }
     }
 
-    // 3. Dispatcher call: .get("n"))&&(b=disp(a,b,v)
+    // 3. Dispatcher call: .get("n"))&&(b=disp(a[,b],v)
     if let Ok(re) = Regex::new(
-        r#"\.get\("n"\)\)&&\([A-Za-z0-9_$]+=([A-Za-z0-9_$]+)\((\d+),(\d+),[A-Za-z0-9_$]+\)"#,
+        r#"\.get\(\s*["']n["']\s*\)\s*\)&&\(\s*[A-Za-z0-9_$]+\s*=\s*([A-Za-z0-9_$]+)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z0-9_$]+\s*\)"#,
     ) {
         if let Some(c) = re.captures(js) {
             return Some(format!(
-                "function(v){{return {}({},{},v);}}",
-                &c[1], &c[2], &c[3]
+                "function(v){{return {}({},v);}}",
+                &c[1],
+                compact_args(&c[2])
             ));
         }
     }
 
-    // 4a. String-table indexed get/set with dispatcher args: obj.get(tbl[idx]))&&(v=fn(a,b,v),obj.set(tbl[idx],v)
+    // 4a. String-table indexed get/set with dispatcher args: obj.get(tbl[idx]))&&(res=fn(a[,b],arg),obj.set(tbl[idx],res)
     if let Ok(re) = Regex::new(
-        r#"([A-Za-z0-9_$]+)\.get\(([A-Za-z0-9_$]+)\[(\d+)\]\)\)&&\(([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\((\d+),(\d+),([A-Za-z0-9_$]+)\),([A-Za-z0-9_$]+)\.set\(([A-Za-z0-9_$]+)\[(\d+)\],([A-Za-z0-9_$]+)\)"#,
+        r#"([A-Za-z0-9_$]+)\.get\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*\)\s*\)&&\(\s*([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z0-9_$]+\s*\)\s*,\s*([A-Za-z0-9_$]+)\.set\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*,\s*([A-Za-z0-9_$]+)\s*\)"#,
     ) {
         for c in re.captures_iter(js) {
-            if &c[1] == &c[9]
-                && &c[2] == &c[10]
-                && &c[3] == &c[11]
-                && &c[4] == &c[8]
-                && &c[4] == &c[12]
+            if &c[1] == &c[7]
+                && &c[2] == &c[8]
+                && &c[3] == &c[9]
+                && &c[4] == &c[10]
             {
                 if let Ok(idx) = c[3].parse::<usize>() {
                     if string_table_entry(js, &c[2], idx).as_deref() == Some("n") {
                         return Some(format!(
-                            "function(v){{return {}({},{},v);}}",
-                            &c[5], &c[6], &c[7]
+                            "function(v){{return {}({},v);}}",
+                            &c[5],
+                            compact_args(&c[6])
                         ));
                     }
                 }
@@ -429,16 +731,15 @@ fn extract_n_export_expr(js: &str) -> Option<String> {
         }
     }
 
-    // 4b. String-table indexed get/set with direct call: obj.get(tbl[idx]))&&(v=fn(v),obj.set(tbl[idx],v)
+    // 4b. String-table indexed get/set with direct call: obj.get(tbl[idx]))&&(res=fn(arg),obj.set(tbl[idx],res)
     if let Ok(re) = Regex::new(
-        r#"([A-Za-z0-9_$]+)\.get\(([A-Za-z0-9_$]+)\[(\d+)\]\)\)&&\(([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\),([A-Za-z0-9_$]+)\.set\(([A-Za-z0-9_$]+)\[(\d+)\],([A-Za-z0-9_$]+)\)"#,
+        r#"([A-Za-z0-9_$]+)\.get\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*\)\s*\)&&\(\s*([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\(\s*[A-Za-z0-9_$]+\s*\)\s*,\s*([A-Za-z0-9_$]+)\.set\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*,\s*([A-Za-z0-9_$]+)\s*\)"#,
     ) {
         for c in re.captures_iter(js) {
-            if &c[1] == &c[7]
-                && &c[2] == &c[8]
-                && &c[3] == &c[9]
-                && &c[4] == &c[6]
-                && &c[4] == &c[10]
+            if &c[1] == &c[6]
+                && &c[2] == &c[7]
+                && &c[3] == &c[8]
+                && &c[4] == &c[9]
             {
                 if let Ok(idx) = c[3].parse::<usize>() {
                     if string_table_entry(js, &c[2], idx).as_deref() == Some("n") {
@@ -449,8 +750,31 @@ fn extract_n_export_expr(js: &str) -> Option<String> {
         }
     }
 
-    // 5. Fallback: enclosing function containing "enhanced_except_".
-    let marker = js.find("enhanced_except_")?;
+    // 4c. String-table indexed get/set with array call: obj.get(tbl[idx]))&&(res=fn[arrIdx](arg),obj.set(tbl[idx],res)
+    if let Ok(re) = Regex::new(
+        r#"([A-Za-z0-9_$]+)\.get\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*\)\s*\)&&\(\s*([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\[(\d+)\]\(\s*[A-Za-z0-9_$]+\s*\)\s*,\s*([A-Za-z0-9_$]+)\.set\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*,\s*([A-Za-z0-9_$]+)\s*\)"#,
+    ) {
+        for c in re.captures_iter(js) {
+            if &c[1] == &c[7]
+                && &c[2] == &c[8]
+                && &c[3] == &c[9]
+                && &c[4] == &c[10]
+            {
+                if let Ok(idx) = c[3].parse::<usize>() {
+                    if string_table_entry(js, &c[2], idx).as_deref() == Some("n") {
+                        return Some(format!("function(v){{return {}[{}](v);}}", &c[5], &c[6]));
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Fallback: enclosing function containing "enhanced_except_" (or its string-table reference) outside string tables.
+    let ranges = string_table_ranges(js);
+    let marker = find_outside_ranges(js, "enhanced_except_", &ranges).or_else(|| {
+        find_string_table_entry_with_prefix(js, "enhanced_except_")
+            .and_then(|(tbl, idx)| find_outside_ranges(js, &format!("{tbl}[{idx}]"), &ranges))
+    })?;
     let prefix = &js[..marker];
     let mut best: Option<(usize, String)> = None;
     if let Ok(re_assign) = Regex::new(r"([A-Za-z0-9_$]+)\s*=\s*function\s*\(") {
@@ -475,21 +799,34 @@ fn extract_n_export_expr(js: &str) -> Option<String> {
 }
 
 fn extract_s_export_expr(js: &str) -> Option<String> {
-    // 1. Dispatcher pattern matching extract_sig_dispatcher.
-    if let Ok(call) = Regex::new(
-        r"([A-Za-z0-9_$]{2,})\((\d+),(\d+),([A-Za-z0-9_$]{2,})\((\d+),(\d+),[A-Za-z0-9_$]+\.s\)\)",
-    ) {
-        if let Some(c) = call.captures(js) {
+    // 1. Dispatcher patterns matching extract_sig_dispatcher, preferring defined functions.
+    let calls = find_sig_dispatcher_calls(js);
+    for call in &calls {
+        if extract_named_function(js, call.disp()).is_some() {
+            let wrap_ok = match call.wrap() {
+                None => true,
+                Some(w) => w == "decodeURIComponent" || extract_named_function(js, w).is_some(),
+            };
+            if wrap_ok {
+                return Some(format!(
+                    "function(v){{return {};}}",
+                    call.to_js_call("v", true)
+                ));
+            }
+        }
+    }
+    for call in &calls {
+        if matches!(call, SigCallKind::Nested { .. } | SigCallKind::WithDecode { .. }) {
             return Some(format!(
-                "function(v){{return {}({},{},{}({},{},v));}}",
-                &c[1], &c[2], &c[3], &c[4], &c[5], &c[6]
+                "function(v){{return {};}}",
+                call.to_js_call("v", true)
             ));
         }
     }
 
     // 2. Classic assignment or declaration (`a=a.split("")`).
     if let Ok(re_assign) = Regex::new(
-        r#"(?:^|[^A-Za-z0-9_$])([A-Za-z0-9_$]{2,})\s*=\s*function\(\s*([a-zA-Z])\s*\)\s*\{\s*([a-zA-Z])\s*=\s*([a-zA-Z])\.split\(\s*""\s*\)"#,
+        r#"(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*function\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\.split\(\s*(?:""|'')\s*\)"#,
     ) {
         for c in re_assign.captures_iter(js) {
             if &c[2] == &c[3] && &c[2] == &c[4] {
@@ -498,7 +835,7 @@ fn extract_s_export_expr(js: &str) -> Option<String> {
         }
     }
     if let Ok(re_decl) = Regex::new(
-        r#"function\s+([A-Za-z0-9_$]{2,})\(\s*([a-zA-Z])\s*\)\s*\{\s*([a-zA-Z])\s*=\s*([a-zA-Z])\.split\(\s*""\s*\)"#,
+        r#"(?:^|[^A-Za-z0-9_$.])function\s+([A-Za-z_$][A-Za-z0-9_$]*)\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\.split\(\s*(?:""|'')\s*\)"#,
     ) {
         for c in re_decl.captures_iter(js) {
             if &c[2] == &c[3] && &c[2] == &c[4] {
@@ -506,13 +843,52 @@ fn extract_s_export_expr(js: &str) -> Option<String> {
             }
         }
     }
+
+    // 3. String-table split: `a=a[tbl[idx]]("")`.
+    if let Ok(re_assign_tbl) = Regex::new(
+        r#"(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*function\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\[([A-Za-z_$][A-Za-z0-9_$]*)\[(\d+)\]\]\(\s*(?:""|'')\s*\)"#,
+    ) {
+        for c in re_assign_tbl.captures_iter(js) {
+            if &c[2] == &c[3] && &c[2] == &c[4] {
+                if let Ok(idx) = c[6].parse::<usize>() {
+                    if string_table_entry(js, &c[5], idx).as_deref() == Some("split") {
+                        return Some(format!("function(v){{return {}(v);}}", &c[1]));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(re_decl_tbl) = Regex::new(
+        r#"(?:^|[^A-Za-z0-9_$.])function\s+([A-Za-z_$][A-Za-z0-9_$]*)\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\[([A-Za-z_$][A-Za-z0-9_$]*)\[(\d+)\]\]\(\s*(?:""|'')\s*\)"#,
+    ) {
+        for c in re_decl_tbl.captures_iter(js) {
+            if &c[2] == &c[3] && &c[2] == &c[4] {
+                if let Ok(idx) = c[6].parse::<usize>() {
+                    if string_table_entry(js, &c[5], idx).as_deref() == Some("split") {
+                        return Some(format!("function(v){{return {}(v);}}", &c[1]));
+                    }
+                }
+            }
+        }
+    }
     None
 }
 
+fn find_iife_footer(js: &str) -> Option<usize> {
+    if let Some(idx) = js.rfind("})(_yt_player)") {
+        return Some(idx);
+    }
+    let re = Regex::new(
+        r"\}\s*(?:\)\s*(?:\(\s*(?:(?:window|this|globalThis)\.)?_yt_player\b|\.call\s*\(\s*this\s*,\s*(?:(?:window|this|globalThis)\.)?_yt_player\b)|\(\s*(?:(?:window|this|globalThis)\.)?_yt_player\s*\)\s*\))",
+    )
+    .ok()?;
+    re.find_iter(js).last().map(|m| m.start())
+}
+
 /// Patches a `base.js` bundle to export `window.__bc_n` and/or `window.__bc_s` immediately before
-/// the final `})(_yt_player)` IIFE footer so a browser context can invoke them directly.
+/// the final `_yt_player` IIFE footer so a browser context can invoke them directly.
 pub fn patch_player_js_exports(js: &str) -> Option<String> {
-    let footer_idx = js.rfind("})(_yt_player)")?;
+    let footer_idx = find_iife_footer(js)?;
     let n_expr = extract_n_export_expr(js);
     let s_expr = extract_s_export_expr(js);
     if n_expr.is_none() && s_expr.is_none() {
@@ -752,10 +1128,18 @@ impl CipherSolver {
             player_url.ok_or_else(|| CipherError::Fetch("player url not found".into()))?;
         let js = self.get_text(&player_url).await?;
         let script = PlayerScript::from_js(player_url, &js, visitor_data);
+        let player_tag = script
+            .player_url
+            .split("/s/player/")
+            .nth(1)
+            .and_then(|s| s.strip_suffix("/base.js"));
         tracing::debug!(
             sts = ?script.sts,
+            player_tag = ?player_tag,
             sig_ok = script.sig_snippet.is_ok(),
             n_ok = script.n_snippet.is_ok(),
+            sig_err = ?script.sig_snippet.as_ref().err().map(String::as_str),
+            n_err = ?script.n_snippet.as_ref().err().map(String::as_str),
             "Loaded YouTube Music player script"
         );
         Ok(script)
@@ -1086,5 +1470,131 @@ var myN=function(a){if(typeof a!=="string")return"enhanced_except_1";return a+"z
 "#;
         let patched_enh = patch_player_js_exports(enhanced_js).unwrap();
         assert!(patched_enh.contains("window.__bc_n=function(v){return myN(v);}"));
+    }
+
+    fn eval_patched_iife(patched: &str, call_expr: &str) -> String {
+        let mut ctx = Context::default();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(JS_LOOP_LIMIT);
+        ctx.runtime_limits_mut().set_recursion_limit(JS_RECURSION_LIMIT);
+        let code = format!("var window={{}};var _yt_player={{}};\n{patched}\n{call_expr}");
+        let val = ctx.eval(Source::from_bytes(&code)).unwrap();
+        val.to_string(&mut ctx).unwrap().to_std_string_escaped()
+    }
+
+    #[test]
+    fn patch_player_js_exports_handles_shared_var_dispatcher_and_single_char_ids() {
+        let js = r#"(function(g){
+var a,b,D,W,H,y;
+y='a\'b{wo{nf{splice{split{reverse{join{n'.split('{');
+W=function(a,b,c){var e=b^a,f;(a&107)==a&&(f=decodeURIComponent(c));return f};
+D=function(a,b,c){var k=b^a,l,m;(a&78)==a&&(m=c[y[k^5967]](""),H[y[k^5962]](m,4),H[y[k^5961]](m),H[y[k^5962]](m,3),l=m[y[k^5965]](""));return l};
+H={wo:function(a,b){a[y[3]](0,b)},nf:function(a){a[y[5]]()}};
+var run=function(k,c){if(k.s){var l=D(4,5967,W(9,6879,k.s));k.u.set(k.sp,l)}var r;(b=c.get(y[7]))&&(r=D(1,2,b),c.set(y[7],r));};
+})(_yt_player);"#;
+
+        let sig_snippet = extract_sig_snippet(js).unwrap();
+        assert_eq!(
+            eval_snippet(&sig_snippet, "__sigfn", "abcdefghij").unwrap(),
+            "gfe"
+        );
+
+        let patched = patch_player_js_exports(js).unwrap();
+        assert!(patched.contains("window.__bc_s=function(v){return D(4,5967,W(9,6879,v));}"));
+        assert!(patched.contains("window.__bc_n=function(v){return D(1,2,v);}"));
+        assert_eq!(
+            eval_patched_iife(&patched, "window.__bc_s('abcdefghij');"),
+            "gfe"
+        );
+    }
+
+    #[test]
+    fn patch_player_js_exports_skips_unrelated_call_and_supports_direct_dispatcher_and_decode() {
+        let js_decode = format!(
+            "(function(g){{\n\
+             var bogus=function(a){{a=a.split(\"\");return a.join(\"\");}};\n\
+             var unused=function(z){{return xx(1,2,yy(3,4,z.s));}};\n\
+             {STRING_TABLE_JS}\n\
+             var realCall=function(k){{if(k.s){{var l=Dp(4,5967,decodeURIComponent(k.s));k.u.set(k.sp,l)}}}};\n\
+             }})(_yt_player);"
+        )
+        .replace("Dp(4,5967,Qd(9,6879,k.s))", "noop(0)");
+        let sig_decode = extract_sig_snippet(&js_decode).unwrap();
+        assert_eq!(
+            eval_snippet(&sig_decode, "__sigfn", "abcdefghij").unwrap(),
+            "gfe"
+        );
+        let patched_decode = patch_player_js_exports(&js_decode).unwrap();
+        assert!(patched_decode
+            .contains("window.__bc_s=function(v){return Dp(4,5967,decodeURIComponent(v));}"));
+        assert_eq!(
+            eval_patched_iife(&patched_decode, "window.__bc_s('abcdefghij');"),
+            "gfe"
+        );
+
+        let js_direct = format!(
+            "(function(g){{\n\
+             var unused=function(z){{return xx(1,2,z.s);}};\n\
+             {STRING_TABLE_JS}\n\
+             var realCall=function(k){{if(k.s){{var l=Dp(4,5967,k.s);k.u.set(k.sp,l)}}}};\n\
+             }})(_yt_player);"
+        )
+        .replace("Dp(4,5967,Qd(9,6879,k.s))", "noop(0)");
+        let sig_direct = extract_sig_snippet(&js_direct).unwrap();
+        assert_eq!(
+            eval_snippet(&sig_direct, "__sigfn", "abcdefghij").unwrap(),
+            "gfe"
+        );
+        let patched_direct = patch_player_js_exports(&js_direct).unwrap();
+        assert!(patched_direct.contains("window.__bc_s=function(v){return Dp(4,5967,v);}"));
+        assert_eq!(
+            eval_patched_iife(&patched_direct, "window.__bc_s('abcdefghij');"),
+            "gfe"
+        );
+    }
+
+    #[test]
+    fn patch_player_js_exports_skips_enhanced_except_inside_string_table() {
+        let js = r#"(function(g){
+var beforeTable=function(x){return x;};
+var y="foo;enhanced_except_guard;bar".split(";");
+var myN=function(a){if(typeof a!=="string")return y[1];return a+"z";};
+})(_yt_player);"#;
+
+        let patched = patch_player_js_exports(js).unwrap();
+        assert!(patched.contains("window.__bc_n=function(v){return myN(v);}"));
+        assert!(!patched.contains("window.__bc_n=function(v){return beforeTable(v);}"));
+        assert_eq!(
+            eval_patched_iife(&patched, "window.__bc_n('abc');"),
+            "abcz"
+        );
+        let n_snip = extract_n_snippet(js).unwrap();
+        assert_eq!(eval_snippet(&n_snip, "__nfn", "abc").unwrap(), "abcz");
+    }
+
+    #[test]
+    fn patch_player_js_exports_supports_variant_iife_footers_and_let_const_tables() {
+        let body = r#"(function(g){
+const y="foo;n;bar".split(";");
+let Hz={wo:function(a,b){a.splice(0,b)},nf:function(a){a.reverse()}};
+function myN(a){return a+"!";}
+var run=function(c){var b;(b=c.get(y[1]))&&(b=myN(b),c.set(y[1],b));};
+"#;
+        assert!(patch_player_js_exports(body).is_none());
+
+        let call_footer = format!("{body}}}).call(this, _yt_player);");
+        let patched_call = patch_player_js_exports(&call_footer).unwrap();
+        assert!(patched_call.contains("window.__bc_n=function(v){return myN(v);}"));
+        assert_eq!(
+            eval_patched_iife(&patched_call, "window.__bc_n('hi');"),
+            "hi!"
+        );
+
+        let this_footer = format!("{body}}})(this._yt_player);");
+        let patched_this = patch_player_js_exports(&this_footer).unwrap();
+        assert!(patched_this.contains("window.__bc_n=function(v){return myN(v);}"));
+        assert_eq!(
+            eval_patched_iife(&patched_this, "window.__bc_n('yo');"),
+            "yo!"
+        );
     }
 }

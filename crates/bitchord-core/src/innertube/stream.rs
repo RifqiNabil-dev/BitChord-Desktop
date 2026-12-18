@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::error::{CoreError, CoreResult};
 use crate::innertube::cipher::{
-    parse_signature_cipher, query_param, set_query_param, CipherSolver,
+    extract_visitor_data, parse_signature_cipher, query_param, set_query_param, CipherSolver,
 };
 use crate::innertube::{
     compute_sapisid_hash, InnerTubeAuth, MUSIC_BASE, MUSIC_ORIGIN, WEB_USER_AGENT,
@@ -417,6 +417,48 @@ impl ResolverState {
             .insert(client, Instant::now() + EXCLUDE_TTL);
     }
 
+    fn is_client_skipped_by_tier(&self, client: PlayerClientKind, is_signed_in: bool) -> bool {
+        client == PlayerClientKind::WebRemix
+            && is_signed_in
+            && self.premium_tier == PremiumTierStatus::Standard
+    }
+
+    fn is_client_eligible(&mut self, client: PlayerClientKind, is_signed_in: bool) -> bool {
+        !self.is_client_skipped_by_tier(client, is_signed_in) && !self.is_client_excluded(client)
+    }
+
+    fn ensure_fallback_eligible(&mut self, chain: &[PlayerClientKind], is_signed_in: bool) -> bool {
+        if chain
+            .iter()
+            .all(|&c| !self.is_client_eligible(c, is_signed_in))
+        {
+            return self
+                .excluded_clients
+                .remove(&PlayerClientKind::VisionOs)
+                .is_some();
+        }
+        false
+    }
+
+    fn exclude_client_if_not_last_fallback(
+        &mut self,
+        client: PlayerClientKind,
+        chain: &[PlayerClientKind],
+        is_signed_in: bool,
+    ) -> bool {
+        if client == PlayerClientKind::VisionOs {
+            let has_other_eligible = chain
+                .iter()
+                .copied()
+                .any(|c| c != client && self.is_client_eligible(c, is_signed_in));
+            if !has_other_eligible {
+                return false;
+            }
+        }
+        self.exclude_client(client);
+        true
+    }
+
     fn check_unplayable(&mut self, video_id: &str) -> Option<String> {
         let now = Instant::now();
         if let Some((reason, until)) = self.unplayable.get(video_id) {
@@ -520,8 +562,8 @@ impl StreamResolver {
         &self.cipher
     }
 
-    /// Returns bootstrapped `visitorData` (cached), fetching it from the YouTube Music home page
-    /// when missing or when `force` is set.
+    /// Returns bootstrapped `visitorData` (cached), fetching it directly from the YouTube Music
+    /// home page when missing or when `force` is set without loading or parsing `base.js`.
     async fn ensure_visitor_data(&self, force: bool) -> Option<String> {
         if !force {
             let st = self.state.lock().expect("stream resolver mutex poisoned");
@@ -529,12 +571,34 @@ impl StreamResolver {
                 return Some(vd);
             }
         }
-        let vd = self
-            .cipher
-            .player(force)
+        let url = format!("{MUSIC_ORIGIN}/");
+        let resp = match self
+            .http
+            .get(&url)
+            .header(USER_AGENT, WEB_USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .send()
             .await
-            .ok()
-            .and_then(|p| p.visitor_data.clone());
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(error = %e.without_url(), "Failed to fetch YouTube Music page for visitorData");
+                return None;
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            tracing::debug!(status = status.as_u16(), "YouTube Music page returned non-success for visitorData");
+            return None;
+        }
+        let html = match resp.text().await {
+            Ok(body) => body,
+            Err(e) => {
+                tracing::debug!(error = %e.without_url(), "Failed to read YouTube Music page body for visitorData");
+                return None;
+            }
+        };
+        let vd = extract_visitor_data(&html);
         if let Some(v) = &vd {
             let mut st = self.state.lock().expect("stream resolver mutex poisoned");
             st.bootstrap_visitor = Some(v.clone());
@@ -645,8 +709,6 @@ impl StreamResolver {
             }
         }
 
-        let mut last_error: Option<String> = None;
-
         // Bootstrap visitorData automatically when the caller has none.
         let mut vd: Option<String> = visitor_data
             .filter(|s| !s.trim().is_empty())
@@ -654,31 +716,75 @@ impl StreamResolver {
         if vd.is_none() {
             vd = self.ensure_visitor_data(false).await;
         }
-        let mut vd_refreshed = false;
 
-        for client in PlayerClientKind::chain_for(is_signed_in) {
-            if client == PlayerClientKind::WebRemix
-                && is_signed_in
-                && self.premium_tier_status() == PremiumTierStatus::Standard
-            {
+        self.resolve_chain_with(video_id, cache_key, is_signed_in, vd, |client, attempt_vd| {
+            Box::pin(async move {
+                self.try_client(
+                    client,
+                    video_id,
+                    attempt_vd.as_deref(),
+                    auth,
+                    prefer_mp4_aac,
+                )
+                .await
+            })
+        })
+        .await
+    }
+
+    async fn resolve_chain_with<'a, F>(
+        &'a self,
+        video_id: &'a str,
+        cache_key: String,
+        is_signed_in: bool,
+        mut vd: Option<String>,
+        mut attempt: F,
+    ) -> CoreResult<ResolvedInnerTubeStream>
+    where
+        F: FnMut(
+            PlayerClientKind,
+            Option<String>,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<ResolvedInnerTubeStream, ClientAttemptError>> + Send + 'a>,
+        >,
+    {
+        let mut last_error: Option<String> = None;
+        let mut vd_refreshed = false;
+        let chain = PlayerClientKind::chain_for(is_signed_in);
+
+        let cleared_fallback = {
+            let mut st = self.state.lock().expect("stream resolver mutex poisoned");
+            st.ensure_fallback_eligible(&chain, is_signed_in)
+        };
+        if cleared_fallback {
+            tracing::warn!(
+                video_id,
+                is_signed_in,
+                "All InnerTube stream clients were excluded; clearing VISIONOS fallback to prevent lockout"
+            );
+        }
+
+        for client in chain {
+            let (skipped_by_tier, excluded) = {
+                let mut st = self.state.lock().expect("stream resolver mutex poisoned");
+                (
+                    st.is_client_skipped_by_tier(client, is_signed_in),
+                    st.is_client_excluded(client),
+                )
+            };
+            if skipped_by_tier {
                 tracing::debug!(
                     video_id,
                     "Skipping WEB_REMIX for non-Premium YouTube Music session"
                 );
                 continue;
             }
-            let excluded = {
-                let mut st = self.state.lock().expect("stream resolver mutex poisoned");
-                st.is_client_excluded(client)
-            };
             if excluded {
                 tracing::debug!(?client, video_id, "Skipping excluded InnerTube client");
                 continue;
             }
 
-            let mut result = self
-                .try_client(client, video_id, vd.as_deref(), auth, prefer_mp4_aac)
-                .await;
+            let mut result = attempt(client, vd.clone()).await;
             // Cold start: VisionOs may answer LOGIN_REQUIRED without a fresh visitorData.
             if client == PlayerClientKind::VisionOs
                 && !vd_refreshed
@@ -687,9 +793,7 @@ impl StreamResolver {
                 vd_refreshed = true;
                 if let Some(fresh) = self.ensure_visitor_data(true).await {
                     vd = Some(fresh);
-                    result = self
-                        .try_client(client, video_id, vd.as_deref(), auth, prefer_mp4_aac)
-                        .await;
+                    result = attempt(client, vd.clone()).await;
                 }
             }
 
@@ -708,9 +812,20 @@ impl StreamResolver {
                 }
                 Err(ClientAttemptError::ExcludeClient(reason))
                 | Err(ClientAttemptError::StaleCipher(reason)) => {
-                    tracing::warn!(?client, video_id, %reason, "Excluding InnerTube client for 10 min");
-                    let mut st = self.state.lock().expect("stream resolver mutex poisoned");
-                    st.exclude_client(client);
+                    let excluded_now = {
+                        let mut st = self.state.lock().expect("stream resolver mutex poisoned");
+                        st.exclude_client_if_not_last_fallback(client, &chain, is_signed_in)
+                    };
+                    if excluded_now {
+                        tracing::warn!(?client, video_id, %reason, "Excluding InnerTube client for 10 min");
+                    } else {
+                        tracing::debug!(
+                            ?client,
+                            video_id,
+                            %reason,
+                            "Final fallback client failed; treating as soft failure to avoid lockout"
+                        );
+                    }
                     last_error = Some(format!("{:?}: {reason}", client));
                 }
                 Err(ClientAttemptError::SoftFailure(reason)) => {
@@ -2920,5 +3035,232 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/141/sig/TOPSECRE
             .resolve_web_remix_with_solver("vid1", None, candidates, failing_solver)
             .await;
         assert!(matches!(res, Err(ClientAttemptError::ExcludeClient(_))));
+    }
+
+    fn dummy_stream(video_id: &str, client: PlayerClientKind) -> ResolvedInnerTubeStream {
+        ResolvedInnerTubeStream {
+            video_id: video_id.to_string(),
+            url: format!("https://rr1.googlevideo.com/videoplayback?id={video_id}"),
+            itag: 251,
+            mime_type: "audio/webm; codecs=\"opus\"".to_string(),
+            codec: "opus".to_string(),
+            bitrate_kbps: 160,
+            sample_rate_hz: Some(48_000),
+            content_length: Some(3_000_000),
+            loudness_db: None,
+            client,
+            headers: client.media_headers(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fallback_client_never_locked_out_signed_in() {
+        let resolver = StreamResolver::new().unwrap();
+        let initial_vd = Some("CgtTestVisitor".to_string());
+
+        let mut track1_attempts = Vec::new();
+        let err1 = resolver
+            .resolve_chain_with(
+                "track1",
+                "track1#auth".to_string(),
+                true,
+                initial_vd.clone(),
+                |client, _| {
+                    track1_attempts.push(client);
+                    Box::pin(async move {
+                        Err(ClientAttemptError::ExcludeClient("HTTP 403".to_string()))
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            track1_attempts,
+            vec![PlayerClientKind::WebRemix, PlayerClientKind::VisionOs]
+        );
+        assert!(
+            !err1.to_string().contains("no eligible clients"),
+            "unexpected lockout error: {err1}"
+        );
+        {
+            let mut st = resolver.state.lock().unwrap();
+            assert!(st.is_client_excluded(PlayerClientKind::WebRemix));
+            assert!(!st.is_client_excluded(PlayerClientKind::VisionOs));
+        }
+
+        let mut track2_attempts = Vec::new();
+        let err2 = resolver
+            .resolve_chain_with(
+                "track2",
+                "track2#auth".to_string(),
+                true,
+                initial_vd.clone(),
+                |client, _| {
+                    track2_attempts.push(client);
+                    Box::pin(async move {
+                        Err(ClientAttemptError::ExcludeClient("HTTP 403".to_string()))
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(track2_attempts, vec![PlayerClientKind::VisionOs]);
+        assert!(
+            !err2.to_string().contains("no eligible clients"),
+            "unexpected lockout error: {err2}"
+        );
+        {
+            let mut st = resolver.state.lock().unwrap();
+            assert!(!st.is_client_excluded(PlayerClientKind::VisionOs));
+        }
+
+        let mut track3_attempts = Vec::new();
+        let stream3 = resolver
+            .resolve_chain_with(
+                "track3",
+                "track3#auth".to_string(),
+                true,
+                initial_vd,
+                |client, _| {
+                    track3_attempts.push(client);
+                    Box::pin(async move { Ok(dummy_stream("track3", client)) })
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(track3_attempts, vec![PlayerClientKind::VisionOs]);
+        assert_eq!(stream3.client, PlayerClientKind::VisionOs);
+    }
+
+    #[tokio::test]
+    async fn test_fallback_client_never_locked_out_anonymous_and_recovers() {
+        let resolver = StreamResolver::new().unwrap();
+        let initial_vd = Some("CgtTestVisitor".to_string());
+
+        let mut track1_attempts = Vec::new();
+        let err1 = resolver
+            .resolve_chain_with(
+                "track1",
+                "track1".to_string(),
+                false,
+                initial_vd.clone(),
+                |client, _| {
+                    track1_attempts.push(client);
+                    Box::pin(async move {
+                        Err(ClientAttemptError::ExcludeClient("HTTP 403".to_string()))
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            track1_attempts,
+            vec![PlayerClientKind::VisionOs, PlayerClientKind::WebRemix]
+        );
+        assert!(!err1.to_string().contains("no eligible clients"));
+
+        let mut track2_attempts = Vec::new();
+        let err2 = resolver
+            .resolve_chain_with(
+                "track2",
+                "track2".to_string(),
+                false,
+                initial_vd.clone(),
+                |client, _| {
+                    track2_attempts.push(client);
+                    Box::pin(async move {
+                        Err(ClientAttemptError::ExcludeClient("HTTP 403".to_string()))
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(track2_attempts, vec![PlayerClientKind::VisionOs]);
+        assert!(!err2.to_string().contains("no eligible clients"));
+        {
+            let mut st = resolver.state.lock().unwrap();
+            assert!(!st.is_client_excluded(PlayerClientKind::VisionOs));
+            assert!(st.is_client_excluded(PlayerClientKind::WebRemix));
+        }
+
+        let mut track3_attempts = Vec::new();
+        let stream3 = resolver
+            .resolve_chain_with(
+                "track3",
+                "track3".to_string(),
+                false,
+                initial_vd,
+                |client, _| {
+                    track3_attempts.push(client);
+                    Box::pin(async move { Ok(dummy_stream("track3", client)) })
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(track3_attempts, vec![PlayerClientKind::VisionOs]);
+        assert_eq!(stream3.client, PlayerClientKind::VisionOs);
+    }
+
+    #[tokio::test]
+    async fn test_fallback_client_never_locked_out_standard_tier_signed_in() {
+        let resolver = StreamResolver::new().unwrap();
+        resolver.record_web_remix_tier("seed", false, true);
+        assert_eq!(resolver.premium_tier_status(), PremiumTierStatus::Standard);
+        let initial_vd = Some("CgtTestVisitor".to_string());
+
+        let mut track1_attempts = Vec::new();
+        let err1 = resolver
+            .resolve_chain_with(
+                "track1",
+                "track1#auth".to_string(),
+                true,
+                initial_vd.clone(),
+                |client, _| {
+                    track1_attempts.push(client);
+                    Box::pin(async move {
+                        Err(ClientAttemptError::ExcludeClient("HTTP 403".to_string()))
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(track1_attempts, vec![PlayerClientKind::VisionOs]);
+        assert!(!err1.to_string().contains("no eligible clients"));
+        {
+            let mut st = resolver.state.lock().unwrap();
+            assert!(!st.is_client_excluded(PlayerClientKind::VisionOs));
+        }
+
+        let mut track2_attempts = Vec::new();
+        let err2 = resolver
+            .resolve_chain_with(
+                "track2",
+                "track2#auth".to_string(),
+                true,
+                initial_vd,
+                |client, _| {
+                    track2_attempts.push(client);
+                    Box::pin(async move {
+                        Err(ClientAttemptError::ExcludeClient("HTTP 403".to_string()))
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(track2_attempts, vec![PlayerClientKind::VisionOs]);
+        assert!(!err2.to_string().contains("no eligible clients"));
+    }
+
+    #[tokio::test]
+    async fn test_ensure_visitor_data_returns_cached_without_loading_player() {
+        let resolver = StreamResolver::new().unwrap();
+        {
+            let mut st = resolver.state.lock().unwrap();
+            st.bootstrap_visitor = Some("CgtCachedVisitor".to_string());
+        }
+        assert_eq!(
+            resolver.ensure_visitor_data(false).await.as_deref(),
+            Some("CgtCachedVisitor")
+        );
     }
 }
