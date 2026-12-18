@@ -249,9 +249,9 @@ impl LyricsManager {
         let clean_artist = clean_artist_name(&query.artist).to_ascii_lowercase();
         let dur_bucket = query.duration_ms.map(|ms| ms / 1000).unwrap_or(0);
         if let Some(vid) = query.video_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            format!("v3:{vid}:{clean_title}:{clean_artist}:{dur_bucket}")
+            format!("v4:{vid}:{clean_title}:{clean_artist}:{dur_bucket}")
         } else {
-            format!("v3:{clean_title}:{clean_artist}:{dur_bucket}")
+            format!("v4:{clean_title}:{clean_artist}:{dur_bucket}")
         }
     }
 

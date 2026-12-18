@@ -348,6 +348,9 @@ pub fn parse_ttml(xml: &str, provider: &str) -> Option<LyricDocument> {
         );
 
         let cleaned_main = main_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(last) = main_syllables.last_mut() {
+            last.text = last.text.trim_end().to_string();
+        }
         if !cleaned_main.is_empty() {
             fill_missing_ttml_syllable_ends(&mut main_syllables, p_end);
             if !main_syllables.is_empty() {
@@ -366,6 +369,9 @@ pub fn parse_ttml(xml: &str, provider: &str) -> Option<LyricDocument> {
         }
 
         let cleaned_bg = bg_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(last) = bg_syllables.last_mut() {
+            last.text = last.text.trim_end().to_string();
+        }
         if !cleaned_bg.is_empty() {
             fill_missing_ttml_syllable_ends(&mut bg_syllables, p_end);
             if !bg_syllables.is_empty() {
@@ -404,6 +410,28 @@ pub fn parse_ttml(xml: &str, provider: &str) -> Option<LyricDocument> {
     })
 }
 
+fn append_inter_span_text(syllables: &mut [LyricSyllable], decoded: &str) {
+    let Some(last) = syllables.last_mut() else {
+        return;
+    };
+    if decoded.is_empty() {
+        return;
+    }
+
+    let mut prev_ws = last.text.chars().last().is_some_and(char::is_whitespace);
+    for ch in decoded.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                last.text.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            last.text.push(ch);
+            prev_ws = false;
+        }
+    }
+}
+
 fn parse_ttml_spans(
     inner: &str,
     in_backing: bool,
@@ -420,8 +448,10 @@ fn parse_ttml_spans(
                 let decoded = unescape_xml(text_chunk);
                 if in_backing {
                     bg_text.push_str(&decoded);
+                    append_inter_span_text(bg_syllables, &decoded);
                 } else {
                     main_text.push_str(&decoded);
+                    append_inter_span_text(main_syllables, &decoded);
                 }
             }
             let tag_start = idx + rel_lt;
@@ -511,8 +541,10 @@ fn parse_ttml_spans(
             } else if tag.starts_with("<br") {
                 if in_backing {
                     bg_text.push(' ');
+                    append_inter_span_text(bg_syllables, " ");
                 } else {
                     main_text.push(' ');
+                    append_inter_span_text(main_syllables, " ");
                 }
             }
             idx = tag_end + 1;
@@ -520,8 +552,10 @@ fn parse_ttml_spans(
             let decoded = unescape_xml(&inner[idx..]);
             if in_backing {
                 bg_text.push_str(&decoded);
+                append_inter_span_text(bg_syllables, &decoded);
             } else {
                 main_text.push_str(&decoded);
+                append_inter_span_text(main_syllables, &decoded);
             }
             break;
         }
@@ -732,10 +766,17 @@ fn parse_enhanced_lrc_words(body: &str, offset_ms: i64) -> (String, Vec<LyricSyl
         return (body.to_string(), Vec::new());
     }
 
-    let mut syllables = Vec::with_capacity(raw_tokens.len());
+    let mut syllables: Vec<LyricSyllable> = Vec::with_capacity(raw_tokens.len());
     for i in 0..raw_tokens.len() {
         let (start_ms, ref text) = raw_tokens[i];
         if text.trim().is_empty() {
+            if !text.is_empty() {
+                if let Some(last) = syllables.last_mut() {
+                    if !last.text.chars().last().is_some_and(char::is_whitespace) {
+                        last.text.push(' ');
+                    }
+                }
+            }
             continue;
         }
         let end_ms = raw_tokens
@@ -747,6 +788,10 @@ fn parse_enhanced_lrc_words(body: &str, offset_ms: i64) -> (String, Vec<LyricSyl
             start_ms,
             end_ms,
         });
+    }
+
+    if let Some(last) = syllables.last_mut() {
+        last.text = last.text.trim_end().to_string();
     }
 
     (plain, syllables)
@@ -987,5 +1032,90 @@ mod tests {
         assert_eq!(doc.lines[0].syllables[0].end_ms, 13_100);
         assert_eq!(doc.lines[0].syllables[1].start_ms, 13_100);
         assert_eq!(doc.lines[0].syllables[1].end_ms, 13_750);
+    }
+
+    #[test]
+    fn test_parse_ttml_preserves_inter_span_spaces_and_adjacent_contractions() {
+        let ttml = r#"
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:03.500" ttm:agent="v2">
+        <span begin="00:01.000" end="00:01.300">But</span> <span begin="00:01.300" end="00:01.600">you</span> <span begin="00:01.600" end="00:02.000">been</span> <span begin="00:02.000" end="00:02.400">could</span><span begin="00:02.400" end="00:02.800">'ve</span>
+      </p>
+      <p begin="00:04.000" end="00:06.000">
+        <span begin="00:04.000" end="00:04.500">Line</span><br/><span begin="00:04.600" end="00:05.000">break</span>
+        <span ttm:role="x-bg"><span begin="00:05.100" end="00:05.400">(oh</span> <span begin="00:05.400" end="00:05.800">yeah)</span> </span>
+      </p>
+    </div>
+  </body>
+</tt>
+"#;
+        let doc = parse_ttml(ttml, "lrc_red").unwrap();
+        assert_eq!(doc.sync_type, LyricSyncType::WordSynced);
+        assert_eq!(doc.lines.len(), 3);
+
+        let line0 = &doc.lines[0];
+        let syl_texts: Vec<&str> = line0.syllables.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(syl_texts, vec!["But ", "you ", "been ", "could", "'ve"]);
+        let reconstructed: String = line0.syllables.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(reconstructed, "But you been could've");
+        assert_eq!(line0.text, "But you been could've");
+
+        let line1 = &doc.lines[1];
+        let br_texts: Vec<&str> = line1.syllables.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(br_texts, vec!["Line ", "break"]);
+
+        let bg_line = &doc.lines[2];
+        assert!(bg_line.is_backing);
+        let bg_texts: Vec<&str> = bg_line.syllables.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(bg_texts, vec!["(oh ", "yeah)"]);
+    }
+
+    #[test]
+    fn test_parse_ttml_preserves_inter_span_punctuation() {
+        let ttml = r#"
+<tt xmlns="http://www.w3.org/ns/ttml">
+  <body>
+    <div>
+      <p begin="00:10.000" end="00:12.000">
+        <span begin="00:10.000" end="00:10.500">touch</span>, <span begin="00:10.600" end="00:11.200">touch</span>
+      </p>
+    </div>
+  </body>
+</tt>
+"#;
+        let doc = parse_ttml(ttml, "lrc_red").unwrap();
+        assert_eq!(doc.lines.len(), 1);
+        let syl_texts: Vec<&str> = doc.lines[0]
+            .syllables
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(syl_texts, vec!["touch, ", "touch"]);
+        let reconstructed: String = doc.lines[0]
+            .syllables
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(reconstructed, "touch, touch");
+    }
+
+    #[test]
+    fn test_parse_enhanced_lrc_preserves_timestamped_whitespace_token() {
+        let enhanced = "[00:05.00]<00:05.00>But<00:05.20> <00:05.30>you<00:05.80> ";
+        let doc = parse_lrc(enhanced, "unison").unwrap();
+        assert_eq!(doc.sync_type, LyricSyncType::WordSynced);
+        assert_eq!(doc.lines.len(), 1);
+        let syl_texts: Vec<&str> = doc.lines[0]
+            .syllables
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(syl_texts, vec!["But ", "you"]);
+        assert_eq!(doc.lines[0].syllables[0].start_ms, 5_000);
+        assert_eq!(doc.lines[0].syllables[0].end_ms, 5_200);
+        assert_eq!(doc.lines[0].syllables[1].start_ms, 5_300);
+        assert_eq!(doc.lines[0].syllables[1].end_ms, 5_800);
     }
 }

@@ -222,6 +222,41 @@ pub(crate) fn metadata_matches_query(val: &Value, q: &NormalizedLyricsQuery) -> 
     true
 }
 
+/// Safety-net space reconciliation for structured JSON lyrics whose `syllabus` tokens omit
+/// inter-word spaces while `line_text` preserves them. Walks `line_text` sequentially and appends
+/// a single `' '` to `syllables[i].text` whenever whitespace separates token `i` and `i + 1`.
+/// Leaves `syllables` completely unchanged if matching fails at any point.
+fn reconcile_syllable_spaces(syllables: &mut [LyricSyllable], line_text: &str) {
+    if syllables.len() <= 1
+        || !line_text.chars().any(char::is_whitespace)
+        || syllables
+            .iter()
+            .any(|s| s.text.chars().any(char::is_whitespace))
+    {
+        return;
+    }
+
+    let mut rest = line_text.trim_start();
+    let mut needs_space = vec![false; syllables.len()];
+
+    for (i, syl) in syllables.iter().enumerate() {
+        let Some(after) = rest.strip_prefix(syl.text.as_str()) else {
+            return;
+        };
+        let trimmed = after.trim_start();
+        if i + 1 < syllables.len() && trimmed.len() < after.len() {
+            needs_space[i] = true;
+        }
+        rest = trimmed;
+    }
+
+    for (syl, add_space) in syllables.iter_mut().zip(needs_space) {
+        if add_space {
+            syl.text.push(' ');
+        }
+    }
+}
+
 /// Parses a JSON response that may carry Apple TTML, Enhanced LRC, LyricsPlus JSON, or plain text.
 fn parse_generic_lyrics_payload(val: &Value, provider: &str) -> Option<LyricDocument> {
     // Direct TTML field (`ttml`, `lyrics` containing `<tt` / `<p`)
@@ -292,6 +327,7 @@ fn parse_generic_lyrics_payload(val: &Value, provider: &str) -> Option<LyricDocu
                     }
                 }
             }
+            reconcile_syllable_spaces(&mut syllables, &text);
             if !syllables.is_empty() {
                 any_word = true;
             }
@@ -1717,5 +1753,59 @@ mod tests {
             ]
         });
         assert!(metadata_matches_query(&bare_payload, &q));
+    }
+
+    #[test]
+    fn test_structured_json_syllabus_reconciles_inter_word_spaces() {
+        let payload = json!({
+            "lyrics": [
+                {
+                    "time": 1000,
+                    "duration": 2500,
+                    "text": "But you been could've",
+                    "syllabus": [
+                        { "time": 1000, "duration": 300, "text": "But" },
+                        { "time": 1300, "duration": 300, "text": "you" },
+                        { "time": 1600, "duration": 400, "text": "been" },
+                        { "time": 2000, "duration": 400, "text": "could" },
+                        { "time": 2400, "duration": 400, "text": "'ve" }
+                    ]
+                },
+                {
+                    "time": 4000,
+                    "duration": 1500,
+                    "text": "Different text entirely",
+                    "syllabus": [
+                        { "time": 4000, "duration": 500, "text": "Alpha" },
+                        { "time": 4500, "duration": 500, "text": "Beta" }
+                    ]
+                }
+            ]
+        });
+
+        let doc = parse_generic_lyrics_payload(&payload, "unison").unwrap();
+        assert_eq!(doc.sync_type, LyricSyncType::WordSynced);
+        assert_eq!(doc.lines.len(), 2);
+
+        let syl_texts: Vec<&str> = doc.lines[0]
+            .syllables
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(syl_texts, vec!["But ", "you ", "been ", "could", "'ve"]);
+        let reconstructed: String = doc.lines[0]
+            .syllables
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(reconstructed, "But you been could've");
+
+        // When line.text does not match syllabus tokens, syllables must remain untouched.
+        let untouched: Vec<&str> = doc.lines[1]
+            .syllables
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(untouched, vec!["Alpha", "Beta"]);
     }
 }
