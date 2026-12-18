@@ -476,8 +476,8 @@ pub fn run() {
                     if let Err(err) = window.set_zoom(saved_zoom_percent as f64 / 100.0) {
                         tracing::warn!(%err, saved_zoom_percent, "Failed to restore saved WebView2 zoom");
                     }
+                    let _ = window.set_skip_taskbar(false);
                 }
-                let _ = window.set_skip_taskbar(false);
 
                 #[cfg(target_os = "windows")]
                 match window.hwnd() {
@@ -655,6 +655,14 @@ pub fn run() {
             commands::get_lyrics_sources_config,
             commands::update_lyrics_sources_config,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running BitChord Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building BitChord Desktop")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.engine.shutdown_discord_rpc();
+                    state.engine.shutdown_web_remix_solver();
+                }
+            }
+        });
 }

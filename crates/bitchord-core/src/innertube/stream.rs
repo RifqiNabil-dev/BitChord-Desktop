@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
@@ -13,7 +14,8 @@ use serde_json::{json, Value};
 
 use crate::error::{CoreError, CoreResult};
 use crate::innertube::cipher::{
-    extract_visitor_data, parse_signature_cipher, query_param, set_query_param, CipherSolver,
+    extract_visitor_data, is_allowed_media_url, parse_signature_cipher, query_param,
+    set_query_param, CipherSolver, PLAYER_JS_ALLOWED_HOSTS,
 };
 use crate::innertube::{
     compute_sapisid_hash, InnerTubeAuth, MUSIC_BASE, MUSIC_ORIGIN, WEB_USER_AGENT,
@@ -240,7 +242,7 @@ impl PlayerClientKind {
 }
 
 /// A validated playable audio stream resolved from YouTube Music InnerTube.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedInnerTubeStream {
     pub video_id: String,
@@ -255,6 +257,30 @@ pub struct ResolvedInnerTubeStream {
     pub loudness_db: Option<f32>,
     pub client: PlayerClientKind,
     pub headers: HashMap<String, String>,
+}
+
+impl fmt::Debug for ResolvedInnerTubeStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let url_host = url::Url::parse(&self.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string));
+        let mut header_keys: Vec<&str> = self.headers.keys().map(String::as_str).collect();
+        header_keys.sort_unstable();
+        f.debug_struct("ResolvedInnerTubeStream")
+            .field("video_id", &self.video_id)
+            .field("url", &"[REDACTED]")
+            .field("url_host", &url_host)
+            .field("itag", &self.itag)
+            .field("mime_type", &self.mime_type)
+            .field("codec", &self.codec)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("sample_rate_hz", &self.sample_rate_hz)
+            .field("content_length", &self.content_length)
+            .field("loudness_db", &self.loudness_db)
+            .field("client", &self.client)
+            .field("header_keys", &header_keys)
+            .finish()
+    }
 }
 
 impl ResolvedInnerTubeStream {
@@ -476,6 +502,37 @@ impl ResolverState {
     }
 }
 
+const MAX_STREAM_REDIRECTS: usize = 5;
+
+pub(crate) fn is_allowed_stream_redirect_target(url: &url::Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if PLAYER_JS_ALLOWED_HOSTS.contains(&host) && url.port().is_none() {
+        return true;
+    }
+    host == "googlevideo.com"
+        || host
+            .strip_suffix(".googlevideo.com")
+            .is_some_and(|sub| !sub.is_empty())
+}
+
+fn stream_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_STREAM_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        if is_allowed_stream_redirect_target(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("disallowed stream redirect target")
+        }
+    })
+}
+
 /// Resolves YouTube Music audio streams via client fallback chain + 1.5 MiB byte probe + TTL caches.
 pub struct StreamResolver {
     http: reqwest::Client,
@@ -489,9 +546,11 @@ impl StreamResolver {
     pub fn new() -> CoreResult<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
+            .redirect(stream_redirect_policy())
             .build()?;
         let probe_http = reqwest::Client::builder()
             .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS))
+            .redirect(stream_redirect_policy())
             .build()?;
         let cipher = CipherSolver::new(http.clone());
         Ok(Self {
@@ -629,7 +688,7 @@ impl StreamResolver {
         st.unplayable.remove(trimmed);
     }
 
-    /// Clears cached URLs, client exclusions, Premium tier status, and unplayable verdicts when login state changes.
+    /// Clears cached URLs, client exclusions, Premium tier status, visitor bootstrap, and unplayable verdicts when login state changes.
     pub fn on_session_changed(&self) {
         {
             let mut st = self.state.lock().expect("stream resolver mutex poisoned");
@@ -637,6 +696,7 @@ impl StreamResolver {
             st.lru_order.clear();
             st.excluded_clients.clear();
             st.unplayable.clear();
+            st.bootstrap_visitor = None;
             st.premium_tier = PremiumTierStatus::Unknown;
         }
         self.shutdown_solver();
@@ -1058,7 +1118,13 @@ impl StreamResolver {
                         continue;
                     }
                 },
-                None => (stream.url.clone(), "sig".to_string(), None),
+                None => {
+                    if !is_allowed_media_url(&stream.url) {
+                        tracing::warn!(video_id, itag = stream.itag, "Rejected untrusted direct media URL");
+                        continue;
+                    }
+                    (stream.url.clone(), "sig".to_string(), None)
+                }
             };
 
             let pre_solved_sig = match raw_s.as_deref() {
@@ -1152,13 +1218,17 @@ impl StreamResolver {
                     .or_else(|| self.cipher.get_cached_n(n))
             });
 
-            item.stream.url = apply_solved_params(
+            let Some(solved_url) = apply_solved_params(
                 &item.base_url,
                 &item.sp,
                 solved_sig,
                 solved_n.as_deref(),
                 po_token,
-            );
+            ) else {
+                last_reason = format!("disallowed media url for itag {}", item.stream.itag);
+                continue;
+            };
+            item.stream.url = solved_url;
 
             match self.byte_probe(&item.stream).await {
                 Ok(()) => {
@@ -1224,6 +1294,11 @@ impl StreamResolver {
         &self,
         stream: &ResolvedInnerTubeStream,
     ) -> Result<(), ClientAttemptError> {
+        if !is_allowed_media_url(&stream.url) {
+            return Err(ClientAttemptError::SoftFailure(
+                "byte probe rejected untrusted media url".to_string(),
+            ));
+        }
         let range_header = compute_probe_range(stream.content_length);
         let mut headers = HeaderMap::new();
         for (k, v) in &stream.headers {
@@ -1306,6 +1381,9 @@ impl StreamResolver {
         content_length: Option<u64>,
         media_headers: &HashMap<String, String>,
     ) -> Result<(), String> {
+        if !is_allowed_media_url(url) {
+            return Err("rejected untrusted media url".to_string());
+        }
         let range_header = compute_probe_range(content_length);
         let mut headers = HeaderMap::new();
         for (k, v) in media_headers {
@@ -1441,7 +1519,11 @@ pub fn select_best_symphonia_audio_format(
 
     let mut candidates: Vec<(i32, u32, ResolvedInnerTubeStream)> = Vec::new();
     for fmt in formats {
-        let Some(url) = fmt.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) else {
+        let Some(url) = fmt
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|u| is_allowed_media_url(u))
+        else {
             continue;
         };
         let mime_type = fmt
@@ -1525,15 +1607,16 @@ pub fn select_best_audio_candidate(
     let mut candidates: Vec<(i32, u32, ResolvedInnerTubeStream, Option<String>)> = Vec::new();
 
     for fmt in formats {
-        let direct = fmt
+        let raw_url = fmt
             .get("url")
             .and_then(Value::as_str)
             .filter(|u| !u.is_empty());
-        let cipher_raw = if direct.is_none() && allow_cipher {
+        let direct = raw_url.filter(|u| is_allowed_media_url(u));
+        let cipher_raw = if raw_url.is_none() && allow_cipher {
             fmt.get("signatureCipher")
                 .or_else(|| fmt.get("cipher"))
                 .and_then(Value::as_str)
-                .filter(|c| !c.is_empty())
+                .filter(|c| !c.is_empty() && parse_signature_cipher(c).is_ok())
                 .map(str::to_string)
         } else {
             None
@@ -1626,12 +1709,12 @@ fn format_has_playable_source(fmt: &Value) -> bool {
     let has_direct = fmt
         .get("url")
         .and_then(Value::as_str)
-        .is_some_and(|u| !u.is_empty());
+        .is_some_and(is_allowed_media_url);
     let has_cipher = fmt
         .get("signatureCipher")
         .or_else(|| fmt.get("cipher"))
         .and_then(Value::as_str)
-        .is_some_and(|c| !c.is_empty());
+        .is_some_and(|c| !c.is_empty() && parse_signature_cipher(c).is_ok());
     has_direct || has_cipher
 }
 
@@ -1688,14 +1771,17 @@ fn select_premium_audio_candidates(
     out
 }
 
-/// Applies solved `sig`, `n`, and BotGuard `pot` query parameters onto a `googlevideo.com` URL.
+/// Applies solved `sig`, `n`, and BotGuard `pot` query parameters onto a validated `googlevideo.com` URL.
 pub(crate) fn apply_solved_params(
     base_url: &str,
     sp: &str,
     solved_sig: Option<&str>,
     solved_n: Option<&str>,
     po_token: Option<&str>,
-) -> String {
+) -> Option<String> {
+    if !is_allowed_media_url(base_url) {
+        return None;
+    }
     let mut url = base_url.to_string();
     if let Some(sig) = solved_sig.filter(|s| !s.is_empty()) {
         url = set_query_param(&url, sp, sig);
@@ -1703,10 +1789,13 @@ pub(crate) fn apply_solved_params(
     if let Some(n) = solved_n.filter(|s| !s.is_empty()) {
         url = set_query_param(&url, "n", n);
     }
+    if !is_allowed_media_url(&url) {
+        return None;
+    }
     if let Some(pot) = po_token.filter(|s| !s.is_empty()) {
         url = set_query_param(&url, "pot", pot);
     }
-    url
+    is_allowed_media_url(&url).then_some(url)
 }
 
 /// Ensures `MUSIC_BASE` stays referenced and validates player request invariants.
@@ -2238,8 +2327,12 @@ impl super::InnerTubeClient {
             let hls_url = payload
                 .pointer("/streamingData/hlsManifestUrl")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty());
-            let has_hls_manifest = hls_url.is_some();
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && is_allowed_media_url(s));
+            let has_hls_manifest = payload
+                .pointer("/streamingData/hlsManifestUrl")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
             let has_dash_manifest = payload
                 .pointer("/streamingData/dashManifestUrl")
                 .and_then(Value::as_str)
@@ -2297,7 +2390,7 @@ impl super::InnerTubeClient {
                     let direct_url = fmt
                         .get("url")
                         .and_then(Value::as_str)
-                        .filter(|u| !u.is_empty());
+                        .filter(|u| is_allowed_media_url(u));
                     let has_cipher = fmt
                         .get("signatureCipher")
                         .or_else(|| fmt.get("cipher"))
@@ -2716,7 +2809,7 @@ mod tests {
                 vid.clone(),
                 ResolvedInnerTubeStream {
                     video_id: vid,
-                    url: "https://example.com/a".to_string(),
+                    url: "https://rr1---sn-test.googlevideo.com/a".to_string(),
                     itag: 251,
                     mime_type: "audio/webm".to_string(),
                     codec: "opus".to_string(),
@@ -2746,7 +2839,7 @@ mod tests {
                 "adaptiveFormats": [
                     {
                         "itag": 251,
-                        "url": "https://example.com/audio.webm",
+                        "url": "https://rr1---sn-test.googlevideo.com/audio.webm",
                         "mimeType": "audio/webm; codecs=\"opus\"",
                         "bitrate": 160000,
                         "audioSampleRate": "48000"
@@ -2764,7 +2857,7 @@ mod tests {
         let resolver = StreamResolver::new().unwrap();
         let make_stream = |vid: &str| ResolvedInnerTubeStream {
             video_id: vid.to_string(),
-            url: format!("https://example.com/{vid}"),
+            url: format!("https://rr1---sn-test.googlevideo.com/{vid}"),
             itag: 251,
             mime_type: "audio/webm".to_string(),
             codec: "opus".to_string(),
@@ -2996,10 +3089,28 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/141/sig/TOPSECRE
             Some("solvedSig=="),
             Some("solvedN"),
             Some("poToken123"),
-        );
+        )
+        .unwrap();
         assert!(out.contains("sig=solvedSig%3D%3D"));
         assert!(out.contains("n=solvedN"));
         assert!(out.contains("pot=poToken123"));
+
+        assert!(apply_solved_params(
+            "http://rr1.googlevideo.com/videoplayback?itag=141",
+            "sig",
+            Some("s"),
+            None,
+            Some("pot"),
+        )
+        .is_none());
+        assert!(apply_solved_params(
+            "https://evil.example.com/videoplayback?itag=141",
+            "sig",
+            Some("s"),
+            None,
+            Some("pot"),
+        )
+        .is_none());
     }
 
     #[tokio::test]
@@ -3262,5 +3373,98 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/141/sig/TOPSECRE
             resolver.ensure_visitor_data(false).await.as_deref(),
             Some("CgtCachedVisitor")
         );
+    }
+
+    #[test]
+    fn test_on_session_changed_resets_bootstrap_visitor() {
+        let resolver = StreamResolver::new().unwrap();
+        {
+            let mut st = resolver.state.lock().unwrap();
+            st.bootstrap_visitor = Some("CgtOldSessionVisitor".to_string());
+            st.premium_tier = PremiumTierStatus::Standard;
+            st.exclude_client(PlayerClientKind::WebRemix);
+        }
+        resolver.on_session_changed();
+        let mut st = resolver.state.lock().unwrap();
+        assert!(st.bootstrap_visitor.is_none());
+        assert_eq!(st.premium_tier, PremiumTierStatus::Unknown);
+        assert!(!st.is_client_excluded(PlayerClientKind::WebRemix));
+    }
+
+    #[test]
+    fn test_rejects_untrusted_media_urls_and_redirects() {
+        let untrusted = json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 141,
+                        "url": "http://rr1.googlevideo.com/videoplayback?itag=141",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 256000
+                    },
+                    {
+                        "itag": 774,
+                        "url": "https://googlevideo.com.evil.com/videoplayback?itag=774",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 256000
+                    },
+                    {
+                        "itag": 251,
+                        "signatureCipher": "s=abc&url=https%3A%2F%2Fevil.example.com%2Fvideoplayback",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000
+                    }
+                ]
+            }
+        });
+        assert!(select_best_audio_format(&untrusted, "v", PlayerClientKind::VisionOs).is_none());
+        assert!(select_best_symphonia_audio_format(&untrusted, "v", PlayerClientKind::VisionOs).is_none());
+        assert!(select_best_audio_candidate(&untrusted, "v", PlayerClientKind::WebRemix, true).is_none());
+        assert!(!has_premium_audio_format(&untrusted));
+        assert!(!has_any_audio_format(&untrusted));
+
+        assert!(is_allowed_stream_redirect_target(
+            &url::Url::parse("https://rr2---sn-abc.googlevideo.com/videoplayback").unwrap()
+        ));
+        assert!(is_allowed_stream_redirect_target(
+            &url::Url::parse("https://music.youtube.com/youtubei/v1/player").unwrap()
+        ));
+        assert!(!is_allowed_stream_redirect_target(
+            &url::Url::parse("http://rr2---sn-abc.googlevideo.com/videoplayback").unwrap()
+        ));
+        assert!(!is_allowed_stream_redirect_target(
+            &url::Url::parse("https://evil.example.com/").unwrap()
+        ));
+        assert!(!is_allowed_stream_redirect_target(
+            &url::Url::parse("https://user@rr2.googlevideo.com/videoplayback").unwrap()
+        ));
+    }
+
+    #[test]
+    fn test_resolved_stream_debug_redacts_signed_url_and_headers() {
+        let mut headers = HashMap::new();
+        headers.insert("User-Agent".to_string(), "SecretUA".to_string());
+        headers.insert("Origin".to_string(), "https://music.youtube.com".to_string());
+        let stream = ResolvedInnerTubeStream {
+            video_id: "vid123".to_string(),
+            url: "https://rr1.googlevideo.com/videoplayback?sig=TOPSECRET&n=NSECRET&pot=POTSECRET".to_string(),
+            itag: 141,
+            mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".to_string(),
+            codec: "aac".to_string(),
+            bitrate_kbps: 256,
+            sample_rate_hz: Some(44100),
+            content_length: Some(5_000_000),
+            loudness_db: Some(-1.5),
+            client: PlayerClientKind::WebRemix,
+            headers,
+        };
+        let dbg = format!("{stream:?}");
+        assert!(!dbg.contains("TOPSECRET"));
+        assert!(!dbg.contains("NSECRET"));
+        assert!(!dbg.contains("POTSECRET"));
+        assert!(!dbg.contains("SecretUA"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("rr1.googlevideo.com"));
+        assert!(dbg.contains("vid123"));
     }
 }

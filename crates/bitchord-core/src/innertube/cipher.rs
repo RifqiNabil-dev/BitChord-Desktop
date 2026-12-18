@@ -6,7 +6,8 @@
 //! executed. Error messages never contain URLs, signatures or cookies.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::fmt;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use boa_engine::{Context, Source};
@@ -25,6 +26,146 @@ const JS_TIMEOUT: Duration = Duration::from_secs(3);
 const JS_LOOP_LIMIT: u64 = 2_000_000;
 /// Recursion bound inside the JS evaluator.
 const JS_RECURSION_LIMIT: usize = 128;
+/// Maximum allowed `base.js` / page response size (15 MiB).
+pub const MAX_PLAYER_SCRIPT_BYTES: usize = 15 * 1024 * 1024;
+/// Maximum candidate matches inspected by dynamic-regex loops.
+const MAX_CIPHER_CANDIDATES: usize = 128;
+/// Maximum HTTP redirects followed by `CipherSolver`.
+const MAX_CIPHER_REDIRECTS: usize = 5;
+/// Exact host allowlist for YouTube player script (`base.js`) URLs.
+pub const PLAYER_JS_ALLOWED_HOSTS: &[&str] =
+    &["www.youtube.com", "music.youtube.com", "www.gstatic.com"];
+
+static RE_PLAYER_JS_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(?:PLAYER_JS_URL|jsUrl)"\s*:\s*"([^"]+?base\.js)""#)
+        .expect("valid static regex")
+});
+static RE_PLAYER_HASH_PATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/s/player/([0-9a-fA-F]{8})/").expect("valid static regex"));
+static RE_STS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:signatureTimestamp|sts)\s*[:=]\s*(\d{5})").expect("valid static regex")
+});
+static RE_VISITOR_DATA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(?:VISITOR_DATA|visitorData)"\s*:\s*"([A-Za-z0-9%_\-=]{10,})""#)
+        .expect("valid static regex")
+});
+static RE_STRING_TABLE_SPLIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(STRING_TABLE_SPLIT_PAT).expect("valid static regex"));
+static RE_SIG_CALL_NESTED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\.s|\.get\(\s*["']s["']\s*\))\s*\)\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_SIG_CALL_DECODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*decodeURIComponent\(\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\.s|\.get\(\s*["']s["']\s*\))\s*\)\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_SIG_CALL_DIRECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:^|[=,(&\s])([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\.s|\.get\(\s*["']s["']\s*\))\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_SIG_HELPER_OBJ: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:^|[;,{}\n])\s*(?:(?:var|let|const)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\{\s*(?:[A-Za-z0-9_$]+|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*:\s*function"#,
+    )
+    .expect("valid static regex")
+});
+static RE_CLASSIC_SIG_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*function\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\.split\(\s*(?:""|'')\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_CLASSIC_SIG_DECL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:^|[^A-Za-z0-9_$.])function\s+([A-Za-z_$][A-Za-z0-9_$]*)\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\.split\(\s*(?:""|'')\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_N_CALL_LEGACY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\.get\("n"\)\)&&\([A-Za-z]=([A-Za-z0-9_$]+)(?:\[(\d+)\])?\([A-Za-z0-9]\)"#)
+        .expect("valid static regex")
+});
+static RE_N_EXPORT_ARRAY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"\.get\(\s*["']n["']\s*\)\s*\)&&\(\s*[A-Za-z0-9_$]+\s*=\s*([A-Za-z0-9_$]+)\[(\d+)\]\(\s*[A-Za-z0-9_$]+\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_N_EXPORT_DIRECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"\.get\(\s*["']n["']\s*\)\s*\)&&\(\s*[A-Za-z0-9_$]+\s*=\s*([A-Za-z0-9_$]+)\(\s*[A-Za-z0-9_$]+\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_N_EXPORT_DISP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"\.get\(\s*["']n["']\s*\)\s*\)&&\(\s*[A-Za-z0-9_$]+\s*=\s*([A-Za-z0-9_$]+)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z0-9_$]+\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_N_EXPORT_TBL_DISP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"([A-Za-z0-9_$]+)\.get\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*\)\s*\)&&\(\s*([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z0-9_$]+\s*\)\s*,\s*([A-Za-z0-9_$]+)\.set\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*,\s*([A-Za-z0-9_$]+)\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_N_EXPORT_TBL_DIRECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"([A-Za-z0-9_$]+)\.get\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*\)\s*\)&&\(\s*([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\(\s*[A-Za-z0-9_$]+\s*\)\s*,\s*([A-Za-z0-9_$]+)\.set\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*,\s*([A-Za-z0-9_$]+)\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_N_EXPORT_TBL_ARRAY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"([A-Za-z0-9_$]+)\.get\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*\)\s*\)&&\(\s*([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\[(\d+)\]\(\s*[A-Za-z0-9_$]+\s*\)\s*,\s*([A-Za-z0-9_$]+)\.set\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*,\s*([A-Za-z0-9_$]+)\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_N_EXPORT_XOR_SETTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*\]\s*\]\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*\]\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_FN_ASSIGN_SIMPLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([A-Za-z0-9_$]+)\s*=\s*function\s*\(").expect("valid static regex"));
+static RE_FN_DECL_SIMPLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"function\s+([A-Za-z0-9_$]+)\s*\(").expect("valid static regex"));
+static RE_S_EXPORT_TBL_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*function\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\[([A-Za-z_$][A-Za-z0-9_$]*)\[(\d+)\]\]\(\s*(?:""|'')\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_S_EXPORT_TBL_DECL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:^|[^A-Za-z0-9_$.])function\s+([A-Za-z_$][A-Za-z0-9_$]*)\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\[([A-Za-z_$][A-Za-z0-9_$]*)\[(\d+)\]\]\(\s*(?:""|'')\s*\)"#,
+    )
+    .expect("valid static regex")
+});
+static RE_IIFE_FOOTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\}\s*(?:\)\s*(?:\(\s*(?:(?:window|this|globalThis)\.)?_yt_player\b|\.call\s*\(\s*this\s*,\s*(?:(?:window|this|globalThis)\.)?_yt_player\b)|\(\s*(?:(?:window|this|globalThis)\.)?_yt_player\s*\)\s*\))",
+    )
+    .expect("valid static regex")
+});
+static RE_REDACT_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(?:https?|wss?)://[^\s"'<>]+"#).expect("valid static regex")
+});
+static RE_REDACT_SAPISIDHASH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bSAPISIDHASH\s+\S+").expect("valid static regex"));
+static RE_REDACT_KV: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)["']?\b(?:sig|signature|pot|po_?token|key|n|s|sp|cookies?|sapisid|apisid|hsid|ssid|sid|__secure-[13]p(?:apisid|sid[a-z0-9_-]*)|authorization|sapisidhash|visitordata|visitor_data)\b["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;'"&}\]]+)"#,
+    )
+    .expect("valid static regex")
+});
 
 #[derive(Debug, Error)]
 pub enum CipherError {
@@ -44,13 +185,120 @@ impl From<CipherError> for CoreError {
     }
 }
 
+/// Validates that `raw` is a trusted HTTPS YouTube `base.js` player script URL without
+/// non-default port, query, fragment, userinfo, backslashes, or path traversal.
+pub fn is_allowed_player_js_url(raw: &str) -> bool {
+    if raw.contains('\\') || raw.contains("..") {
+        return false;
+    }
+    let lower_raw = raw.to_ascii_lowercase();
+    if lower_raw.contains("%2e%2e") || lower_raw.contains("%5c") {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !PLAYER_JS_ALLOWED_HOSTS.contains(&host) {
+        return false;
+    }
+    let path = url.path();
+    if !path.starts_with("/s/player/") || !path.ends_with("/base.js") || path.contains('\\') {
+        return false;
+    }
+    let Some(mid) = path
+        .strip_prefix("/s/player/")
+        .and_then(|s| s.strip_suffix("/base.js"))
+    else {
+        return false;
+    };
+    !mid.is_empty()
+        && mid
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Validates that `raw` is an HTTPS YouTube media or HLS manifest URL hosted on `googlevideo.com`
+/// (or a non-empty subdomain thereof) without embedded userinfo.
+pub fn is_allowed_media_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host == "googlevideo.com"
+        || host
+            .strip_suffix(".googlevideo.com")
+            .is_some_and(|sub| !sub.is_empty())
+}
+
+pub(crate) fn is_allowed_cipher_redirect_target(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url
+            .host_str()
+            .is_some_and(|h| PLAYER_JS_ALLOWED_HOSTS.contains(&h))
+}
+
+fn cipher_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_CIPHER_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        if is_allowed_cipher_redirect_target(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("disallowed cipher redirect target")
+        }
+    })
+}
+
+/// Redacts URLs and sensitive query/header/JSON fragments (`sig`, `pot`, `n`, `s`, `cookie`,
+/// `sapisid`, `visitorData`, etc.) and truncates the output to `max_chars`.
+pub fn redact_sensitive_log_str(raw: &str, max_chars: usize) -> String {
+    let no_urls = RE_REDACT_URL.replace_all(raw, "[redacted]");
+    let no_sapisid = RE_REDACT_SAPISIDHASH.replace_all(&no_urls, "[redacted]");
+    let no_kv = RE_REDACT_KV.replace_all(&no_sapisid, "[redacted]");
+    no_kv.chars().take(max_chars).collect()
+}
+
 /// A parsed `signatureCipher` (`s`, `sp`, `url`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedCipher {
     pub url: String,
     pub s: Option<String>,
     /// Query parameter that carries the deciphered signature (defaults to `sig`).
     pub sp: String,
+}
+
+impl fmt::Debug for ParsedCipher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let url_host = url::Url::parse(&self.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string));
+        f.debug_struct("ParsedCipher")
+            .field("url_host", &url_host)
+            .field("has_s", &self.s.is_some())
+            .field("sp", &self.sp)
+            .finish()
+    }
 }
 
 /// Parses a URL-encoded `signatureCipher` / `cipher` string.
@@ -67,8 +315,8 @@ pub fn parse_signature_cipher(raw: &str) -> Result<ParsedCipher, CipherError> {
         }
     }
     let url = url
-        .filter(|u| u.starts_with("http"))
-        .ok_or_else(|| CipherError::BadCipher("missing url".into()))?;
+        .filter(|u| is_allowed_media_url(u))
+        .ok_or_else(|| CipherError::BadCipher("missing or disallowed media url".into()))?;
     let sp = sp
         .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or_else(|| "sig".to_string());
@@ -78,16 +326,18 @@ pub fn parse_signature_cipher(raw: &str) -> Result<ParsedCipher, CipherError> {
 /// Extracts the `base.js` URL from a YouTube Music HTML page or `iframe_api` payload.
 pub fn extract_player_url(text: &str) -> Option<String> {
     let norm = text.replace("\\/", "/");
-    let re = Regex::new(r#""(?:PLAYER_JS_URL|jsUrl)"\s*:\s*"([^"]+?base\.js)""#).ok()?;
-    if let Some(c) = re.captures(&norm) {
-        return Some(absolutize(&c[1]));
+    if let Some(c) = RE_PLAYER_JS_URL.captures(&norm) {
+        let candidate = absolutize(&c[1]);
+        if is_allowed_player_js_url(&candidate) {
+            return Some(candidate);
+        }
     }
-    let re = Regex::new(r"/s/player/([0-9a-fA-F]{8})/").ok()?;
-    re.captures(&norm).map(|c| {
-        format!(
+    RE_PLAYER_HASH_PATH.captures(&norm).and_then(|c| {
+        let candidate = format!(
             "https://www.youtube.com/s/player/{}/player_ias.vflset/en_US/base.js",
             &c[1]
-        )
+        );
+        is_allowed_player_js_url(&candidate).then_some(candidate)
     })
 }
 
@@ -103,14 +353,12 @@ fn absolutize(path: &str) -> String {
 
 /// Extracts `signatureTimestamp` (`sts`) from `base.js`.
 pub fn extract_sts(js: &str) -> Option<u32> {
-    let re = Regex::new(r"(?:signatureTimestamp|sts)\s*[:=]\s*(\d{5})").ok()?;
-    re.captures(js).and_then(|c| c[1].parse().ok())
+    RE_STS.captures(js).and_then(|c| c[1].parse().ok())
 }
 
 /// Extracts `visitorData` from a YouTube Music HTML page.
 pub fn extract_visitor_data(html: &str) -> Option<String> {
-    let re = Regex::new(r#""(?:VISITOR_DATA|visitorData)"\s*:\s*"([A-Za-z0-9%_\-=]{10,})""#).ok()?;
-    re.captures(html).map(|c| c[1].to_string())
+    RE_VISITOR_DATA.captures(html).map(|c| c[1].to_string())
 }
 
 /// Returns the index of the `}` matching the `{` at `open`, skipping string literals.
@@ -269,10 +517,8 @@ fn unescape_js_string(inner: &str) -> String {
 }
 
 fn string_table_ranges(js: &str) -> Vec<(usize, usize)> {
-    let Ok(re) = Regex::new(STRING_TABLE_SPLIT_PAT) else {
-        return Vec::new();
-    };
-    re.captures_iter(js)
+    RE_STRING_TABLE_SPLIT
+        .captures_iter(js)
         .filter_map(|c| c.get(2).map(|m| (m.start(), m.end())))
         .collect()
 }
@@ -292,13 +538,10 @@ fn find_outside_ranges(haystack: &str, needle: &str, ranges: &[(usize, usize)]) 
 /// Collects `X="a;b;c".split(";")` string-table globals (with `var`/`let`/`const` or bare
 /// assignment from a shared `var a,b,y;` list, double- or single-quoted) referenced by `body`.
 fn referenced_string_tables(js: &str, body: &str) -> String {
-    let Ok(re) = Regex::new(STRING_TABLE_SPLIT_PAT) else {
-        return String::new();
-    };
     let used = identifier_tokens(body);
     let mut seen = HashSet::new();
     let mut out = String::new();
-    for c in re.captures_iter(js) {
+    for c in RE_STRING_TABLE_SPLIT.captures_iter(js) {
         if used.contains(&c[1]) && seen.insert(c[1].to_string()) {
             out.push_str(&format!("var {}={}.split({});", &c[1], &c[2], &c[3]));
         }
@@ -383,37 +626,34 @@ fn compact_args(raw: &str) -> String {
 
 fn find_sig_dispatcher_calls(js: &str) -> Vec<SigCallKind> {
     let mut out = Vec::new();
-    if let Ok(re_nested) = Regex::new(
-        r#"([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\.s|\.get\(\s*["']s["']\s*\))\s*\)\s*\)"#,
-    ) {
-        for c in re_nested.captures_iter(js) {
-            out.push(SigCallKind::Nested {
-                disp: c[1].to_string(),
-                d_args: compact_args(&c[2]),
-                wrap: c[3].to_string(),
-                w_args: compact_args(&c[4]),
-            });
-        }
+    for c in RE_SIG_CALL_NESTED
+        .captures_iter(js)
+        .take(MAX_CIPHER_CANDIDATES)
+    {
+        out.push(SigCallKind::Nested {
+            disp: c[1].to_string(),
+            d_args: compact_args(&c[2]),
+            wrap: c[3].to_string(),
+            w_args: compact_args(&c[4]),
+        });
     }
-    if let Ok(re_decode) = Regex::new(
-        r#"([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*decodeURIComponent\(\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\.s|\.get\(\s*["']s["']\s*\))\s*\)\s*\)"#,
-    ) {
-        for c in re_decode.captures_iter(js) {
-            out.push(SigCallKind::WithDecode {
-                disp: c[1].to_string(),
-                d_args: compact_args(&c[2]),
-            });
-        }
+    for c in RE_SIG_CALL_DECODE
+        .captures_iter(js)
+        .take(MAX_CIPHER_CANDIDATES)
+    {
+        out.push(SigCallKind::WithDecode {
+            disp: c[1].to_string(),
+            d_args: compact_args(&c[2]),
+        });
     }
-    if let Ok(re_direct) = Regex::new(
-        r#"(?:^|[=,(&\s])([A-Za-z_$][A-Za-z0-9_$]*)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\.s|\.get\(\s*["']s["']\s*\))\s*\)"#,
-    ) {
-        for c in re_direct.captures_iter(js) {
-            out.push(SigCallKind::Direct {
-                disp: c[1].to_string(),
-                d_args: compact_args(&c[2]),
-            });
-        }
+    for c in RE_SIG_CALL_DIRECT
+        .captures_iter(js)
+        .take(MAX_CIPHER_CANDIDATES)
+    {
+        out.push(SigCallKind::Direct {
+            disp: c[1].to_string(),
+            d_args: compact_args(&c[2]),
+        });
     }
     out
 }
@@ -426,13 +666,9 @@ fn extract_sig_dispatcher(js: &str) -> Result<String, CipherError> {
     if calls.is_empty() {
         return Err(err("signature function not found"));
     }
-    let obj_re = Regex::new(
-        r#"(?:^|[;,{}\n])\s*(?:(?:var|let|const)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\{\s*(?:[A-Za-z0-9_$]+|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*:\s*function"#,
-    )
-    .map_err(|e| err(&e.to_string()))?;
 
     let mut last_err: Option<CipherError> = None;
-    for call in calls {
+    for call in calls.into_iter().take(MAX_CIPHER_CANDIDATES) {
         let Some(disp_def) = extract_named_function(js, call.disp()) else {
             last_err = Some(err("signature dispatcher"));
             continue;
@@ -448,7 +684,7 @@ fn extract_sig_dispatcher(js: &str) -> Result<String, CipherError> {
         let mut helpers = String::new();
         let mut seen = HashSet::new();
         let mut helper_err: Option<CipherError> = None;
-        for h in obj_re.captures_iter(js) {
+        for h in RE_SIG_HELPER_OBJ.captures_iter(js) {
             let name = &h[1];
             if !used.contains(name) || !seen.insert(name.to_string()) {
                 continue;
@@ -488,33 +724,31 @@ fn extract_sig_dispatcher(js: &str) -> Result<String, CipherError> {
 
 /// Builds a self-contained JS snippet defining `__sigfn(a)` from `base.js`.
 pub fn extract_sig_snippet(js: &str) -> Result<String, CipherError> {
-    let err = |m: &str| CipherError::Extract(m.to_string());
-    let re_assign = Regex::new(
-        r#"(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*function\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\.split\(\s*(?:""|'')\s*\)"#,
-    )
-    .map_err(|e| err(&e.to_string()))?;
-    let re_decl = Regex::new(
-        r#"(?:^|[^A-Za-z0-9_$.])function\s+([A-Za-z_$][A-Za-z0-9_$]*)\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\.split\(\s*(?:""|'')\s*\)"#,
-    )
-    .map_err(|e| err(&e.to_string()))?;
-
     let mut classic_matches = Vec::new();
-    for c in re_assign.captures_iter(js) {
+    for c in RE_CLASSIC_SIG_ASSIGN.captures_iter(js) {
         if &c[2] == &c[3] && &c[2] == &c[4] {
             if let Some(m) = c.get(0) {
                 classic_matches.push((m.start(), c[2].to_string()));
+                if classic_matches.len() >= MAX_CIPHER_CANDIDATES {
+                    break;
+                }
             }
         }
     }
-    for c in re_decl.captures_iter(js) {
-        if &c[2] == &c[3] && &c[2] == &c[4] {
-            if let Some(m) = c.get(0) {
-                classic_matches.push((m.start(), c[2].to_string()));
+    if classic_matches.len() < MAX_CIPHER_CANDIDATES {
+        for c in RE_CLASSIC_SIG_DECL.captures_iter(js) {
+            if &c[2] == &c[3] && &c[2] == &c[4] {
+                if let Some(m) = c.get(0) {
+                    classic_matches.push((m.start(), c[2].to_string()));
+                    if classic_matches.len() >= MAX_CIPHER_CANDIDATES {
+                        break;
+                    }
+                }
             }
         }
     }
 
-    for (start, arg) in classic_matches {
+    for (start, arg) in classic_matches.into_iter().take(MAX_CIPHER_CANDIDATES) {
         let Some(func) = extract_function_expr(js, start) else {
             continue;
         };
@@ -531,6 +765,10 @@ pub fn extract_sig_snippet(js: &str) -> Result<String, CipherError> {
             let name = c[1].to_string();
             if !seen.insert(name.clone()) {
                 continue;
+            }
+            if seen.len() > MAX_CIPHER_CANDIDATES {
+                missing_helper = true;
+                break;
             }
             let Ok(decl) = Regex::new(&format!(
                 r"(?:^|[;,{{}}\n])\s*(?:(?:var|let|const)\s+)?{}\s*=\s*\{{",
@@ -564,11 +802,7 @@ pub fn extract_sig_snippet(js: &str) -> Result<String, CipherError> {
 pub fn extract_n_snippet(js: &str) -> Result<String, CipherError> {
     let err = |m: &str| CipherError::Extract(m.to_string());
     let mut name: Option<(String, Option<usize>)> = None;
-    let re_call = Regex::new(
-        r#"\.get\("n"\)\)&&\([A-Za-z]=([A-Za-z0-9_$]+)(?:\[(\d+)\])?\([A-Za-z0-9]\)"#,
-    )
-    .map_err(|e| err(&e.to_string()))?;
-    if let Some(c) = re_call.captures(js) {
+    if let Some(c) = RE_N_CALL_LEGACY.captures(js) {
         name = Some((c[1].to_string(), c.get(2).and_then(|m| m.as_str().parse().ok())));
     }
 
@@ -622,6 +856,7 @@ fn find_string_table_splits(js: &str, table_name: &str) -> Vec<(String, String)>
     };
     let mut matches: Vec<(usize, String, String)> = re
         .captures_iter(js)
+        .take(MAX_CIPHER_CANDIDATES)
         .map(|c| {
             let raw_inner = strip_js_quotes(&c[1]);
             let delim_inner = strip_js_quotes(&c[2]);
@@ -650,9 +885,9 @@ fn string_table_entry(js: &str, table_name: &str, idx: usize) -> Option<String> 
 }
 
 fn find_string_table_entry_with_prefix(js: &str, prefix: &str) -> Option<(String, usize)> {
-    let re = Regex::new(STRING_TABLE_SPLIT_PAT).ok()?;
-    let mut candidates: Vec<(usize, String, String, String)> = re
+    let mut candidates: Vec<(usize, String, String, String)> = RE_STRING_TABLE_SPLIT
         .captures_iter(js)
+        .take(MAX_CIPHER_CANDIDATES)
         .map(|c| {
             let name = c[1].to_string();
             let raw_inner = strip_js_quotes(&c[2]);
@@ -678,136 +913,128 @@ fn find_string_table_entry_with_prefix(js: &str, prefix: &str) -> Option<(String
 
 fn extract_n_export_expr(js: &str) -> Option<String> {
     // 1. Array call: .get("n"))&&(b=fn[0](b)
-    if let Ok(re) = Regex::new(
-        r#"\.get\(\s*["']n["']\s*\)\s*\)&&\(\s*[A-Za-z0-9_$]+\s*=\s*([A-Za-z0-9_$]+)\[(\d+)\]\(\s*[A-Za-z0-9_$]+\s*\)"#,
-    ) {
-        if let Some(c) = re.captures(js) {
-            return Some(format!("function(v){{return {}[{}](v);}}", &c[1], &c[2]));
-        }
+    if let Some(c) = RE_N_EXPORT_ARRAY.captures(js) {
+        return Some(format!("function(v){{return {}[{}](v);}}", &c[1], &c[2]));
     }
 
     // 2. Direct call: .get("n"))&&(b=fn(b)
-    if let Ok(re) = Regex::new(
-        r#"\.get\(\s*["']n["']\s*\)\s*\)&&\(\s*[A-Za-z0-9_$]+\s*=\s*([A-Za-z0-9_$]+)\(\s*[A-Za-z0-9_$]+\s*\)"#,
-    ) {
-        if let Some(c) = re.captures(js) {
-            return Some(format!("function(v){{return {}(v);}}", &c[1]));
-        }
+    if let Some(c) = RE_N_EXPORT_DIRECT.captures(js) {
+        return Some(format!("function(v){{return {}(v);}}", &c[1]));
     }
 
     // 3. Dispatcher call: .get("n"))&&(b=disp(a[,b],v)
-    if let Ok(re) = Regex::new(
-        r#"\.get\(\s*["']n["']\s*\)\s*\)&&\(\s*[A-Za-z0-9_$]+\s*=\s*([A-Za-z0-9_$]+)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z0-9_$]+\s*\)"#,
-    ) {
-        if let Some(c) = re.captures(js) {
-            return Some(format!(
-                "function(v){{return {}({},v);}}",
-                &c[1],
-                compact_args(&c[2])
-            ));
-        }
+    if let Some(c) = RE_N_EXPORT_DISP.captures(js) {
+        return Some(format!(
+            "function(v){{return {}({},v);}}",
+            &c[1],
+            compact_args(&c[2])
+        ));
     }
 
     // 4a. String-table indexed get/set with dispatcher args: obj.get(tbl[idx]))&&(res=fn(a[,b],arg),obj.set(tbl[idx],res)
-    if let Ok(re) = Regex::new(
-        r#"([A-Za-z0-9_$]+)\.get\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*\)\s*\)&&\(\s*([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\(\s*(\d+(?:\s*,\s*\d+)?)\s*,\s*[A-Za-z0-9_$]+\s*\)\s*,\s*([A-Za-z0-9_$]+)\.set\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*,\s*([A-Za-z0-9_$]+)\s*\)"#,
-    ) {
-        for c in re.captures_iter(js) {
-            if &c[1] == &c[7]
-                && &c[2] == &c[8]
-                && &c[3] == &c[9]
-                && &c[4] == &c[10]
-            {
-                if let Ok(idx) = c[3].parse::<usize>() {
-                    if string_table_entry(js, &c[2], idx).as_deref() == Some("n") {
-                        return Some(format!(
-                            "function(v){{return {}({},v);}}",
-                            &c[5],
-                            compact_args(&c[6])
-                        ));
-                    }
+    let mut checked = 0usize;
+    for c in RE_N_EXPORT_TBL_DISP.captures_iter(js) {
+        if &c[1] == &c[7]
+            && &c[2] == &c[8]
+            && &c[3] == &c[9]
+            && &c[4] == &c[10]
+        {
+            checked += 1;
+            if checked > MAX_CIPHER_CANDIDATES {
+                break;
+            }
+            if let Ok(idx) = c[3].parse::<usize>() {
+                if string_table_entry(js, &c[2], idx).as_deref() == Some("n") {
+                    return Some(format!(
+                        "function(v){{return {}({},v);}}",
+                        &c[5],
+                        compact_args(&c[6])
+                    ));
                 }
             }
         }
     }
 
     // 4b. String-table indexed get/set with direct call: obj.get(tbl[idx]))&&(res=fn(arg),obj.set(tbl[idx],res)
-    if let Ok(re) = Regex::new(
-        r#"([A-Za-z0-9_$]+)\.get\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*\)\s*\)&&\(\s*([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\(\s*[A-Za-z0-9_$]+\s*\)\s*,\s*([A-Za-z0-9_$]+)\.set\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*,\s*([A-Za-z0-9_$]+)\s*\)"#,
-    ) {
-        for c in re.captures_iter(js) {
-            if &c[1] == &c[6]
-                && &c[2] == &c[7]
-                && &c[3] == &c[8]
-                && &c[4] == &c[9]
-            {
-                if let Ok(idx) = c[3].parse::<usize>() {
-                    if string_table_entry(js, &c[2], idx).as_deref() == Some("n") {
-                        return Some(format!("function(v){{return {}(v);}}", &c[5]));
-                    }
+    let mut checked = 0usize;
+    for c in RE_N_EXPORT_TBL_DIRECT.captures_iter(js) {
+        if &c[1] == &c[6]
+            && &c[2] == &c[7]
+            && &c[3] == &c[8]
+            && &c[4] == &c[9]
+        {
+            checked += 1;
+            if checked > MAX_CIPHER_CANDIDATES {
+                break;
+            }
+            if let Ok(idx) = c[3].parse::<usize>() {
+                if string_table_entry(js, &c[2], idx).as_deref() == Some("n") {
+                    return Some(format!("function(v){{return {}(v);}}", &c[5]));
                 }
             }
         }
     }
 
     // 4c. String-table indexed get/set with array call: obj.get(tbl[idx]))&&(res=fn[arrIdx](arg),obj.set(tbl[idx],res)
-    if let Ok(re) = Regex::new(
-        r#"([A-Za-z0-9_$]+)\.get\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*\)\s*\)&&\(\s*([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\[(\d+)\]\(\s*[A-Za-z0-9_$]+\s*\)\s*,\s*([A-Za-z0-9_$]+)\.set\(\s*([A-Za-z0-9_$]+)\[(\d+)\]\s*,\s*([A-Za-z0-9_$]+)\s*\)"#,
-    ) {
-        for c in re.captures_iter(js) {
-            if &c[1] == &c[7]
-                && &c[2] == &c[8]
-                && &c[3] == &c[9]
-                && &c[4] == &c[10]
-            {
-                if let Ok(idx) = c[3].parse::<usize>() {
-                    if string_table_entry(js, &c[2], idx).as_deref() == Some("n") {
-                        return Some(format!("function(v){{return {}[{}](v);}}", &c[5], &c[6]));
-                    }
+    let mut checked = 0usize;
+    for c in RE_N_EXPORT_TBL_ARRAY.captures_iter(js) {
+        if &c[1] == &c[7]
+            && &c[2] == &c[8]
+            && &c[3] == &c[9]
+            && &c[4] == &c[10]
+        {
+            checked += 1;
+            if checked > MAX_CIPHER_CANDIDATES {
+                break;
+            }
+            if let Ok(idx) = c[3].parse::<usize>() {
+                if string_table_entry(js, &c[2], idx).as_deref() == Some("n") {
+                    return Some(format!("function(v){{return {}[{}](v);}}", &c[5], &c[6]));
                 }
             }
         }
     }
 
     // 4d. XOR-indexed string-table setter: res=fn(key^A,key^B,arg),obj[tbl[key^SET_XOR]](tbl[key^N_XOR],res)
-    if let Ok(re) = Regex::new(
-        r#"(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\)\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*\]\s*\]\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\^\s*(\d+)\s*\]\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)"#,
-    ) {
-        for c in re.captures_iter(js) {
-            let key = &c[3];
-            let tbl = &c[7];
-            if &c[5] != key
-                || &c[8] != key
-                || &c[11] != key
-                || &c[10] != tbl
-                || &c[1] != &c[13]
-            {
-                continue;
-            }
-            let (Ok(a_xor), Ok(b_xor), Ok(set_xor), Ok(n_xor)) = (
-                c[4].parse::<usize>(),
-                c[6].parse::<usize>(),
-                c[9].parse::<usize>(),
-                c[12].parse::<usize>(),
-            ) else {
-                continue;
-            };
-            for (raw_str, delim) in find_string_table_splits(js, tbl) {
-                let entries: Vec<&str> = raw_str.split(&delim).collect();
-                for (set_idx, &entry) in entries.iter().enumerate() {
-                    if entry != "set" {
-                        continue;
-                    }
-                    let key_val = set_xor ^ set_idx;
-                    let n_idx = key_val ^ n_xor;
-                    if entries.get(n_idx).copied() == Some("n") {
-                        let arg_a = key_val ^ a_xor;
-                        let arg_b = key_val ^ b_xor;
-                        return Some(format!(
-                            "function(v){{return {}({arg_a},{arg_b},v);}}",
-                            &c[2]
-                        ));
-                    }
+    let mut checked = 0usize;
+    for c in RE_N_EXPORT_XOR_SETTER.captures_iter(js) {
+        let key = &c[3];
+        let tbl = &c[7];
+        if &c[5] != key
+            || &c[8] != key
+            || &c[11] != key
+            || &c[10] != tbl
+            || &c[1] != &c[13]
+        {
+            continue;
+        }
+        checked += 1;
+        if checked > MAX_CIPHER_CANDIDATES {
+            break;
+        }
+        let (Ok(a_xor), Ok(b_xor), Ok(set_xor), Ok(n_xor)) = (
+            c[4].parse::<usize>(),
+            c[6].parse::<usize>(),
+            c[9].parse::<usize>(),
+            c[12].parse::<usize>(),
+        ) else {
+            continue;
+        };
+        for (raw_str, delim) in find_string_table_splits(js, tbl) {
+            let entries: Vec<&str> = raw_str.split(&delim).collect();
+            for (set_idx, &entry) in entries.iter().enumerate() {
+                if entry != "set" {
+                    continue;
+                }
+                let key_val = set_xor ^ set_idx;
+                let n_idx = key_val ^ n_xor;
+                if entries.get(n_idx).copied() == Some("n") {
+                    let arg_a = key_val ^ a_xor;
+                    let arg_b = key_val ^ b_xor;
+                    return Some(format!(
+                        "function(v){{return {}({arg_a},{arg_b},v);}}",
+                        &c[2]
+                    ));
                 }
             }
         }
@@ -821,21 +1048,17 @@ fn extract_n_export_expr(js: &str) -> Option<String> {
     })?;
     let prefix = &js[..marker];
     let mut best: Option<(usize, String)> = None;
-    if let Ok(re_assign) = Regex::new(r"([A-Za-z0-9_$]+)\s*=\s*function\s*\(") {
-        for c in re_assign.captures_iter(prefix) {
-            if let Some(m) = c.get(0) {
-                if best.as_ref().is_none_or(|(pos, _)| m.start() > *pos) {
-                    best = Some((m.start(), c[1].to_string()));
-                }
+    for c in RE_FN_ASSIGN_SIMPLE.captures_iter(prefix) {
+        if let Some(m) = c.get(0) {
+            if best.as_ref().is_none_or(|(pos, _)| m.start() > *pos) {
+                best = Some((m.start(), c[1].to_string()));
             }
         }
     }
-    if let Ok(re_decl) = Regex::new(r"function\s+([A-Za-z0-9_$]+)\s*\(") {
-        for c in re_decl.captures_iter(prefix) {
-            if let Some(m) = c.get(0) {
-                if best.as_ref().is_none_or(|(pos, _)| m.start() > *pos) {
-                    best = Some((m.start(), c[1].to_string()));
-                }
+    for c in RE_FN_DECL_SIMPLE.captures_iter(prefix) {
+        if let Some(m) = c.get(0) {
+            if best.as_ref().is_none_or(|(pos, _)| m.start() > *pos) {
+                best = Some((m.start(), c[1].to_string()));
             }
         }
     }
@@ -845,7 +1068,7 @@ fn extract_n_export_expr(js: &str) -> Option<String> {
 fn extract_s_export_expr(js: &str) -> Option<String> {
     // 1. Dispatcher patterns matching extract_sig_dispatcher, preferring defined functions.
     let calls = find_sig_dispatcher_calls(js);
-    for call in &calls {
+    for call in calls.iter().take(MAX_CIPHER_CANDIDATES) {
         if extract_named_function(js, call.disp()).is_some() {
             let wrap_ok = match call.wrap() {
                 None => true,
@@ -859,7 +1082,7 @@ fn extract_s_export_expr(js: &str) -> Option<String> {
             }
         }
     }
-    for call in &calls {
+    for call in calls.iter().take(MAX_CIPHER_CANDIDATES) {
         if matches!(call, SigCallKind::Nested { .. } | SigCallKind::WithDecode { .. }) {
             return Some(format!(
                 "function(v){{return {};}}",
@@ -869,48 +1092,42 @@ fn extract_s_export_expr(js: &str) -> Option<String> {
     }
 
     // 2. Classic assignment or declaration (`a=a.split("")`).
-    if let Ok(re_assign) = Regex::new(
-        r#"(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*function\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\.split\(\s*(?:""|'')\s*\)"#,
-    ) {
-        for c in re_assign.captures_iter(js) {
-            if &c[2] == &c[3] && &c[2] == &c[4] {
-                return Some(format!("function(v){{return {}(v);}}", &c[1]));
-            }
+    for c in RE_CLASSIC_SIG_ASSIGN.captures_iter(js) {
+        if &c[2] == &c[3] && &c[2] == &c[4] {
+            return Some(format!("function(v){{return {}(v);}}", &c[1]));
         }
     }
-    if let Ok(re_decl) = Regex::new(
-        r#"(?:^|[^A-Za-z0-9_$.])function\s+([A-Za-z_$][A-Za-z0-9_$]*)\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\.split\(\s*(?:""|'')\s*\)"#,
-    ) {
-        for c in re_decl.captures_iter(js) {
-            if &c[2] == &c[3] && &c[2] == &c[4] {
-                return Some(format!("function(v){{return {}(v);}}", &c[1]));
-            }
+    for c in RE_CLASSIC_SIG_DECL.captures_iter(js) {
+        if &c[2] == &c[3] && &c[2] == &c[4] {
+            return Some(format!("function(v){{return {}(v);}}", &c[1]));
         }
     }
 
     // 3. String-table split: `a=a[tbl[idx]]("")`.
-    if let Ok(re_assign_tbl) = Regex::new(
-        r#"(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*function\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\[([A-Za-z_$][A-Za-z0-9_$]*)\[(\d+)\]\]\(\s*(?:""|'')\s*\)"#,
-    ) {
-        for c in re_assign_tbl.captures_iter(js) {
-            if &c[2] == &c[3] && &c[2] == &c[4] {
-                if let Ok(idx) = c[6].parse::<usize>() {
-                    if string_table_entry(js, &c[5], idx).as_deref() == Some("split") {
-                        return Some(format!("function(v){{return {}(v);}}", &c[1]));
-                    }
+    let mut checked = 0usize;
+    for c in RE_S_EXPORT_TBL_ASSIGN.captures_iter(js) {
+        if &c[2] == &c[3] && &c[2] == &c[4] {
+            checked += 1;
+            if checked > MAX_CIPHER_CANDIDATES {
+                break;
+            }
+            if let Ok(idx) = c[6].parse::<usize>() {
+                if string_table_entry(js, &c[5], idx).as_deref() == Some("split") {
+                    return Some(format!("function(v){{return {}(v);}}", &c[1]));
                 }
             }
         }
     }
-    if let Ok(re_decl_tbl) = Regex::new(
-        r#"(?:^|[^A-Za-z0-9_$.])function\s+([A-Za-z_$][A-Za-z0-9_$]*)\(\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*\)\s*\{\s*([a-zA-Z_$][A-Za-z0-9_$]*)\s*=\s*([a-zA-Z_$][A-Za-z0-9_$]*)\[([A-Za-z_$][A-Za-z0-9_$]*)\[(\d+)\]\]\(\s*(?:""|'')\s*\)"#,
-    ) {
-        for c in re_decl_tbl.captures_iter(js) {
-            if &c[2] == &c[3] && &c[2] == &c[4] {
-                if let Ok(idx) = c[6].parse::<usize>() {
-                    if string_table_entry(js, &c[5], idx).as_deref() == Some("split") {
-                        return Some(format!("function(v){{return {}(v);}}", &c[1]));
-                    }
+    let mut checked = 0usize;
+    for c in RE_S_EXPORT_TBL_DECL.captures_iter(js) {
+        if &c[2] == &c[3] && &c[2] == &c[4] {
+            checked += 1;
+            if checked > MAX_CIPHER_CANDIDATES {
+                break;
+            }
+            if let Ok(idx) = c[6].parse::<usize>() {
+                if string_table_entry(js, &c[5], idx).as_deref() == Some("split") {
+                    return Some(format!("function(v){{return {}(v);}}", &c[1]));
                 }
             }
         }
@@ -922,11 +1139,7 @@ fn find_iife_footer(js: &str) -> Option<usize> {
     if let Some(idx) = js.rfind("})(_yt_player)") {
         return Some(idx);
     }
-    let re = Regex::new(
-        r"\}\s*(?:\)\s*(?:\(\s*(?:(?:window|this|globalThis)\.)?_yt_player\b|\.call\s*\(\s*this\s*,\s*(?:(?:window|this|globalThis)\.)?_yt_player\b)|\(\s*(?:(?:window|this|globalThis)\.)?_yt_player\s*\)\s*\))",
-    )
-    .ok()?;
-    re.find_iter(js).last().map(|m| m.start())
+    RE_IIFE_FOOTER.find_iter(js).last().map(|m| m.start())
 }
 
 /// Result of patching a `base.js` bundle to expose cipher transform helpers on `window`.
@@ -986,9 +1199,9 @@ fn eval_snippet(snippet: &str, entry: &str, input: &str) -> Result<String, Ciphe
     Ok(js.to_std_string_escaped())
 }
 
-/// Keeps JS error text short and free of long (potentially signed) tokens.
+/// Keeps JS error text short and free of URLs, cookies, or signed tokens.
 fn sanitize(s: &str) -> String {
-    s.chars().take(120).collect()
+    redact_sensitive_log_str(s, 120)
 }
 
 /// Runs a snippet with a wall-clock timeout on a blocking thread.
@@ -1077,13 +1290,17 @@ impl std::fmt::Debug for PlayerScript {
 impl PlayerScript {
     /// Builds a script state from raw `base.js` text (also used by tests).
     pub fn from_js(player_url: String, js: &str, visitor_data: Option<String>) -> Self {
+        Self::from_owned_js(player_url, js.to_string(), visitor_data)
+    }
+
+    fn from_owned_js(player_url: String, js_body: String, visitor_data: Option<String>) -> Self {
         Self {
             player_url,
-            sts: extract_sts(js),
+            sts: extract_sts(&js_body),
             visitor_data,
-            js_body: js.to_string(),
-            sig_snippet: extract_sig_snippet(js).map_err(|e| e.to_string()),
-            n_snippet: extract_n_snippet(js).map_err(|e| e.to_string()),
+            sig_snippet: extract_sig_snippet(&js_body).map_err(|e| e.to_string()),
+            n_snippet: extract_n_snippet(&js_body).map_err(|e| e.to_string()),
+            js_body,
             fetched_at: Instant::now(),
         }
     }
@@ -1091,6 +1308,21 @@ impl PlayerScript {
     fn is_fresh(&self) -> bool {
         self.fetched_at.elapsed() < PLAYER_TTL
     }
+}
+
+fn append_chunk_bounded(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+) -> Result<(), CipherError> {
+    if buf.len().saturating_add(chunk.len()) > max_bytes {
+        return Err(CipherError::Fetch(format!(
+            "response exceeds {} MiB limit",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// Fetches/caches the YouTube Music player script and solves ciphers against it.
@@ -1102,7 +1334,12 @@ pub struct CipherSolver {
 }
 
 impl CipherSolver {
-    pub fn new(http: reqwest::Client) -> Self {
+    pub fn new(_http: reqwest::Client) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .redirect(cipher_redirect_policy())
+            .build()
+            .expect("failed to build CipherSolver HTTP client");
         Self {
             http,
             cache: Mutex::new(None),
@@ -1147,8 +1384,8 @@ impl CipherSolver {
         Ok(script)
     }
 
-    async fn get_text(&self, url: &str) -> Result<String, CipherError> {
-        let resp = self
+    async fn get_text_with_final_url(&self, url: &str) -> Result<(String, String), CipherError> {
+        let mut resp = self
             .http
             .get(url)
             .header(USER_AGENT, WEB_USER_AGENT)
@@ -1159,9 +1396,36 @@ impl CipherSolver {
         if !resp.status().is_success() {
             return Err(CipherError::Fetch(format!("HTTP {}", resp.status().as_u16())));
         }
-        resp.text()
+        let final_url = resp.url().as_str().to_string();
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_PLAYER_SCRIPT_BYTES as u64)
+        {
+            return Err(CipherError::Fetch(format!(
+                "response exceeds {} MiB limit",
+                MAX_PLAYER_SCRIPT_BYTES / (1024 * 1024)
+            )));
+        }
+        let initial_cap = resp
+            .content_length()
+            .map(|len| (len as usize).min(2 * 1024 * 1024))
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| CipherError::Fetch(e.without_url().to_string()))
+            .map_err(|e| CipherError::Fetch(e.without_url().to_string()))?
+        {
+            append_chunk_bounded(&mut buf, &chunk, MAX_PLAYER_SCRIPT_BYTES)?;
+        }
+        let text = String::from_utf8(buf)
+            .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned());
+        Ok((final_url, text))
+    }
+
+    async fn get_text(&self, url: &str) -> Result<String, CipherError> {
+        let (_, text) = self.get_text_with_final_url(url).await?;
+        Ok(text)
     }
 
     async fn fetch(&self) -> Result<PlayerScript, CipherError> {
@@ -1186,8 +1450,22 @@ impl CipherSolver {
         }
         let player_url =
             player_url.ok_or_else(|| CipherError::Fetch("player url not found".into()))?;
-        let js = self.get_text(&player_url).await?;
-        let script = PlayerScript::from_js(player_url, &js, visitor_data);
+        if !is_allowed_player_js_url(&player_url) {
+            return Err(CipherError::Fetch(
+                "rejected untrusted player_js_url".into(),
+            ));
+        }
+        let (final_url, js) = self.get_text_with_final_url(&player_url).await?;
+        if !is_allowed_player_js_url(&final_url) {
+            return Err(CipherError::Fetch(
+                "rejected untrusted final player_js_url".into(),
+            ));
+        }
+        let script = tokio::task::spawn_blocking(move || {
+            PlayerScript::from_owned_js(final_url, js, visitor_data)
+        })
+        .await
+        .map_err(|e| CipherError::Extract(format!("join: {e}")))?;
         let player_tag = script
             .player_url
             .split("/s/player/")
@@ -1334,12 +1612,22 @@ impl CipherSolver {
 }
 
 /// Outcome of a diagnostic decipher: per-step status strings.
-#[derive(Debug)]
 pub struct DecipherReport {
     pub url: Option<String>,
     pub sig_status: String,
     pub n_status: String,
     sig_error: Option<CipherError>,
+}
+
+impl fmt::Debug for DecipherReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecipherReport")
+            .field("has_url", &self.url.is_some())
+            .field("sig_status", &self.sig_status)
+            .field("n_status", &self.n_status)
+            .field("sig_error", &self.sig_error)
+            .finish()
+    }
 }
 
 impl DecipherReport {
@@ -1372,7 +1660,10 @@ var cfg={signatureTimestamp:20512};
             p.url,
             "https://rr1.googlevideo.com/videoplayback?itag=141&n=abc"
         );
-        let no_sp = parse_signature_cipher("s=x&url=https%3A%2F%2Fa.b%2Fc%3Fd%3D1").unwrap();
+        let no_sp = parse_signature_cipher(
+            "s=x&url=https%3A%2F%2Frr1---sn-test.googlevideo.com%2Fvideoplayback%3Fd%3D1",
+        )
+        .unwrap();
         assert_eq!(no_sp.sp, "sig");
         assert!(parse_signature_cipher("s=x").is_err());
     }
@@ -1701,5 +1992,136 @@ var run=function(obj,$key,arg){var _res;(_res = $fn( $key ^ 117 , $key ^ 78 , ar
 
         let bad_key = js.replace("tbl[f^103]", "tbl[g^103]");
         assert!(patch_player_js_exports_detailed(&bad_key).is_none());
+    }
+
+    #[test]
+    fn validates_player_js_url_strictly() {
+        assert!(is_allowed_player_js_url(
+            "https://www.youtube.com/s/player/abcd1234/player_ias.vflset/en_US/base.js"
+        ));
+        assert!(is_allowed_player_js_url(
+            "https://music.youtube.com/s/player/abcd1234/base.js"
+        ));
+        assert!(is_allowed_player_js_url(
+            "https://www.gstatic.com/s/player/abcd1234/player-plasma-ias-tablet-en_US.vflset/base.js"
+        ));
+
+        for bad in [
+            "http://www.youtube.com/s/player/abcd1234/base.js",
+            "https://evil.example.com/s/player/abcd1234/base.js",
+            "https://www.youtube.com.evil.com/s/player/abcd1234/base.js",
+            "https://sub.www.youtube.com/s/player/abcd1234/base.js",
+            "https://www.youtube.com./s/player/abcd1234/base.js",
+            "https://www.google.com/s/player/abcd1234/base.js",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/s/player/abcd1234/other.js",
+            "https://www.youtube.com/s/player/base.js",
+            "https://www.youtube.com/s/player/abcd1234/../evil/base.js",
+            "https://www.youtube.com/s/player/abcd1234/%2e%2e/evil/base.js",
+            "https://www.youtube.com/s/player/abcd1234\\base.js",
+            "https://www.youtube.com/s/player/abcd1234%5cbase.js",
+            "https://www.youtube.com/s/player/abcd1234/base.js?foo=1",
+            "https://www.youtube.com/s/player/abcd1234/base.js#frag",
+            "https://www.youtube.com:8443/s/player/abcd1234/base.js",
+            "https://user@www.youtube.com/s/player/abcd1234/base.js",
+            concat!("https://", "user", ":", "pass", "@www.youtube.com/s/player/abcd1234/base.js"),
+        ] {
+            assert!(!is_allowed_player_js_url(bad), "expected rejection for {bad}");
+        }
+    }
+
+    #[test]
+    fn validates_cipher_redirect_and_chunk_size_cap() {
+        assert!(is_allowed_cipher_redirect_target(
+            &url::Url::parse("https://www.gstatic.com/s/player/1234/base.js").unwrap()
+        ));
+        assert!(!is_allowed_cipher_redirect_target(
+            &url::Url::parse("http://www.youtube.com/s/player/1234/base.js").unwrap()
+        ));
+        assert!(!is_allowed_cipher_redirect_target(
+            &url::Url::parse("https://evil.example.com/base.js").unwrap()
+        ));
+        assert!(!is_allowed_cipher_redirect_target(
+            &url::Url::parse("https://www.youtube.com:8443/s/player/1234/base.js").unwrap()
+        ));
+        assert!(!is_allowed_cipher_redirect_target(
+            &url::Url::parse("https://user@www.youtube.com/s/player/1234/base.js").unwrap()
+        ));
+
+        let mut buf = Vec::new();
+        assert!(append_chunk_bounded(&mut buf, b"hello", MAX_PLAYER_SCRIPT_BYTES).is_ok());
+        let big = vec![0u8; MAX_PLAYER_SCRIPT_BYTES];
+        let err = append_chunk_bounded(&mut buf, &big, MAX_PLAYER_SCRIPT_BYTES).unwrap_err();
+        assert!(err.to_string().contains("15 MiB"));
+    }
+
+    #[test]
+    fn validates_media_url_and_rejects_untrusted_ciphers() {
+        assert!(is_allowed_media_url(
+            "https://rr1---sn-test.googlevideo.com/videoplayback?itag=141"
+        ));
+        assert!(is_allowed_media_url("https://googlevideo.com/videoplayback"));
+
+        for bad in [
+            "http://rr1.googlevideo.com/videoplayback",
+            "https://googlevideo.com.evil.com/videoplayback",
+            "https://evilgooglevideo.com/videoplayback",
+            "https://rr1.googlevideo.com./videoplayback",
+            concat!("https://", "user", ":", "pass", "@rr1.googlevideo.com/videoplayback"),
+            "https://example.com/audio.webm",
+        ] {
+            assert!(!is_allowed_media_url(bad), "expected rejection for {bad}");
+            let enc: String = url::form_urlencoded::byte_serialize(bad.as_bytes()).collect();
+            assert!(
+                parse_signature_cipher(&format!("s=abc&url={enc}")).is_err(),
+                "expected parse_signature_cipher rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_debug_and_sensitive_error_strings() {
+        let parsed = parse_signature_cipher(
+            "s=SECRET_SIG&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fsig%3DSECRET_Q%26n%3DSECRET_N",
+        )
+        .unwrap();
+        let p_dbg = format!("{parsed:?}");
+        assert!(!p_dbg.contains("SECRET_SIG"));
+        assert!(!p_dbg.contains("SECRET_Q"));
+        assert!(!p_dbg.contains("SECRET_N"));
+        assert!(!p_dbg.contains("videoplayback"));
+        assert!(p_dbg.contains("rr1.googlevideo.com"));
+
+        let report = DecipherReport {
+            url: Some("https://rr1.googlevideo.com/videoplayback?sig=TOPSECRET&n=NSECRET&pot=POTSECRET".to_string()),
+            sig_status: "ok".to_string(),
+            n_status: "ok".to_string(),
+            sig_error: None,
+        };
+        let r_dbg = format!("{report:?}");
+        assert!(!r_dbg.contains("TOPSECRET"));
+        assert!(!r_dbg.contains("NSECRET"));
+        assert!(!r_dbg.contains("POTSECRET"));
+        assert!(!r_dbg.contains("https://"));
+        assert!(r_dbg.contains("has_url: true"));
+
+        let raw = concat!(
+            "Failed https://rr1.googlevideo.com/videoplayback?sig=A&pot=B ",
+            "with n: N_VAL, s = S_VAL, \"visitorData\": \"CgtSecret\", ",
+            "Cookie: SAPISID=cook123; SID=sid123, and SAPISIDHASH 123_abc"
+        );
+        let redacted = redact_sensitive_log_str(raw, 200);
+        assert!(!redacted.contains("https://"));
+        assert!(!redacted.contains("N_VAL"));
+        assert!(!redacted.contains("S_VAL"));
+        assert!(!redacted.contains("CgtSecret"));
+        assert!(!redacted.contains("cook123"));
+        assert!(!redacted.contains("123_abc"));
+        assert!(redacted.contains("[redacted]"));
+
+        assert_eq!(
+            redact_sensitive_log_str("timeout evaluating function", 120),
+            "timeout evaluating function"
+        );
     }
 }

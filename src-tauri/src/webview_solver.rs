@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -10,7 +11,9 @@ use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBui
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use bitchord_core::innertube::cipher::patch_player_js_exports_detailed;
+use bitchord_core::innertube::cipher::{
+    is_allowed_player_js_url, patch_player_js_exports_detailed, redact_sensitive_log_str,
+};
 use bitchord_core::innertube::{
     WebRemixSolveRequest, WebRemixSolveResult, WebRemixSolver, WEB_USER_AGENT,
 };
@@ -37,6 +40,7 @@ const BOTGUARD_GENERATE_IT_URL: &str = "https://www.youtube.com/api/jnn/v1/Gener
 const BOTGUARD_API_KEY: &str = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw";
 const BOTGUARD_REQUEST_KEY: &str = "O43z0dpjhgX20SCx4KAo";
 const INTEGRITY_MARGIN: Duration = Duration::from_secs(600);
+const MAX_SOLVER_REDIRECTS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SolverNavAction {
@@ -46,7 +50,11 @@ enum SolverNavAction {
 }
 
 fn classify_solver_navigation(url: &Url) -> SolverNavAction {
-    if url.scheme() != "https" {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return SolverNavAction::Block;
     }
     let Some(host) = url.host_str() else {
@@ -66,21 +74,46 @@ fn classify_solver_navigation(url: &Url) -> SolverNavAction {
     }
 }
 
-fn parse_result_url(url: &Url) -> Option<(u64, String, String)> {
+fn is_allowed_solver_redirect_target(url: &Url) -> bool {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    url.host_str()
+        .is_some_and(|host| SOLVER_ALLOWED_HOSTS.contains(&host))
+}
+
+fn solver_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_SOLVER_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        if is_allowed_solver_redirect_target(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("disallowed solver redirect target")
+        }
+    })
+}
+
+fn parse_result_url(url: &Url) -> Option<(u64, Cow<'_, str>, Cow<'_, str>)> {
     let mut id: Option<u64> = None;
-    let mut nonce: Option<String> = None;
-    let mut payload: Option<String> = None;
+    let mut nonce: Option<Cow<'_, str>> = None;
+    let mut payload: Option<Cow<'_, str>> = None;
     for (k, v) in url.query_pairs() {
         match k.as_ref() {
             "id" => id = v.parse::<u64>().ok(),
             "nonce" => {
                 if !v.is_empty() {
-                    nonce = Some(v.into_owned());
+                    nonce = Some(v);
                 }
             }
             "payload" => {
                 if !v.is_empty() {
-                    payload = Some(v.into_owned());
+                    payload = Some(v);
                 }
             }
             _ => {}
@@ -89,33 +122,54 @@ fn parse_result_url(url: &Url) -> Option<(u64, String, String)> {
     Some((id?, nonce?, payload?))
 }
 
-fn is_allowed_player_js_url(raw: &str) -> bool {
-    let Ok(url) = Url::parse(raw) else {
-        return false;
+fn handle_solver_result_navigation(state: &Mutex<InnerState>, url: &Url) {
+    if url.as_str().len() > MAX_RESULT_URL_LEN {
+        tracing::warn!("Dropped oversized WebView2 solver result payload");
+        return;
+    }
+    let Some((id, nonce, payload_b64)) = parse_result_url(url) else {
+        return;
     };
-    classify_solver_navigation(&url) == SolverNavAction::Allow
+
+    // Validate (id, nonce) BEFORE removing the pending entry and BEFORE decoding Base64/JSON.
+    let call = {
+        let mut st = state.lock().expect("solver state lock poisoned");
+        let Some(existing) = st.pending.get(&id) else {
+            return;
+        };
+        if existing.nonce != nonce.as_ref() {
+            tracing::warn!(id, "Dropped WebView2 solver payload with mismatched nonce");
+            return;
+        }
+        st.pending.remove(&id)
+    };
+
+    let Some(call) = call else {
+        return;
+    };
+
+    let decoded = base64_decode_lenient(payload_b64.as_ref()).and_then(|bytes| {
+        serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("payload json: {e}"))
+    });
+    let res = match decoded {
+        Ok(val) => {
+            if val.get("ok").and_then(Value::as_bool) == Some(true) {
+                Ok(val.get("value").cloned().unwrap_or(Value::Null))
+            } else {
+                let raw_err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("solver JS error");
+                Err(sanitize_log_str(raw_err, 120))
+            }
+        }
+        Err(e) => Err(e),
+    };
+    let _ = call.tx.send(res);
 }
 
 fn sanitize_log_str(raw: &str, max_chars: usize) -> String {
-    let cleaned: String = raw
-        .split_whitespace()
-        .map(|tok| {
-            let lower = tok.to_ascii_lowercase();
-            if lower.contains("http://")
-                || lower.contains("https://")
-                || lower.contains("sig=")
-                || lower.contains("pot=")
-                || lower.contains("sapisid")
-                || lower.contains("key=")
-            {
-                "[redacted]"
-            } else {
-                tok
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    cleaned.chars().take(max_chars).collect()
+    redact_sensitive_log_str(raw, max_chars)
 }
 
 fn sanitize_log_error(err: &CoreError) -> String {
@@ -270,6 +324,16 @@ const PO_TOKEN_AND_BRIDGE_JS: &str = r#"(function () {
   window.__bc_s = null;
   window.__bc_patch_err = null;
 
+  window.__bc_redact = function (e, tok) {
+    var m = String(e && e.message ? e.message : e);
+    if (tok) { m = m.split(tok).join("[redacted]"); }
+    return m
+      .replace(/\b(?:https?|wss?):\/\/[^\s"'<>]+/gi, "[redacted]")
+      .replace(/\bSAPISIDHASH\s+\S+/gi, "[redacted]")
+      .replace(/["']?\b(?:sig|signature|pot|po_?token|key|n|s|sp|cookies?|sapisid|apisid|hsid|ssid|sid|__secure-[13]p(?:apisid|sid[a-z0-9_-]*)|authorization|sapisidhash|visitordata|visitor_data)\b["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;'"&}\]]+)/gi, "[redacted]")
+      .slice(0, 120);
+  };
+
   window.__bc_send = function (id, nonce, obj) {
     try {
       var bytes = new TextEncoder().encode(JSON.stringify(obj));
@@ -333,7 +397,7 @@ const PO_TOKEN_AND_BRIDGE_JS: &str = r#"(function () {
           [args.contentBinding, args.signedTimestamp, args.webPoSignalOutput, args.skipPrivacyBuffer]
         );
       } catch (e) {
-        reject(new Error("[BotGuardClient]: Snapshot failed: " + (e && e.message ? e.message : e)));
+        reject(new Error("[BotGuardClient]: Snapshot failed: " + window.__bc_redact(e)));
       }
     });
   }
@@ -412,6 +476,59 @@ struct InnerState {
     cached_po_token: Option<(String, String, Instant)>,
 }
 
+fn commit_loaded_player_js(
+    state: &Mutex<InnerState>,
+    generation: &AtomicU64,
+    expected_gen: u64,
+    player_js_url: String,
+) -> CoreResult<()> {
+    let mut st = state.lock().expect("solver state lock poisoned");
+    if generation.load(Ordering::SeqCst) != expected_gen {
+        return Err(CoreError::InnerTube(
+            "WebView2 solver aborted due to shutdown".to_string(),
+        ));
+    }
+    st.loaded_player_js_url = Some(player_js_url);
+    Ok(())
+}
+
+fn commit_minter_expiry(
+    state: &Mutex<InnerState>,
+    generation: &AtomicU64,
+    expected_gen: u64,
+    expires_at: Instant,
+) -> CoreResult<()> {
+    let mut st = state.lock().expect("solver state lock poisoned");
+    if generation.load(Ordering::SeqCst) != expected_gen {
+        return Err(CoreError::InnerTube(
+            "WebView2 solver aborted due to shutdown".to_string(),
+        ));
+    }
+    st.minter_expires_at = Some(expires_at);
+    Ok(())
+}
+
+fn commit_po_token(
+    state: &Mutex<InnerState>,
+    generation: &AtomicU64,
+    expected_gen: u64,
+    session_id: String,
+    token: String,
+    fallback_ttl: Duration,
+) -> CoreResult<()> {
+    let mut st = state.lock().expect("solver state lock poisoned");
+    if generation.load(Ordering::SeqCst) != expected_gen {
+        return Err(CoreError::InnerTube(
+            "WebView2 solver aborted due to shutdown".to_string(),
+        ));
+    }
+    let expires_at = st
+        .minter_expires_at
+        .unwrap_or_else(|| Instant::now() + fallback_ttl);
+    st.cached_po_token = Some((session_id, token, expires_at));
+    Ok(())
+}
+
 /// Lazy, auto-closing hidden WebView2 solver for `WEB_REMIX` Premium playback.
 ///
 /// Zero WebView2 instances are created until an authenticated Premium account actually resolves a
@@ -420,7 +537,7 @@ struct InnerState {
 pub struct WebView2RemixSolver {
     app: AppHandle,
     http: reqwest::Client,
-    solve_lock: tokio::sync::Mutex<()>,
+    solve_lock: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<InnerState>>,
     next_req_id: AtomicU64,
     generation: Arc<AtomicU64>,
@@ -430,20 +547,20 @@ impl WebView2RemixSolver {
     pub fn new(app: AppHandle) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(solver_redirect_policy())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build WebView2RemixSolver HTTP client");
         Self {
             app,
             http,
-            solve_lock: tokio::sync::Mutex::new(()),
+            solve_lock: Arc::new(tokio::sync::Mutex::new(())),
             state: Arc::new(Mutex::new(InnerState::default())),
             next_req_id: AtomicU64::new(1),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    fn destroy_window(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+    fn reset_window_state_without_gen_bump(&self) {
         let mut st = self.state.lock().expect("solver state lock poisoned");
         st.harness_loaded = false;
         st.loaded_player_js_url = None;
@@ -459,12 +576,21 @@ impl WebView2RemixSolver {
         }
     }
 
+    fn destroy_window(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.reset_window_state_without_gen_bump();
+    }
+
     fn schedule_idle_close(&self, gen: u64) {
         let app = self.app.clone();
+        let solve_lock = Arc::clone(&self.solve_lock);
         let state = Arc::clone(&self.state);
         let generation = Arc::clone(&self.generation);
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(IDLE_CLOSE_TIMEOUT).await;
+            let Ok(_solve_guard) = solve_lock.try_lock() else {
+                return;
+            };
             if generation.load(Ordering::SeqCst) != gen {
                 return;
             }
@@ -486,7 +612,12 @@ impl WebView2RemixSolver {
         });
     }
 
-    async fn ensure_window_and_harness(&self) -> CoreResult<WebviewWindow> {
+    async fn ensure_window_and_harness(&self, expected_gen: u64) -> CoreResult<WebviewWindow> {
+        if self.generation.load(Ordering::SeqCst) != expected_gen {
+            return Err(CoreError::InnerTube(
+                "WebView2 solver aborted due to shutdown".to_string(),
+            ));
+        }
         {
             let st = self.state.lock().expect("solver state lock poisoned");
             if st.harness_loaded {
@@ -496,7 +627,12 @@ impl WebView2RemixSolver {
             }
         }
 
-        self.destroy_window();
+        self.reset_window_state_without_gen_bump();
+        if self.generation.load(Ordering::SeqCst) != expected_gen {
+            return Err(CoreError::InnerTube(
+                "WebView2 solver aborted due to shutdown".to_string(),
+            ));
+        }
 
         let bootstrap_url = Url::parse(SOLVER_BOOTSTRAP_URL).map_err(|e| {
             CoreError::InnerTube(format!("invalid solver bootstrap url: {e}"))
@@ -518,6 +654,7 @@ impl WebView2RemixSolver {
         )
         .title("BitChord Playback Helper")
         .visible(false)
+        .closable(false)
         .skip_taskbar(true)
         .decorations(false)
         .resizable(false)
@@ -526,43 +663,11 @@ impl WebView2RemixSolver {
         .inner_size(1.0, 1.0)
         .position(-32000.0, -32000.0)
         .user_agent(WEB_USER_AGENT)
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .on_navigation(move |url| {
             match classify_solver_navigation(url) {
                 SolverNavAction::ResultPayload => {
-                    if url.as_str().len() <= MAX_RESULT_URL_LEN {
-                        if let Some((id, nonce, payload_b64)) = parse_result_url(url) {
-                            let decoded = base64_decode_lenient(&payload_b64)
-                                .and_then(|bytes| {
-                                    serde_json::from_slice::<Value>(&bytes)
-                                        .map_err(|e| format!("payload json: {e}"))
-                                });
-                            let mut st = state_for_nav.lock().expect("solver state lock poisoned");
-                            if let Some(call) = st.pending.remove(&id) {
-                                if call.nonce == nonce {
-                                    let res = match decoded {
-                                        Ok(val) => {
-                                            if val.get("ok").and_then(Value::as_bool) == Some(true)
-                                            {
-                                                Ok(val.get("value").cloned().unwrap_or(Value::Null))
-                                            } else {
-                                                Err(val
-                                                    .get("error")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or("solver JS error")
-                                                    .to_string())
-                                            }
-                                        }
-                                        Err(e) => Err(e),
-                                    };
-                                    let _ = call.tx.send(res);
-                                } else {
-                                    tracing::warn!(id, "Dropped WebView2 solver payload with mismatched nonce");
-                                }
-                            }
-                        }
-                    } else {
-                        tracing::warn!("Dropped oversized WebView2 solver result payload");
-                    }
+                    handle_solver_result_navigation(&state_for_nav, url);
                     false
                 }
                 SolverNavAction::Allow => true,
@@ -603,6 +708,13 @@ impl WebView2RemixSolver {
             }
         }
 
+        if self.generation.load(Ordering::SeqCst) != expected_gen {
+            let _ = win.destroy();
+            return Err(CoreError::InnerTube(
+                "WebView2 solver aborted due to shutdown".to_string(),
+            ));
+        }
+
         if let Err(e) = win.eval(PO_TOKEN_AND_BRIDGE_JS) {
             self.destroy_window();
             return Err(CoreError::InnerTube(format!(
@@ -612,6 +724,13 @@ impl WebView2RemixSolver {
 
         {
             let mut st = self.state.lock().expect("solver state lock poisoned");
+            if self.generation.load(Ordering::SeqCst) != expected_gen {
+                drop(st);
+                let _ = win.destroy();
+                return Err(CoreError::InnerTube(
+                    "WebView2 solver aborted due to shutdown".to_string(),
+                ));
+            }
             st.harness_loaded = true;
         }
         Ok(win)
@@ -644,7 +763,8 @@ impl WebView2RemixSolver {
         match tokio::time::timeout(EVAL_TIMEOUT, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(msg))) => Err(CoreError::InnerTube(format!(
-                "WebView2 solver script error: {msg}"
+                "WebView2 solver script error: {}",
+                sanitize_log_str(&msg, 120)
             ))),
             Ok(Err(_)) => {
                 self.destroy_window();
@@ -691,7 +811,17 @@ impl WebView2RemixSolver {
             .map_err(|e| CoreError::InnerTube(format!("BotGuard body failed: {}", e.without_url())))
     }
 
-    async fn ensure_po_token(&self, win: &WebviewWindow, session_id: &str) -> CoreResult<String> {
+    async fn ensure_po_token(
+        &self,
+        win: &WebviewWindow,
+        session_id: &str,
+        expected_gen: u64,
+    ) -> CoreResult<String> {
+        if self.generation.load(Ordering::SeqCst) != expected_gen {
+            return Err(CoreError::InnerTube(
+                "WebView2 solver aborted due to shutdown".to_string(),
+            ));
+        }
         {
             let st = self.state.lock().expect("solver state lock poisoned");
             if let Some((cached_sid, token, expires_at)) = &st.cached_po_token {
@@ -728,10 +858,10 @@ impl WebView2RemixSolver {
                                 window.__bc_runBotGuard(data).then(function(r){{
                                     window.__bc_send(id,nonce,{{ok:true,value:r}});
                                 }},function(e){{
-                                    window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                                    window.__bc_send(id,nonce,{{ok:false,error:window.__bc_redact(e)}});
                                 }});
                             }}catch(e){{
-                                window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                                window.__bc_send(id,nonce,{{ok:false,error:window.__bc_redact(e)}});
                             }}
                         }})();"#,
                         nonce_q = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into())
@@ -765,10 +895,10 @@ impl WebView2RemixSolver {
                             window.__bc_createPoTokenMinter({integrity_json}).then(function(){{
                                 window.__bc_send(id,nonce,{{ok:true,value:true}});
                             }},function(e){{
-                                window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                                window.__bc_send(id,nonce,{{ok:false,error:window.__bc_redact(e)}});
                             }});
                         }}catch(e){{
-                            window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                            window.__bc_send(id,nonce,{{ok:false,error:window.__bc_redact(e)}});
                         }}
                     }})();"#,
                     nonce_q = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into())
@@ -780,8 +910,7 @@ impl WebView2RemixSolver {
                 .saturating_sub(INTEGRITY_MARGIN)
                 .max(Duration::from_secs(60));
             let expires_at = Instant::now() + margin;
-            let mut st = self.state.lock().expect("solver state lock poisoned");
-            st.minter_expires_at = Some(expires_at);
+            commit_minter_expiry(&self.state, &self.generation, expected_gen, expires_at)?;
         }
 
         let ident_bytes = serde_json::to_string(session_id.as_bytes())
@@ -795,10 +924,10 @@ impl WebView2RemixSolver {
                             window.__bc_obtainPoToken({ident_bytes}).then(function(tok){{
                                 window.__bc_send(id,nonce,{{ok:true,value:tok}});
                             }},function(e){{
-                                window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                                window.__bc_send(id,nonce,{{ok:false,error:window.__bc_redact(e)}});
                             }});
                         }}catch(e){{
-                            window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                            window.__bc_send(id,nonce,{{ok:false,error:window.__bc_redact(e)}});
                         }}
                     }})();"#,
                     nonce_q = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into())
@@ -812,11 +941,14 @@ impl WebView2RemixSolver {
             .ok_or_else(|| CoreError::InnerTube("empty poToken returned from WebView2".to_string()))?
             .to_string();
 
-        let mut st = self.state.lock().expect("solver state lock poisoned");
-        let expires_at = st
-            .minter_expires_at
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(600));
-        st.cached_po_token = Some((session_id.to_string(), token.clone(), expires_at));
+        commit_po_token(
+            &self.state,
+            &self.generation,
+            expected_gen,
+            session_id.to_string(),
+            token.clone(),
+            Duration::from_secs(600),
+        )?;
         Ok(token)
     }
 
@@ -824,9 +956,15 @@ impl WebView2RemixSolver {
         &self,
         win: &WebviewWindow,
         req: &WebRemixSolveRequest,
+        expected_gen: u64,
     ) -> CoreResult<(HashMap<String, String>, HashMap<String, String>)> {
         if req.raw_n_params.is_empty() && req.raw_s_params.is_empty() {
             return Ok((HashMap::new(), HashMap::new()));
+        }
+        if self.generation.load(Ordering::SeqCst) != expected_gen {
+            return Err(CoreError::InnerTube(
+                "WebView2 solver aborted due to shutdown".to_string(),
+            ));
         }
 
         let already_loaded = {
@@ -853,14 +991,18 @@ impl WebView2RemixSolver {
             let wrapped_script = format!(
                 r#"window._yt_player=window._yt_player||{{}};window.ytcfg=window.ytcfg||{{d:function(){{return {{}};}},get:function(){{return undefined;}},set:function(){{}}}};window.__bc_n=null;window.__bc_s=null;window.__bc_patch_err=null;try{{
 {code}
-}}catch(e){{var m=String(e&&e.message?e.message:e);m=m.replace(/https?:\/\/\S+/gi,"[redacted]").replace(/\b(?:sig|pot|key|n|sapisid)=\S+/gi,"[redacted]");window.__bc_patch_err=m.slice(0,120);}}"#,
+}}catch(e){{window.__bc_patch_err=window.__bc_redact(e);}}"#,
                 code = patched.code
             );
             win.eval(&wrapped_script).map_err(|e| {
                 CoreError::InnerTube(format!("failed to evaluate patched player script: {e}"))
             })?;
-            let mut st = self.state.lock().expect("solver state lock poisoned");
-            st.loaded_player_js_url = Some(req.player_js_url.clone());
+            commit_loaded_player_js(
+                &self.state,
+                &self.generation,
+                expected_gen,
+                req.player_js_url.clone(),
+            )?;
         }
 
         let n_json = serde_json::to_string(&req.raw_n_params)
@@ -873,11 +1015,6 @@ impl WebView2RemixSolver {
                 format!(
                     r#"(function(){{
                         var id={id},nonce={nonce_q},ns={n_json},ss={s_json};
-                        function redact(e,tok){{
-                            var m=String(e&&e.message?e.message:e);
-                            if(tok){{m=m.split(tok).join("[redacted]");}}
-                            return m.replace(/https?:\/\/\S+/gi,"[redacted]").replace(/\b(?:sig|pot|key|n|sapisid)=\S+/gi,"[redacted]").slice(0,120);
-                        }}
                         try{{
                             var outN={{}},outS={{}},nErr=null;
                             var hasN=typeof window.__bc_n==="function",hasS=typeof window.__bc_s==="function";
@@ -887,7 +1024,7 @@ impl WebView2RemixSolver {
                                         var r=window.__bc_n(ns[i]);
                                         if(typeof r==="string"&&r.length>0&&r!==ns[i]&&r.indexOf("enhanced_except_")!==0){{outN[ns[i]]=r;}}
                                     }}catch(ne){{
-                                        if(nErr===null){{nErr=redact(ne,ns[i]);}}
+                                        if(nErr===null){{nErr=window.__bc_redact(ne,ns[i]);}}
                                     }}
                                 }}
                             }}
@@ -899,7 +1036,7 @@ impl WebView2RemixSolver {
                             }}
                             window.__bc_send(id,nonce,{{ok:true,value:{{n:outN,s:outS,hasN:hasN,hasS:hasS,patchErr:window.__bc_patch_err||null,nErr:nErr}}}});
                         }}catch(e){{
-                            window.__bc_send(id,nonce,{{ok:false,error:redact(e,"")}});
+                            window.__bc_send(id,nonce,{{ok:false,error:window.__bc_redact(e)}});
                         }}
                     }})();"#,
                     nonce_q = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into())
@@ -982,7 +1119,7 @@ impl WebRemixSolver for WebView2RemixSolver {
     ) -> Pin<Box<dyn Future<Output = CoreResult<WebRemixSolveResult>> + Send + 'a>> {
         Box::pin(async move {
             let _guard = self.solve_lock.lock().await;
-            self.generation.fetch_add(1, Ordering::SeqCst);
+            let expected_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
             let session_id = req
                 .visitor_data
@@ -1017,11 +1154,11 @@ impl WebRemixSolver for WebView2RemixSolver {
                 }
             }
 
-            let win = self.ensure_window_and_harness().await?;
+            let win = self.ensure_window_and_harness(expected_gen).await?;
 
             let n_requested_count = req.raw_n_params.len();
             let s_requested_count = req.raw_s_params.len();
-            let (solved_n, solved_s) = match self.solve_ciphers(&win, &req).await {
+            let (solved_n, solved_s) = match self.solve_ciphers(&win, &req, expected_gen).await {
                 Ok(pair) => {
                     tracing::debug!(
                         video_id = %req.video_id,
@@ -1048,7 +1185,7 @@ impl WebRemixSolver for WebView2RemixSolver {
                 }
             };
 
-            let po_token = match self.ensure_po_token(&win, &session_id).await {
+            let po_token = match self.ensure_po_token(&win, &session_id, expected_gen).await {
                 Ok(tok) => {
                     tracing::debug!(
                         video_id = %req.video_id,
@@ -1069,8 +1206,13 @@ impl WebRemixSolver for WebView2RemixSolver {
                 }
             };
 
-            let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-            self.schedule_idle_close(gen);
+            if self.generation.load(Ordering::SeqCst) != expected_gen {
+                return Err(CoreError::InnerTube(
+                    "WebView2 solver aborted due to shutdown".to_string(),
+                ));
+            }
+            let idle_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.schedule_idle_close(idle_gen);
 
             let missing_n = !req.raw_n_params.is_empty() && solved_n.is_empty();
             let missing_s = !req.raw_s_params.is_empty() && solved_s.is_empty();
@@ -1161,6 +1303,48 @@ mod tests {
             classify_solver_navigation(&Url::parse("javascript:alert(1)").unwrap()),
             SolverNavAction::Block
         );
+        assert_eq!(
+            classify_solver_navigation(&Url::parse("https://www.youtube.com:8443/").unwrap()),
+            SolverNavAction::Block
+        );
+        assert_eq!(
+            classify_solver_navigation(&Url::parse("https://user@www.youtube.com/").unwrap()),
+            SolverNavAction::Block
+        );
+        assert_eq!(
+            classify_solver_navigation(&Url::parse("https://user:pass@music.youtube.com/").unwrap()),
+            SolverNavAction::Block
+        );
+        assert_eq!(
+            classify_solver_navigation(
+                &Url::parse("https://user@bitchord-solver.invalid/result?id=1&nonce=a&payload=b")
+                    .unwrap()
+            ),
+            SolverNavAction::Block
+        );
+        assert_eq!(
+            classify_solver_navigation(
+                &Url::parse("https://bitchord-solver.invalid:8443/result?id=1&nonce=a&payload=b")
+                    .unwrap()
+            ),
+            SolverNavAction::Block
+        );
+
+        assert!(is_allowed_solver_redirect_target(
+            &Url::parse("https://www.youtube.com/api/jnn/v1/Create").unwrap()
+        ));
+        assert!(!is_allowed_solver_redirect_target(
+            &Url::parse("http://www.youtube.com/").unwrap()
+        ));
+        assert!(!is_allowed_solver_redirect_target(
+            &Url::parse("https://www.youtube.com:8443/").unwrap()
+        ));
+        assert!(!is_allowed_solver_redirect_target(
+            &Url::parse("https://user@www.youtube.com/").unwrap()
+        ));
+        assert!(!is_allowed_solver_redirect_target(
+            &Url::parse("https://evil.example.com/").unwrap()
+        ));
     }
 
     #[test]
@@ -1251,5 +1435,99 @@ mod tests {
 
         let long = CoreError::InnerTube("x".repeat(350));
         assert!(sanitize_log_error(&long).chars().count() <= 200);
+
+        let spaced = concat!(
+            "Failed with n: N_SECRET, s = S_SECRET, \"visitorData\": \"CgtSecret\", ",
+            "Cookie: SID=abc; SAPISID=cookSecret, SAPISIDHASH 123_hash"
+        );
+        let red_spaced = sanitize_log_str(spaced, 200);
+        assert!(!red_spaced.contains("N_SECRET"));
+        assert!(!red_spaced.contains("S_SECRET"));
+        assert!(!red_spaced.contains("CgtSecret"));
+        assert!(!red_spaced.contains("cookSecret"));
+        assert!(!red_spaced.contains("123_hash"));
+        assert!(red_spaced.contains("[redacted]"));
+    }
+
+    #[test]
+    fn nonce_mismatch_leaves_pending_entry_intact_until_real_nonce_arrives() {
+        let state = Mutex::new(InnerState::default());
+        let (tx, mut rx) = oneshot::channel::<Result<Value, String>>();
+        {
+            let mut st = state.lock().unwrap();
+            st.pending.insert(
+                7,
+                PendingCall {
+                    nonce: "real_nonce".to_string(),
+                    tx,
+                },
+            );
+        }
+
+        // Unknown id: no-op, pending entry untouched.
+        let unknown_id = Url::parse(
+            "https://bitchord-solver.invalid/result?id=999&nonce=real_nonce&payload=e30",
+        )
+        .unwrap();
+        handle_solver_result_navigation(&state, &unknown_id);
+        assert!(state.lock().unwrap().pending.contains_key(&7));
+
+        // Mismatched nonce with invalid base64: entry MUST remain intact and receiver still open.
+        let bad_nonce = Url::parse(
+            "https://bitchord-solver.invalid/result?id=7&nonce=wrong_nonce&payload=%%%bad%%%",
+        )
+        .unwrap();
+        handle_solver_result_navigation(&state, &bad_nonce);
+        assert!(state.lock().unwrap().pending.contains_key(&7));
+        assert!(rx.try_recv().is_err());
+
+        // Matching (id, nonce): consumes pending entry and delivers decoded JSON value.
+        let payload = base64url_encode(br#"{"ok":true,"value":"done"}"#);
+        let good = Url::parse(&format!(
+            "https://bitchord-solver.invalid/result?id=7&nonce=real_nonce&payload={payload}"
+        ))
+        .unwrap();
+        handle_solver_result_navigation(&state, &good);
+        assert!(!state.lock().unwrap().pending.contains_key(&7));
+        assert_eq!(rx.try_recv().unwrap().unwrap(), Value::String("done".to_string()));
+    }
+
+    #[test]
+    fn stale_generation_aborts_state_commits_after_shutdown() {
+        let state = Mutex::new(InnerState::default());
+        let generation = AtomicU64::new(1);
+        let expected_gen = 1;
+
+        // Simulate concurrent shutdown() bumping generation.
+        generation.fetch_add(1, Ordering::SeqCst);
+
+        assert!(commit_loaded_player_js(
+            &state,
+            &generation,
+            expected_gen,
+            "https://www.youtube.com/s/player/abcd1234/base.js".to_string(),
+        )
+        .is_err());
+        assert!(commit_minter_expiry(
+            &state,
+            &generation,
+            expected_gen,
+            Instant::now() + Duration::from_secs(600),
+        )
+        .is_err());
+        assert!(commit_po_token(
+            &state,
+            &generation,
+            expected_gen,
+            "sess1".to_string(),
+            "po_tok".to_string(),
+            Duration::from_secs(600),
+        )
+        .is_err());
+
+        let st = state.lock().unwrap();
+        assert!(st.loaded_player_js_url.is_none());
+        assert!(st.minter_expires_at.is_none());
+        assert!(st.cached_po_token.is_none());
     }
 }
