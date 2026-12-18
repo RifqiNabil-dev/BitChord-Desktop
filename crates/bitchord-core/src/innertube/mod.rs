@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod cipher;
 pub mod parser;
 pub mod stream;
 
@@ -28,8 +29,10 @@ pub use parser::{
     SearchSuggestionQuery, SearchSuggestions, WatchQueue,
 };
 pub use stream::{
-    compute_probe_range, select_best_audio_format, PlayerClientKind, ResolvedInnerTubeStream,
-    StreamResolver, AUTH_BOUNDARY_BYTES, EXCLUDE_TTL, PROBE_BYTES, UNPLAYABLE_TTL, URL_TTL,
+    compute_probe_range, has_any_audio_format, has_premium_audio_format, select_best_audio_format,
+    PlayerClientKind, PremiumTierStatus, ResolvedInnerTubeStream, StreamResolver,
+    WebRemixSolveRequest, WebRemixSolveResult, WebRemixSolver, AUTH_BOUNDARY_BYTES, EXCLUDE_TTL,
+    PROBE_BYTES, UNPLAYABLE_TTL, URL_TTL,
 };
 
 /// YouTube Music InnerTube base URL.
@@ -205,6 +208,10 @@ impl InnerTubeClient {
     pub fn set_auth(&self, auth: Option<InnerTubeAuth>) {
         *self.auth.write().expect("auth lock poisoned") = auth;
         self.stream_resolver.on_session_changed();
+    }
+
+    pub fn set_web_remix_solver(&self, solver: Option<Arc<dyn WebRemixSolver>>) {
+        self.stream_resolver.set_web_remix_solver(solver);
     }
 
     pub fn has_auth(&self) -> bool {

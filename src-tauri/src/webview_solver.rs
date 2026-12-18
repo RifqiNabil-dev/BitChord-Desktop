@@ -1,0 +1,1081 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use bitchord_core::innertube::cipher::patch_player_js_exports;
+use bitchord_core::innertube::{
+    WebRemixSolveRequest, WebRemixSolveResult, WebRemixSolver, WEB_USER_AGENT,
+};
+use bitchord_core::{CoreError, CoreResult};
+
+const SOLVER_WINDOW_LABEL: &str = "ytm-web-remix-solver";
+const SOLVER_BOOTSTRAP_URL: &str = "https://www.youtube.com/robots.txt";
+const SOLVER_RESULT_HOST: &str = "bitchord-solver.invalid";
+const SOLVER_ALLOWED_HOSTS: &[&str] = &[
+    "www.youtube.com",
+    "music.youtube.com",
+    "youtube.com",
+    "www.gstatic.com",
+    "www.google.com",
+    "jnn-pa.googleapis.com",
+];
+const MAX_RESULT_URL_LEN: usize = 256 * 1024;
+const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+const EVAL_TIMEOUT: Duration = Duration::from_secs(12);
+const IDLE_CLOSE_TIMEOUT: Duration = Duration::from_secs(90);
+
+const BOTGUARD_CREATE_URL: &str = "https://www.youtube.com/api/jnn/v1/Create";
+const BOTGUARD_GENERATE_IT_URL: &str = "https://www.youtube.com/api/jnn/v1/GenerateIT";
+const BOTGUARD_API_KEY: &str = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw";
+const BOTGUARD_REQUEST_KEY: &str = "O43z0dpjhgX20SCx4KAo";
+const INTEGRITY_MARGIN: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SolverNavAction {
+    ResultPayload,
+    Allow,
+    Block,
+}
+
+fn classify_solver_navigation(url: &Url) -> SolverNavAction {
+    if url.scheme() != "https" {
+        return SolverNavAction::Block;
+    }
+    let Some(host) = url.host_str() else {
+        return SolverNavAction::Block;
+    };
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized == SOLVER_RESULT_HOST {
+        return SolverNavAction::ResultPayload;
+    }
+    if SOLVER_ALLOWED_HOSTS
+        .iter()
+        .any(|allowed| normalized == *allowed)
+    {
+        SolverNavAction::Allow
+    } else {
+        SolverNavAction::Block
+    }
+}
+
+fn parse_result_url(url: &Url) -> Option<(u64, String, String)> {
+    let mut id: Option<u64> = None;
+    let mut nonce: Option<String> = None;
+    let mut payload: Option<String> = None;
+    for (k, v) in url.query_pairs() {
+        match k.as_ref() {
+            "id" => id = v.parse::<u64>().ok(),
+            "nonce" => {
+                if !v.is_empty() {
+                    nonce = Some(v.into_owned());
+                }
+            }
+            "payload" => {
+                if !v.is_empty() {
+                    payload = Some(v.into_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((id?, nonce?, payload?))
+}
+
+fn is_allowed_player_js_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    classify_solver_navigation(&url) == SolverNavAction::Allow
+}
+
+fn base64_decode_lenient(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' || b == b'.' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("invalid base64 character".to_string()),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+fn base64url_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        }
+        if i + 2 < bytes.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        }
+        i += 3;
+    }
+    out
+}
+
+fn descramble_challenge(scrambled: &str) -> Result<String, String> {
+    let bytes = base64_decode_lenient(scrambled)?;
+    let unshifted: Vec<u8> = bytes.into_iter().map(|b| b.wrapping_add(97)).collect();
+    String::from_utf8(unshifted).map_err(|_| "invalid utf-8 in challenge".to_string())
+}
+
+fn first_string_in_array(val: Option<&Value>) -> Value {
+    val.and_then(Value::as_array)
+        .and_then(|arr| arr.iter().find_map(Value::as_str))
+        .map(|s| Value::String(s.to_string()))
+        .unwrap_or(Value::Null)
+}
+
+fn parse_challenge_data(raw: &str) -> Result<Value, String> {
+    let scrambled: Value =
+        serde_json::from_str(raw).map_err(|e| format!("challenge json: {e}"))?;
+    let arr = scrambled
+        .as_array()
+        .ok_or_else(|| "challenge root is not array".to_string())?;
+
+    let decoded_storage: Value;
+    let challenge_arr = if let Some(s) = arr.get(1).and_then(Value::as_str) {
+        let descrambled = descramble_challenge(s)?;
+        decoded_storage = serde_json::from_str(&descrambled)
+            .map_err(|e| format!("descrambled challenge json: {e}"))?;
+        decoded_storage
+            .as_array()
+            .ok_or_else(|| "descrambled challenge is not array".to_string())?
+    } else {
+        arr.first()
+            .and_then(Value::as_array)
+            .ok_or_else(|| "unscrambled challenge is not array".to_string())?
+    };
+
+    let message_id = challenge_arr
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing challenge messageId".to_string())?;
+    let interpreter_hash = challenge_arr
+        .get(3)
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing challenge interpreterHash".to_string())?;
+    let program = challenge_arr
+        .get(4)
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing challenge program".to_string())?;
+    let global_name = challenge_arr
+        .get(5)
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing challenge globalName".to_string())?;
+    let client_experiments_state_blob = challenge_arr
+        .get(7)
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    Ok(json!({
+        "messageId": message_id,
+        "interpreterJavascript": {
+            "privateDoNotAccessOrElseSafeScriptWrappedValue": first_string_in_array(challenge_arr.get(1)),
+            "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue": first_string_in_array(challenge_arr.get(2)),
+        },
+        "interpreterHash": interpreter_hash,
+        "program": program,
+        "globalName": global_name,
+        "clientExperimentsStateBlob": client_experiments_state_blob,
+    }))
+}
+
+fn parse_integrity_token_data(raw: &str) -> Result<(Vec<u8>, u64), String> {
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| format!("integrity token json: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "integrity token root is not array".to_string())?;
+    let b64 = arr
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing integrity token bytes".to_string())?;
+    let ttl_secs = arr
+        .get(1)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing integrity token ttl".to_string())?;
+    let bytes = base64_decode_lenient(b64)?;
+    Ok((bytes, ttl_secs))
+}
+
+const PO_TOKEN_AND_BRIDGE_JS: &str = r#"(function () {
+  if (window.__bc_harness_ready) { return; }
+
+  window.__bc_webPoSignalOutput = null;
+  window.__bc_poTokenMinter = null;
+  window.__bc_n = null;
+  window.__bc_s = null;
+
+  window.__bc_send = function (id, nonce, obj) {
+    try {
+      var bytes = new TextEncoder().encode(JSON.stringify(obj));
+      var bin = "";
+      for (var i = 0; i < bytes.length; i++) {
+        bin += String.fromCharCode(bytes[i]);
+      }
+      var b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      window.location.href = "https://bitchord-solver.invalid/result?id=" + id + "&nonce=" + encodeURIComponent(nonce) + "&payload=" + b64;
+    } catch (_) {}
+  };
+
+  function loadBotGuard(challengeData) {
+    var bgVm = window[challengeData.globalName];
+    var bgProgram = challengeData.program;
+    var bgVmFunctions = null;
+
+    if (!bgVm) throw new Error("[BotGuardClient]: VM not found in the global object");
+    if (!bgVm.a) throw new Error("[BotGuardClient]: Could not load program");
+
+    var vmFunctionsCallback = function (
+      asyncSnapshotFunction,
+      shutdownFunction,
+      passEventFunction,
+      checkCameraFunction
+    ) {
+      bgVmFunctions = {
+        asyncSnapshotFunction: asyncSnapshotFunction,
+        shutdownFunction: shutdownFunction,
+        passEventFunction: passEventFunction,
+        checkCameraFunction: checkCameraFunction
+      };
+    };
+
+    bgVm.a(bgProgram, vmFunctionsCallback, true, undefined, function () {}, [[], []]);
+
+    return new Promise(function (resolve, reject) {
+      var attempts = 0;
+      var maxAttempts = 10000;
+      var timer = setInterval(function () {
+        if (bgVmFunctions && bgVmFunctions.asyncSnapshotFunction) {
+          clearInterval(timer);
+          resolve({ vmFunctions: bgVmFunctions, vm: bgVm, program: bgProgram });
+        } else if (attempts >= maxAttempts) {
+          clearInterval(timer);
+          reject(new Error("[BotGuardClient]: Timeout waiting for asyncSnapshotFunction"));
+        }
+        attempts++;
+      }, 1);
+    });
+  }
+
+  function snapshot(botguard, args) {
+    return new Promise(function (resolve, reject) {
+      if (!botguard.vmFunctions || !botguard.vmFunctions.asyncSnapshotFunction) {
+        return reject(new Error("[BotGuardClient]: Async snapshot function not found"));
+      }
+      try {
+        botguard.vmFunctions.asyncSnapshotFunction(
+          function (response) { resolve(response); },
+          [args.contentBinding, args.signedTimestamp, args.webPoSignalOutput, args.skipPrivacyBuffer]
+        );
+      } catch (e) {
+        reject(new Error("[BotGuardClient]: Snapshot failed: " + (e && e.message ? e.message : e)));
+      }
+    });
+  }
+
+  window.__bc_runBotGuard = function (challengeData) {
+    var interp = challengeData && challengeData.interpreterJavascript
+      ? challengeData.interpreterJavascript.privateDoNotAccessOrElseSafeScriptWrappedValue
+      : null;
+    if (interp) {
+      (new Function(interp))();
+    } else {
+      throw new Error("[BotGuardClient]: Could not load VM - no interpreter JavaScript");
+    }
+
+    var webPoSignalOutput = [];
+    return loadBotGuard({
+      globalName: challengeData.globalName,
+      program: challengeData.program
+    }).then(function (botguard) {
+      return snapshot(botguard, { webPoSignalOutput: webPoSignalOutput });
+    }).then(function (botguardResponse) {
+      window.__bc_webPoSignalOutput = webPoSignalOutput;
+      return botguardResponse;
+    });
+  };
+
+  window.__bc_createPoTokenMinter = async function (integrityBytes) {
+    var output = window.__bc_webPoSignalOutput;
+    var getMinter = output && output[0];
+    if (typeof getMinter !== "function") {
+      throw new Error("PMD:Invalid - webPoSignalOutput[0] is not a function");
+    }
+    var minterResult = getMinter(new Uint8Array(integrityBytes));
+    var mintCallback = (minterResult && typeof minterResult.then === "function")
+      ? await minterResult
+      : minterResult;
+    if (typeof mintCallback !== "function") {
+      throw new Error("APF:Invalid - mintCallback is not a function");
+    }
+    window.__bc_poTokenMinter = mintCallback;
+  };
+
+  window.__bc_obtainPoToken = async function (identifierBytes) {
+    if (!window.__bc_poTokenMinter) {
+      throw new Error("MNT:NotInit - poTokenMinter was not initialized");
+    }
+    var mintResult = window.__bc_poTokenMinter(new Uint8Array(identifierBytes));
+    var result = (mintResult && typeof mintResult.then === "function")
+      ? await mintResult
+      : mintResult;
+    if (!(result instanceof Uint8Array)) {
+      throw new Error("ODM:Invalid - result is not Uint8Array");
+    }
+    var bin = "";
+    for (var i = 0; i < result.length; i++) {
+      bin += String.fromCharCode(result[i]);
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_");
+  };
+
+  window.__bc_harness_ready = true;
+})();"#;
+
+struct PendingCall {
+    nonce: String,
+    tx: oneshot::Sender<Result<Value, String>>,
+}
+
+#[derive(Default)]
+struct InnerState {
+    pending: HashMap<u64, PendingCall>,
+    page_loaded_tx: Option<oneshot::Sender<()>>,
+    harness_loaded: bool,
+    loaded_player_js_url: Option<String>,
+    minter_expires_at: Option<Instant>,
+    cached_po_token: Option<(String, String, Instant)>,
+}
+
+/// Lazy, auto-closing hidden WebView2 solver for `WEB_REMIX` Premium playback.
+///
+/// Zero WebView2 instances are created until an authenticated Premium account actually resolves a
+/// `WEB_REMIX` stream (`itag 141` / `774`). After solving, an idle timer destroys the hidden window
+/// after 90 seconds of inactivity, and `shutdown()` releases it immediately on logout/quit.
+pub struct WebView2RemixSolver {
+    app: AppHandle,
+    http: reqwest::Client,
+    solve_lock: tokio::sync::Mutex<()>,
+    state: Arc<Mutex<InnerState>>,
+    next_req_id: AtomicU64,
+    generation: Arc<AtomicU64>,
+}
+
+impl WebView2RemixSolver {
+    pub fn new(app: AppHandle) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            app,
+            http,
+            solve_lock: tokio::sync::Mutex::new(()),
+            state: Arc::new(Mutex::new(InnerState::default())),
+            next_req_id: AtomicU64::new(1),
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn destroy_window(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let mut st = self.state.lock().expect("solver state lock poisoned");
+        st.harness_loaded = false;
+        st.loaded_player_js_url = None;
+        st.minter_expires_at = None;
+        st.page_loaded_tx = None;
+        for (_, call) in st.pending.drain() {
+            let _ = call.tx.send(Err("solver window closed".to_string()));
+        }
+        drop(st);
+
+        if let Some(win) = self.app.get_webview_window(SOLVER_WINDOW_LABEL) {
+            let _ = win.destroy();
+        }
+    }
+
+    fn schedule_idle_close(&self, gen: u64) {
+        let app = self.app.clone();
+        let state = Arc::clone(&self.state);
+        let generation = Arc::clone(&self.generation);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(IDLE_CLOSE_TIMEOUT).await;
+            if generation.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            {
+                let mut st = state.lock().expect("solver state lock poisoned");
+                if generation.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                st.harness_loaded = false;
+                st.loaded_player_js_url = None;
+                st.minter_expires_at = None;
+                st.page_loaded_tx = None;
+                st.pending.clear();
+            }
+            if let Some(win) = app.get_webview_window(SOLVER_WINDOW_LABEL) {
+                let _ = win.destroy();
+                tracing::debug!("Auto-closed idle hidden WebView2 solver");
+            }
+        });
+    }
+
+    async fn ensure_window_and_harness(&self) -> CoreResult<WebviewWindow> {
+        {
+            let st = self.state.lock().expect("solver state lock poisoned");
+            if st.harness_loaded {
+                if let Some(win) = self.app.get_webview_window(SOLVER_WINDOW_LABEL) {
+                    return Ok(win);
+                }
+            }
+        }
+
+        self.destroy_window();
+
+        let bootstrap_url = Url::parse(SOLVER_BOOTSTRAP_URL).map_err(|e| {
+            CoreError::InnerTube(format!("invalid solver bootstrap url: {e}"))
+        })?;
+
+        let (loaded_tx, loaded_rx) = oneshot::channel::<()>();
+        {
+            let mut st = self.state.lock().expect("solver state lock poisoned");
+            st.page_loaded_tx = Some(loaded_tx);
+        }
+
+        let state_for_nav = Arc::clone(&self.state);
+        let state_for_load = Arc::clone(&self.state);
+
+        let win = WebviewWindowBuilder::new(
+            &self.app,
+            SOLVER_WINDOW_LABEL,
+            WebviewUrl::External(bootstrap_url),
+        )
+        .title("BitChord Playback Helper")
+        .visible(false)
+        .skip_taskbar(true)
+        .decorations(false)
+        .resizable(false)
+        .focused(false)
+        .incognito(true)
+        .inner_size(1.0, 1.0)
+        .position(-32000.0, -32000.0)
+        .user_agent(WEB_USER_AGENT)
+        .on_navigation(move |url| {
+            match classify_solver_navigation(url) {
+                SolverNavAction::ResultPayload => {
+                    if url.as_str().len() <= MAX_RESULT_URL_LEN {
+                        if let Some((id, nonce, payload_b64)) = parse_result_url(url) {
+                            let decoded = base64_decode_lenient(&payload_b64)
+                                .and_then(|bytes| {
+                                    serde_json::from_slice::<Value>(&bytes)
+                                        .map_err(|e| format!("payload json: {e}"))
+                                });
+                            let mut st = state_for_nav.lock().expect("solver state lock poisoned");
+                            if let Some(call) = st.pending.remove(&id) {
+                                if call.nonce == nonce {
+                                    let res = match decoded {
+                                        Ok(val) => {
+                                            if val.get("ok").and_then(Value::as_bool) == Some(true)
+                                            {
+                                                Ok(val.get("value").cloned().unwrap_or(Value::Null))
+                                            } else {
+                                                Err(val
+                                                    .get("error")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("solver JS error")
+                                                    .to_string())
+                                            }
+                                        }
+                                        Err(e) => Err(e),
+                                    };
+                                    let _ = call.tx.send(res);
+                                } else {
+                                    tracing::warn!(id, "Dropped WebView2 solver payload with mismatched nonce");
+                                }
+                            }
+                        }
+                    } else {
+                        tracing::warn!("Dropped oversized WebView2 solver result payload");
+                    }
+                    false
+                }
+                SolverNavAction::Allow => true,
+                SolverNavAction::Block => {
+                    tracing::warn!(
+                        scheme = %url.scheme(),
+                        host = ?url.host_str(),
+                        "Blocked external navigation in hidden WebView2 solver"
+                    );
+                    false
+                }
+            }
+        })
+        .on_page_load(move |_window, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                let mut st = state_for_load.lock().expect("solver state lock poisoned");
+                if let Some(tx) = st.page_loaded_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        })
+        .build()
+        .map_err(|e| CoreError::InnerTube(format!("failed to create hidden WebView2 solver: {e}")))?;
+
+        match tokio::time::timeout(PAGE_LOAD_TIMEOUT, loaded_rx).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.destroy_window();
+                return Err(CoreError::InnerTube(
+                    "hidden WebView2 solver closed during page load".to_string(),
+                ));
+            }
+            Err(_) => {
+                self.destroy_window();
+                return Err(CoreError::InnerTube(
+                    "hidden WebView2 solver page load timed out".to_string(),
+                ));
+            }
+        }
+
+        if let Err(e) = win.eval(PO_TOKEN_AND_BRIDGE_JS) {
+            self.destroy_window();
+            return Err(CoreError::InnerTube(format!(
+                "failed to inject WebView2 solver harness: {e}"
+            )));
+        }
+
+        {
+            let mut st = self.state.lock().expect("solver state lock poisoned");
+            st.harness_loaded = true;
+        }
+        Ok(win)
+    }
+
+    async fn eval_roundtrip(
+        &self,
+        win: &WebviewWindow,
+        build_js: impl FnOnce(u64, &str) -> String,
+    ) -> CoreResult<Value> {
+        let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let nonce = Uuid::new_v4().simple().to_string();
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = self.state.lock().expect("solver state lock poisoned");
+            st.pending.insert(id, PendingCall { nonce: nonce.clone(), tx });
+        }
+
+        let js = build_js(id, &nonce);
+        if let Err(e) = win.eval(&js) {
+            let mut st = self.state.lock().expect("solver state lock poisoned");
+            st.pending.remove(&id);
+            drop(st);
+            self.destroy_window();
+            return Err(CoreError::InnerTube(format!(
+                "WebView2 solver eval failed: {e}"
+            )));
+        }
+
+        match tokio::time::timeout(EVAL_TIMEOUT, rx).await {
+            Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(msg))) => Err(CoreError::InnerTube(format!(
+                "WebView2 solver script error: {msg}"
+            ))),
+            Ok(Err(_)) => {
+                self.destroy_window();
+                Err(CoreError::InnerTube(
+                    "WebView2 solver callback dropped".to_string(),
+                ))
+            }
+            Err(_) => {
+                {
+                    let mut st = self.state.lock().expect("solver state lock poisoned");
+                    st.pending.remove(&id);
+                }
+                self.destroy_window();
+                Err(CoreError::InnerTube(
+                    "WebView2 solver eval timed out".to_string(),
+                ))
+            }
+        }
+    }
+
+    async fn post_botguard(&self, url: &str, body: String) -> CoreResult<String> {
+        let resp = self
+            .http
+            .post(url)
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json+protobuf")
+            .header("x-goog-api-key", BOTGUARD_API_KEY)
+            .header("x-user-agent", "grpc-web-javascript/0.1")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| CoreError::InnerTube(format!("BotGuard HTTP failed: {}", e.without_url())))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CoreError::InnerTube(format!(
+                "BotGuard endpoint returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        resp.text()
+            .await
+            .map_err(|e| CoreError::InnerTube(format!("BotGuard body failed: {}", e.without_url())))
+    }
+
+    async fn ensure_po_token(&self, win: &WebviewWindow, session_id: &str) -> CoreResult<String> {
+        {
+            let st = self.state.lock().expect("solver state lock poisoned");
+            if let Some((cached_sid, token, expires_at)) = &st.cached_po_token {
+                if cached_sid == session_id && *expires_at > Instant::now() {
+                    return Ok(token.clone());
+                }
+            }
+        }
+
+        let need_minter = {
+            let st = self.state.lock().expect("solver state lock poisoned");
+            st.minter_expires_at
+                .is_none_or(|exp| exp <= Instant::now())
+        };
+
+        if need_minter {
+            let create_raw = self
+                .post_botguard(
+                    BOTGUARD_CREATE_URL,
+                    format!("[ \"{BOTGUARD_REQUEST_KEY}\" ]"),
+                )
+                .await?;
+            let challenge = parse_challenge_data(&create_raw)
+                .map_err(|e| CoreError::InnerTube(format!("BotGuard Create parse: {e}")))?;
+            let challenge_json = serde_json::to_string(&challenge)
+                .map_err(|e| CoreError::InnerTube(format!("BotGuard challenge serialize: {e}")))?;
+
+            let bg_response_val = self
+                .eval_roundtrip(win, |id, nonce| {
+                    format!(
+                        r#"(function(){{
+                            var id={id},nonce={nonce_q},data={challenge_json};
+                            try{{
+                                window.__bc_runBotGuard(data).then(function(r){{
+                                    window.__bc_send(id,nonce,{{ok:true,value:r}});
+                                }},function(e){{
+                                    window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                                }});
+                            }}catch(e){{
+                                window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                            }}
+                        }})();"#,
+                        nonce_q = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into())
+                    )
+                })
+                .await?;
+
+            let bg_response = bg_response_val
+                .as_str()
+                .ok_or_else(|| {
+                    CoreError::InnerTube("BotGuard response was not a string".to_string())
+                })?
+                .to_string();
+
+            let gen_it_body = serde_json::to_string(&[BOTGUARD_REQUEST_KEY, &bg_response])
+                .map_err(|e| CoreError::InnerTube(format!("BotGuard GenerateIT serialize: {e}")))?;
+            let gen_it_raw = self
+                .post_botguard(BOTGUARD_GENERATE_IT_URL, gen_it_body)
+                .await?;
+
+            let (integrity_bytes, ttl_secs) = parse_integrity_token_data(&gen_it_raw)
+                .map_err(|e| CoreError::InnerTube(format!("BotGuard GenerateIT parse: {e}")))?;
+            let integrity_json = serde_json::to_string(&integrity_bytes)
+                .map_err(|e| CoreError::InnerTube(format!("BotGuard integrity serialize: {e}")))?;
+
+            self.eval_roundtrip(win, |id, nonce| {
+                format!(
+                    r#"(function(){{
+                        var id={id},nonce={nonce_q};
+                        try{{
+                            window.__bc_createPoTokenMinter({integrity_json}).then(function(){{
+                                window.__bc_send(id,nonce,{{ok:true,value:true}});
+                            }},function(e){{
+                                window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                            }});
+                        }}catch(e){{
+                            window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                        }}
+                    }})();"#,
+                    nonce_q = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into())
+                )
+            })
+            .await?;
+
+            let margin = Duration::from_secs(ttl_secs)
+                .saturating_sub(INTEGRITY_MARGIN)
+                .max(Duration::from_secs(60));
+            let expires_at = Instant::now() + margin;
+            let mut st = self.state.lock().expect("solver state lock poisoned");
+            st.minter_expires_at = Some(expires_at);
+        }
+
+        let ident_bytes = serde_json::to_string(session_id.as_bytes())
+            .map_err(|e| CoreError::InnerTube(format!("session_id bytes serialize: {e}")))?;
+        let token_val = self
+            .eval_roundtrip(win, |id, nonce| {
+                format!(
+                    r#"(function(){{
+                        var id={id},nonce={nonce_q};
+                        try{{
+                            window.__bc_obtainPoToken({ident_bytes}).then(function(tok){{
+                                window.__bc_send(id,nonce,{{ok:true,value:tok}});
+                            }},function(e){{
+                                window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                            }});
+                        }}catch(e){{
+                            window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                        }}
+                    }})();"#,
+                    nonce_q = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into())
+                )
+            })
+            .await?;
+
+        let token = token_val
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::InnerTube("empty poToken returned from WebView2".to_string()))?
+            .to_string();
+
+        let mut st = self.state.lock().expect("solver state lock poisoned");
+        let expires_at = st
+            .minter_expires_at
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(600));
+        st.cached_po_token = Some((session_id.to_string(), token.clone(), expires_at));
+        Ok(token)
+    }
+
+    async fn solve_ciphers(
+        &self,
+        win: &WebviewWindow,
+        req: &WebRemixSolveRequest,
+    ) -> CoreResult<(HashMap<String, String>, HashMap<String, String>)> {
+        if req.raw_n_params.is_empty() && req.raw_s_params.is_empty() {
+            return Ok((HashMap::new(), HashMap::new()));
+        }
+
+        let already_loaded = {
+            let st = self.state.lock().expect("solver state lock poisoned");
+            st.loaded_player_js_url.as_deref() == Some(req.player_js_url.as_str())
+        };
+
+        if !already_loaded {
+            if !is_allowed_player_js_url(&req.player_js_url) {
+                return Err(CoreError::InnerTube(
+                    "rejected untrusted player_js_url".to_string(),
+                ));
+            }
+            let Some(patched) = patch_player_js_exports(&req.player_js_body) else {
+                tracing::warn!("Could not patch base.js exports for WebView2 cipher solving");
+                return Ok((HashMap::new(), HashMap::new()));
+            };
+            let stubs = "window._yt_player=window._yt_player||{};window.ytcfg=window.ytcfg||{d:function(){return {};},get:function(){return undefined;},set:function(){}};window.__bc_n=null;window.__bc_s=null;";
+            win.eval(&format!("{stubs}\n{patched}")).map_err(|e| {
+                CoreError::InnerTube(format!("failed to evaluate patched player script: {e}"))
+            })?;
+            let mut st = self.state.lock().expect("solver state lock poisoned");
+            st.loaded_player_js_url = Some(req.player_js_url.clone());
+        }
+
+        let n_json = serde_json::to_string(&req.raw_n_params)
+            .map_err(|e| CoreError::InnerTube(format!("raw_n serialize: {e}")))?;
+        let s_json = serde_json::to_string(&req.raw_s_params)
+            .map_err(|e| CoreError::InnerTube(format!("raw_s serialize: {e}")))?;
+
+        let result = self
+            .eval_roundtrip(win, |id, nonce| {
+                format!(
+                    r#"(function(){{
+                        var id={id},nonce={nonce_q},ns={n_json},ss={s_json};
+                        try{{
+                            var outN={{}},outS={{}};
+                            if(typeof window.__bc_n==="function"){{
+                                for(var i=0;i<ns.length;i++){{
+                                    var r=window.__bc_n(ns[i]);
+                                    if(typeof r==="string"&&r.length>0&&r.indexOf("enhanced_except_")!==0){{outN[ns[i]]=r;}}
+                                }}
+                            }}
+                            if(typeof window.__bc_s==="function"){{
+                                for(var j=0;j<ss.length;j++){{
+                                    var sr=window.__bc_s(ss[j]);
+                                    if(typeof sr==="string"&&sr.length>0){{outS[ss[j]]=sr;}}
+                                }}
+                            }}
+                            window.__bc_send(id,nonce,{{ok:true,value:{{n:outN,s:outS}}}});
+                        }}catch(e){{
+                            window.__bc_send(id,nonce,{{ok:false,error:String(e&&e.message?e.message:e)}});
+                        }}
+                    }})();"#,
+                    nonce_q = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into())
+                )
+            })
+            .await?;
+
+        let mut solved_n = HashMap::new();
+        if let Some(obj) = result.get("n").and_then(Value::as_object) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    if !s.is_empty() && !s.starts_with("enhanced_except_") {
+                        solved_n.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+        }
+        let mut solved_s = HashMap::new();
+        if let Some(obj) = result.get("s").and_then(Value::as_object) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    if !s.is_empty() {
+                        solved_s.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+        }
+        Ok((solved_n, solved_s))
+    }
+}
+
+impl WebRemixSolver for WebView2RemixSolver {
+    fn solve<'a>(
+        &'a self,
+        req: WebRemixSolveRequest,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<WebRemixSolveResult>> + Send + 'a>> {
+        Box::pin(async move {
+            let _guard = self.solve_lock.lock().await;
+            self.generation.fetch_add(1, Ordering::SeqCst);
+
+            let session_id = req
+                .visitor_data
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&req.video_id)
+                .to_string();
+
+            // Fast path: if no unresolved ciphers and PO Token is still fresh, avoid spawning WebView2.
+            if req.raw_n_params.is_empty() && req.raw_s_params.is_empty() {
+                let cached = {
+                    let st = self.state.lock().expect("solver state lock poisoned");
+                    st.cached_po_token
+                        .as_ref()
+                        .filter(|(sid, _, exp)| sid == &session_id && *exp > Instant::now())
+                        .map(|(_, tok, _)| tok.clone())
+                };
+                if let Some(po_token) = cached {
+                    return Ok(WebRemixSolveResult {
+                        solved_n: HashMap::new(),
+                        solved_s: HashMap::new(),
+                        po_token: Some(po_token),
+                    });
+                }
+            }
+
+            let win = self.ensure_window_and_harness().await?;
+
+            let (solved_n, solved_s) = match self.solve_ciphers(&win, &req).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::warn!(video_id = %req.video_id, error = %e, "WebView2 cipher solve failed");
+                    (HashMap::new(), HashMap::new())
+                }
+            };
+
+            let po_token = match self.ensure_po_token(&win, &session_id).await {
+                Ok(tok) => Some(tok),
+                Err(e) => {
+                    tracing::warn!(video_id = %req.video_id, error = %e, "WebView2 PO token minting failed");
+                    None
+                }
+            };
+
+            let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.schedule_idle_close(gen);
+
+            let missing_n = !req.raw_n_params.is_empty() && solved_n.is_empty();
+            let missing_s = !req.raw_s_params.is_empty() && solved_s.is_empty();
+            if po_token.is_none() && (missing_n || missing_s || (req.raw_n_params.is_empty() && req.raw_s_params.is_empty())) {
+                return Err(CoreError::InnerTube(
+                    "WebView2 solver failed to produce PO token or cipher solution".to_string(),
+                ));
+            }
+
+            Ok(WebRemixSolveResult {
+                solved_n,
+                solved_s,
+                po_token,
+            })
+        })
+    }
+
+    fn shutdown(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut st = self.state.lock().expect("solver state lock poisoned");
+            st.cached_po_token = None;
+            st.minter_expires_at = None;
+            st.loaded_player_js_url = None;
+            st.harness_loaded = false;
+            st.page_loaded_tx = None;
+            for (_, call) in st.pending.drain() {
+                let _ = call.tx.send(Err("solver shutdown".to_string()));
+            }
+        }
+        if let Some(win) = self.app.get_webview_window(SOLVER_WINDOW_LABEL) {
+            let _ = win.destroy();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_solver_navigation_strictly() {
+        assert_eq!(
+            classify_solver_navigation(
+                &Url::parse("https://bitchord-solver.invalid/result?id=1&nonce=a&payload=b").unwrap()
+            ),
+            SolverNavAction::ResultPayload
+        );
+        assert_eq!(
+            classify_solver_navigation(&Url::parse("https://www.youtube.com/robots.txt").unwrap()),
+            SolverNavAction::Allow
+        );
+        assert_eq!(
+            classify_solver_navigation(&Url::parse("https://jnn-pa.googleapis.com/$rpc/foo").unwrap()),
+            SolverNavAction::Allow
+        );
+        assert_eq!(
+            classify_solver_navigation(&Url::parse("http://www.youtube.com/").unwrap()),
+            SolverNavAction::Block
+        );
+        assert_eq!(
+            classify_solver_navigation(&Url::parse("https://evil.example.com/").unwrap()),
+            SolverNavAction::Block
+        );
+        assert_eq!(
+            classify_solver_navigation(&Url::parse("tauri://localhost/index.html").unwrap()),
+            SolverNavAction::Block
+        );
+        assert_eq!(
+            classify_solver_navigation(&Url::parse("javascript:alert(1)").unwrap()),
+            SolverNavAction::Block
+        );
+    }
+
+    #[test]
+    fn parses_result_url_and_base64url() {
+        let payload = base64url_encode(br#"{"ok":true,"value":{"n":{"a":"b"}}}"#);
+        let raw = format!(
+            "https://bitchord-solver.invalid/result?id=42&nonce=abc123&payload={payload}"
+        );
+        let url = Url::parse(&raw).unwrap();
+        let (id, nonce, b64) = parse_result_url(&url).unwrap();
+        assert_eq!(id, 42);
+        assert_eq!(nonce, "abc123");
+        let bytes = base64_decode_lenient(&b64).unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["value"]["n"]["a"], "b");
+    }
+
+    #[test]
+    fn parses_unscrambled_and_scrambled_challenge_data() {
+        let unscrambled = json!([[
+            "msg1",
+            ["safeScript"],
+            Value::Null,
+            "hash1",
+            "prog1",
+            "bgGlobal",
+            Value::Null,
+            "expBlob"
+        ]])
+        .to_string();
+        let parsed = parse_challenge_data(&unscrambled).unwrap();
+        assert_eq!(parsed["messageId"], "msg1");
+        assert_eq!(
+            parsed["interpreterJavascript"]["privateDoNotAccessOrElseSafeScriptWrappedValue"],
+            "safeScript"
+        );
+        assert_eq!(parsed["globalName"], "bgGlobal");
+        assert_eq!(parsed["clientExperimentsStateBlob"], "expBlob");
+
+        let inner = json!([
+            "msg2",
+            ["interp2"],
+            ["trusted2"],
+            "hash2",
+            "prog2",
+            "bg2",
+            Value::Null,
+            "exp2"
+        ])
+        .to_string();
+        let scrambled_bytes: Vec<u8> = inner.bytes().map(|b| b.wrapping_sub(97)).collect();
+        let scrambled_b64 = base64url_encode(&scrambled_bytes);
+        let scrambled = json!([Value::Null, scrambled_b64]).to_string();
+        let parsed2 = parse_challenge_data(&scrambled).unwrap();
+        assert_eq!(parsed2["messageId"], "msg2");
+        assert_eq!(parsed2["program"], "prog2");
+        assert_eq!(parsed2["globalName"], "bg2");
+    }
+
+    #[test]
+    fn parses_integrity_token_data() {
+        let b64 = base64url_encode(&[1, 2, 3, 255]);
+        let raw = json!([b64, 43200]).to_string();
+        let (bytes, ttl) = parse_integrity_token_data(&raw).unwrap();
+        assert_eq!(bytes, vec![1, 2, 3, 255]);
+        assert_eq!(ttl, 43200);
+    }
+}

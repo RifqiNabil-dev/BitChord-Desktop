@@ -14,6 +14,7 @@ pub mod commands;
 pub mod smtc;
 pub mod state;
 pub mod updater;
+pub mod webview_solver;
 
 use state::AppState;
 
@@ -241,6 +242,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "quit" => {
                 if let Some(state) = app.try_state::<AppState>() {
                     state.engine.shutdown_discord_rpc();
+                    state.engine.shutdown_web_remix_solver();
                 }
                 app.exit(0);
             }
@@ -448,6 +450,9 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let engine = init_engine(app.handle());
+            let web_remix_solver =
+                Arc::new(webview_solver::WebView2RemixSolver::new(app.handle().clone()));
+            engine.set_web_remix_solver(Some(web_remix_solver));
 
             #[cfg(target_os = "windows")]
             let mut smtc_controller: Option<Arc<smtc::SmtcController>> = None;

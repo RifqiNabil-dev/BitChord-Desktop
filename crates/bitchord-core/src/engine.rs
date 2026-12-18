@@ -519,6 +519,7 @@ pub struct PlayerEngine {
 
 impl Drop for PlayerEngine {
     fn drop(&mut self) {
+        self.innertube.stream_resolver.shutdown_solver();
         let state = self.audio.playback_state();
         if let Some(ref track) = state.current_track {
             Self::persist_last_session(&self.db, track, state.position_ms);
@@ -1063,6 +1064,19 @@ impl PlayerEngine {
     /// Clears any active Discord Rich Presence activity and closes IPC cleanly.
     pub fn shutdown_discord_rpc(&self) {
         self.discord.shutdown();
+    }
+
+    /// Injects (or clears) the optional browser-backed `WEB_REMIX` solver.
+    pub fn set_web_remix_solver(
+        &self,
+        solver: Option<Arc<dyn crate::innertube::WebRemixSolver>>,
+    ) {
+        self.innertube.set_web_remix_solver(solver);
+    }
+
+    /// Releases any active hidden `WEB_REMIX` solver resources immediately.
+    pub fn shutdown_web_remix_solver(&self) {
+        self.innertube.stream_resolver.shutdown_solver();
     }
 
     pub fn set_volume(&self, volume: f32) -> PlaybackState {

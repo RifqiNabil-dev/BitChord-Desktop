@@ -65,6 +65,8 @@ enum Commands {
         #[arg(long, default_value_t = 0.0)]
         crossfade: f32,
     },
+    /// Probe YouTube's /player API across multiple InnerTube client profiles (read-only, redacted)
+    ProbeStream { video_id: String },
 }
 
 #[derive(Subcommand)]
@@ -245,6 +247,10 @@ async fn run(cli: Cli) -> bitchord_core::CoreResult<()> {
                     }
                 }
             }
+        }
+        Commands::ProbeStream { video_id } => {
+            let report = engine.innertube.probe_player_clients(&video_id).await?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
     }
 
