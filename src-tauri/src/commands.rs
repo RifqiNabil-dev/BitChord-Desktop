@@ -1009,15 +1009,84 @@ pub async fn get_playlist_tracks(
 
 #[tauri::command]
 pub async fn set_track_liked(
+    app: AppHandle,
     state: State<'_, AppState>,
     video_id: String,
     liked: bool,
 ) -> Result<(), IpcError> {
-    state
-        .engine
-        .set_track_liked(&video_id, liked)
+    state.engine.set_track_liked(&video_id, liked).await?;
+    state.favorites.mark_remote_liked(&video_id, liked);
+    crate::refresh_taskbar_toolbar(&app);
+    crate::emit_to_active_player_windows(
+        &app,
+        &state.main_visible,
+        &state.miniplayer_open,
+        "player://favorite-changed",
+        crate::favorites::FavoriteChangedPayload {
+            video_id,
+            liked,
+            signed_in: true,
+            track: None,
+        },
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_track_favorite_status(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> crate::favorites::FavoriteStatusPayload {
+    let trimmed = video_id.trim().to_string();
+    let signed_in = crate::favorites::FavoriteTracker::uses_remote_likes(&state.engine, &trimmed);
+    let liked = if trimmed.is_empty() {
+        false
+    } else {
+        state.favorites.is_liked(&state.engine, &trimmed)
+    };
+    crate::favorites::FavoriteStatusPayload {
+        video_id: trimmed,
+        liked,
+        signed_in,
+    }
+}
+
+#[tauri::command]
+pub async fn toggle_track_favorite(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    track: Track,
+) -> Result<crate::favorites::FavoriteChangedPayload, IpcError> {
+    crate::toggle_favorite_and_broadcast(&app, &state, track)
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn sync_local_favorites(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tracks: Vec<Track>,
+    replace: Option<bool>,
+) -> Vec<Track> {
+    let saved = if replace.unwrap_or(false) {
+        state.favorites.replace_local_favorites(tracks)
+    } else {
+        state.favorites.sync_local_favorites(tracks)
+    };
+    crate::refresh_taskbar_toolbar(&app);
+    if replace.unwrap_or(false) && state.miniplayer_open.load(std::sync::atomic::Ordering::Acquire)
+    {
+        let _ = app.emit_to(
+            "miniplayer",
+            "player://favorites-resync",
+            crate::favorites::FavoritesResyncPayload {
+                signed_in: state.engine.innertube.has_auth(),
+                local_favorites: saved.clone(),
+            },
+        );
+    }
+    saved
 }
 
 #[tauri::command]
@@ -1285,6 +1354,10 @@ pub fn update_ui_content_preferences(
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_zoom(saved.ui_zoom_percent as f64 / 100.0);
     }
+    crate::refresh_taskbar_toolbar(&app);
+    if state.miniplayer_open.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = app.emit_to("miniplayer", "ui://preferences-changed", &saved);
+    }
     Ok(saved)
 }
 
@@ -1440,6 +1513,16 @@ pub fn update_lyrics_sources_config(
 pub fn reveal_main_window(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         crate::reveal_main_window_impl(&win, "frontend");
+    }
+}
+
+#[tauri::command]
+pub async fn open_main_from_miniplayer(app: AppHandle, close_miniplayer: Option<bool>) {
+    crate::restore_main_window(&app);
+    if close_miniplayer.unwrap_or(true) {
+        if let Some(mini) = app.get_webview_window("miniplayer") {
+            let _ = mini.close();
+        }
     }
 }
 

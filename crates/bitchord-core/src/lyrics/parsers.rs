@@ -823,12 +823,25 @@ fn genius_contributor_header_remainder(line: &str) -> Option<&str> {
     }
 }
 
+/// Strips trailing Genius `"Embed"` / `"<digits>Embed"` footer noise from scraped lyrics.
+fn strip_genius_embed_footer(text: &str) -> String {
+    let trimmed = text.trim_end();
+    let Some(before_embed) = trimmed.strip_suffix("Embed") else {
+        return text.to_string();
+    };
+    before_embed
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .trim_end()
+        .to_string()
+}
+
 /// Strips Genius page header noise (`"N Contributors ... Lyrics"`, translation lists and
-/// `"... Read More"` descriptions) that precedes the actual lyrics.
+/// `"... Read More"` descriptions) and trailing `"Embed"` / `"<digits>Embed"` footers.
 pub fn strip_genius_header(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     // Only inspect the first few non-empty lines so real lyrics are never cut.
     let mut seen = 0usize;
+    let mut without_header: Option<String> = None;
     for (idx, line) in lines.iter().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -855,10 +868,14 @@ pub fn strip_genius_header(text: &str) -> String {
                 }
             }
             kept.extend(lines[tail_start..].iter().copied());
-            return kept.join("\n");
+            without_header = Some(kept.join("\n"));
+            break;
         }
     }
-    text.to_string()
+    match without_header {
+        Some(cleaned) => strip_genius_embed_footer(&cleaned),
+        None => strip_genius_embed_footer(text),
+    }
 }
 
 /// Converts plain-text lyrics (e.g. Genius or YouTube Music description) into a `LyricDocument`.
@@ -904,6 +921,26 @@ mod tests {
         assert_eq!(strip_genius_header(c), "[Verse 1]\nline one");
         let d = "No header here\nline two";
         assert_eq!(strip_genius_header(d), d);
+    }
+
+    #[test]
+    fn test_strip_genius_embed_footer_variants() {
+        assert_eq!(
+            strip_genius_header("1 ContributorDumes Lyrics\n[Verse 1]\nHallo Welt12Embed"),
+            "[Verse 1]\nHallo Welt"
+        );
+        assert_eq!(
+            strip_genius_header("Line one\nLine two\n42Embed\n"),
+            "Line one\nLine two"
+        );
+        assert_eq!(
+            strip_genius_header("Line one\nLine twoEmbed"),
+            "Line one\nLine two"
+        );
+        assert_eq!(
+            strip_genius_header("Line one\nDon't embed this"),
+            "Line one\nDon't embed this"
+        );
     }
 
     #[test]

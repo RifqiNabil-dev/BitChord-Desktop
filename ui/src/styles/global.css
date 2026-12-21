@@ -287,6 +287,13 @@ body,
   overflow: hidden;
 }
 
+html[data-window='miniplayer'],
+html[data-window='miniplayer'] body,
+html[data-window='miniplayer'] #root {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 ::selection {
   background-color: rgba(var(--keyColor-rgb), 0.3);
 }

@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "miniplayer",
+  "description": "Minimal local-only capabilities for BitChord Desktop floating Miniplayer window",
+  "local": true,
+  "windows": ["miniplayer"],
+  "permissions": [
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

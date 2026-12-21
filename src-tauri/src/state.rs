@@ -13,6 +13,11 @@ pub struct AppState {
     pub engine: Arc<PlayerEngine>,
     pub listen_together: Arc<ListenTogetherManager>,
     pub apple_music: AppleMusicClient,
+    /// Cross-surface liked/favorite state shared by Main Window, Miniplayer, and Taskbar Toolbar.
+    pub favorites: Arc<crate::favorites::FavoriteTracker>,
+    /// Native Windows Taskbar Thumbnail Toolbar (`ITaskbarList3`) attached to the `"main"` HWND.
+    #[cfg(target_os = "windows")]
+    pub taskbar: Option<Arc<crate::taskbar::TaskbarToolbar>>,
     /// `true` while the `"main"` window is active (including normal taskbar minimize so
     /// Taskbar live preview stays alive); `false` only while hidden in the System Tray.
     pub main_visible: Arc<AtomicBool>,

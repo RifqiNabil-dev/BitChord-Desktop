@@ -34,6 +34,8 @@ import {
   isTauriRuntime,
   listenAudioFormatChanged,
   listenDiscordRpcStatusChanged,
+  listenFavoriteChanged,
+  listenFavoritesResync,
   listenPaletteChanged,
   listenPlaybackNotice,
   listenPlaybackState,
@@ -43,6 +45,8 @@ import {
   listenTrackChanged,
   listenVolumeChanged,
   listenYouTubeAuthChanged,
+  syncLocalFavorites,
+  type Track,
 } from '@/lib/tauri';
 import { applyThemeToDocument, usePlayerStore, type NavSection } from '@/stores/usePlayerStore';
 
@@ -149,6 +153,11 @@ export function App() {
   useEffect(() => {
     const store = usePlayerStore.getState();
     store.hydrate();
+    void syncLocalFavorites(store.favoriteTracks, false)
+      .then((merged) => {
+        usePlayerStore.getState().setFavoriteTracks(merged);
+      })
+      .catch(() => {});
 
     const cleanups: Array<() => void> = [];
     let cancelled = false;
@@ -166,6 +175,29 @@ export function App() {
       listenPaletteChanged((pal) => usePlayerStore.getState().applyPaletteChanged(pal)),
       listenQueueChanged((q) => usePlayerStore.getState().applyQueueChanged(q)),
       listenPlaybackNotice((notice) => usePlayerStore.getState().applyPlaybackNotice(notice)),
+      listenFavoriteChanged((payload) => {
+        if (payload.signedIn) {
+          queryClient.setQueryData<Track[]>(['liked-songs'], (current = []) => {
+            const filtered = current.filter((t) => t.videoId !== payload.videoId);
+            if (payload.liked && payload.track) {
+              return [payload.track, ...filtered];
+            }
+            return filtered;
+          });
+          queryClient.invalidateQueries({ queryKey: ['liked-songs'] });
+        } else {
+          const st = usePlayerStore.getState();
+          const filtered = st.favoriteTracks.filter((t) => t.videoId !== payload.videoId);
+          const next = payload.liked && payload.track ? [payload.track, ...filtered] : filtered;
+          st.setFavoriteTracks(next);
+        }
+      }),
+      listenFavoritesResync((payload) => {
+        usePlayerStore.getState().setFavoriteTracks(payload.localFavorites);
+        if (payload.signedIn) {
+          queryClient.invalidateQueries({ queryKey: ['liked-songs'] });
+        }
+      }),
       listenYouTubeAuthChanged((status) => {
         queryClient.setQueryData(['youtube-auth'], status);
         queryClient.invalidateQueries({ queryKey: ['youtube-accounts'] });

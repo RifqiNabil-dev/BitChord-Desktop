@@ -12,3 +12,10 @@ html[data-theme='light'] body,
 html[data-theme='light'] #root {
   background-color: #ffffff;
 }
+
+html[data-window='miniplayer'],
+html[data-window='miniplayer'] body,
+html[data-window='miniplayer'] #root {
+  background: transparent !important;
+  background-color: transparent !important;
+}

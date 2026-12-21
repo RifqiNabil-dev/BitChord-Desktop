@@ -2,17 +2,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tracing_subscriber::EnvFilter;
 
-use bitchord_core::models::PlaybackStatus;
-use bitchord_core::{EngineEvent, PlayerEngine};
+use bitchord_core::models::{PlaybackStatus, Track};
+use bitchord_core::{CoreError, EngineEvent, PlayerEngine};
 
 pub mod commands;
+pub mod favorites;
 #[cfg(target_os = "windows")]
 pub mod smtc;
+#[cfg(target_os = "windows")]
+pub mod taskbar;
 pub mod state;
 pub mod updater;
 pub mod webview_solver;
@@ -62,7 +65,7 @@ fn emit_to_main_if_visible<S: serde::Serialize + Clone>(
     }
 }
 
-fn emit_to_active_player_windows<S: serde::Serialize + Clone>(
+pub(crate) fn emit_to_active_player_windows<S: serde::Serialize + Clone>(
     app: &tauri::AppHandle,
     main_visible: &AtomicBool,
     miniplayer_open: &AtomicBool,
@@ -79,6 +82,109 @@ fn emit_to_active_player_windows<S: serde::Serialize + Clone>(
     } else if to_mini {
         let _ = app.emit_to("miniplayer", event, payload);
     }
+}
+
+pub(crate) fn refresh_taskbar_toolbar(app: &tauri::AppHandle) {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let Some(ref tb) = state.taskbar else {
+            return;
+        };
+        let st = state.engine.playback_state();
+        let has_track = st.current_track.is_some();
+        let is_playing = matches!(st.status, PlaybackStatus::Playing | PlaybackStatus::Buffering);
+        let is_liked = st
+            .current_track
+            .as_ref()
+            .map(|t| state.favorites.is_liked(&state.engine, &t.video_id))
+            .unwrap_or(false);
+        let lang_is_id = state
+            .engine
+            .get_ui_content_preferences()
+            .map(|p| p.app_language.eq_ignore_ascii_case("id"))
+            .unwrap_or(false);
+        tb.update(taskbar::ToolbarSnapshot {
+            has_track,
+            is_playing,
+            is_liked,
+            lang_is_id,
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+    }
+}
+
+pub(crate) async fn toggle_favorite_and_broadcast(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    track: Track,
+) -> Result<favorites::FavoriteChangedPayload, CoreError> {
+    let payload = state.favorites.toggle_track(&state.engine, track).await?;
+    refresh_taskbar_toolbar(app);
+    emit_to_active_player_windows(
+        app,
+        &state.main_visible,
+        &state.miniplayer_open,
+        "player://favorite-changed",
+        payload.clone(),
+    );
+    Ok(payload)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) async fn handle_taskbar_button_click(app: tauri::AppHandle, button_id: u32) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+
+    match button_id {
+        taskbar::BTN_FAVORITE => {
+            if let Some(track) = state.engine.playback_state().current_track {
+                if let Err(err) = toggle_favorite_and_broadcast(&app, &state, track).await {
+                    tracing::warn!(%err, "Taskbar toolbar favorite toggle failed");
+                }
+            }
+        }
+        taskbar::BTN_PREVIOUS => {
+            let st = state.engine.playback_state();
+            if st.position_ms > 3000 {
+                if let Err(err) = state.engine.seek_to(0) {
+                    tracing::warn!(%err, "Taskbar toolbar seek-to-start failed");
+                }
+            } else if let Err(err) = state.engine.play_previous_in_queue(true).await {
+                tracing::warn!(%err, "Taskbar toolbar previous track failed");
+            }
+        }
+        taskbar::BTN_PLAY_PAUSE => {
+            let current = state.engine.playback_state();
+            if current.status == PlaybackStatus::Stopped {
+                if let Some(track) = current.current_track {
+                    let resume_pos_ms = current.position_ms;
+                    if let Err(err) = state.engine.play_track(track, true).await {
+                        tracing::warn!(%err, "Taskbar toolbar resume track failed");
+                    } else if resume_pos_ms > 0 {
+                        let _ = state.engine.seek_to(resume_pos_ms);
+                    }
+                    refresh_taskbar_toolbar(&app);
+                    return;
+                }
+            }
+            let _ = state.engine.toggle_playback();
+        }
+        taskbar::BTN_NEXT => {
+            if let Err(err) = state.engine.play_next_in_queue(true).await {
+                tracing::warn!(%err, "Taskbar toolbar next track failed");
+            }
+        }
+        _ => {}
+    }
+
+    refresh_taskbar_toolbar(&app);
 }
 
 fn spawn_event_bridge(
@@ -103,6 +209,7 @@ fn spawn_event_bridge(
                         if let Some(ref ctrl) = smtc_controller {
                             ctrl.update_status(payload.status);
                         }
+                        refresh_taskbar_toolbar(&app_for_events);
                         emit_to_active_player_windows(
                             &app_for_events,
                             &main_visible_for_events,
@@ -124,6 +231,7 @@ fn spawn_event_bridge(
                         if let Some(ref ctrl) = smtc_controller {
                             ctrl.update_track(payload.as_ref());
                         }
+                        refresh_taskbar_toolbar(&app_for_events);
                         emit_to_active_player_windows(
                             &app_for_events,
                             &main_visible_for_events,
@@ -148,6 +256,7 @@ fn spawn_event_bridge(
                                     if let Some(ref ctrl) = smtc_next {
                                         ctrl.update_status(payload.status);
                                     }
+                                    refresh_taskbar_toolbar(&app_next);
                                     emit_to_active_player_windows(
                                         &app_next,
                                         &main_vis_next,
@@ -165,6 +274,7 @@ fn spawn_event_bridge(
                                     if let Some(ref ctrl) = smtc_next {
                                         ctrl.update_status(payload.status);
                                     }
+                                    refresh_taskbar_toolbar(&app_next);
                                     emit_to_active_player_windows(
                                         &app_next,
                                         &main_vis_next,
@@ -181,6 +291,7 @@ fn spawn_event_bridge(
                         if let Some(ref ctrl) = smtc_controller {
                             ctrl.update_status(state.status);
                         }
+                        refresh_taskbar_toolbar(&app_for_events);
                         emit_to_active_player_windows(
                             &app_for_events,
                             &main_visible_for_events,
@@ -257,9 +368,10 @@ fn spawn_event_bridge(
                         );
                     }
                     EngineEvent::QueueChanged(payload) => {
-                        emit_to_main_if_visible(
+                        emit_to_active_player_windows(
                             &app_for_events,
                             &main_visible_for_events,
+                            &miniplayer_open_for_events,
                             "player://queue-changed",
                             &payload,
                         );
@@ -276,7 +388,22 @@ fn spawn_event_bridge(
                         }
                     }
                     EngineEvent::YouTubeAuthChanged(payload) => {
+                        let signed_in = payload.signed_in;
                         let _ = app_for_events.emit_to("main", "auth://youtube-changed", payload);
+                        let app_auth = app_for_events.clone();
+                        let eng_auth = Arc::clone(&engine_for_events);
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st) = app_auth.try_state::<AppState>() {
+                                if signed_in {
+                                    if let Ok(tracks) = eng_auth.get_liked_songs().await {
+                                        st.favorites.set_remote_liked_tracks(&tracks);
+                                    }
+                                } else {
+                                    st.favorites.clear_remote_liked();
+                                }
+                            }
+                            refresh_taskbar_toolbar(&app_auth);
+                        });
                     }
                     EngineEvent::SpotifyAuthChanged(payload) => {
                         let _ = app_for_events.emit_to("main", "auth://spotify-changed", payload);
@@ -476,7 +603,8 @@ fn resume_main_webview(win: &tauri::WebviewWindow) {
     }
 }
 
-fn emit_main_resync(app: &tauri::AppHandle, engine: &PlayerEngine) {
+fn emit_main_resync(app: &tauri::AppHandle, state: &AppState) {
+    let engine = &state.engine;
     let st = engine.playback_state();
     // Emit track-changed before state-changed/progress so applyTrackChanged() does not
     // overwrite the live playback clock position with 0ms.
@@ -492,6 +620,14 @@ fn emit_main_resync(app: &tauri::AppHandle, engine: &PlayerEngine) {
     );
     let _ = app.emit_to("main", "player://audio-format-changed", st.audio_format.clone());
     let _ = app.emit_to("main", "player://queue-changed", engine.queue_snapshot());
+    let _ = app.emit_to(
+        "main",
+        "player://favorites-resync",
+        favorites::FavoritesResyncPayload {
+            signed_in: engine.innertube.has_auth(),
+            local_favorites: state.favorites.local_favorites(),
+        },
+    );
 }
 
 /// Hide the `"main"` window to the Windows System Tray and suspend its WebView2 renderer
@@ -532,15 +668,152 @@ pub(crate) fn restore_main_window(app: &tauri::AppHandle) {
         let _ = win.set_focus();
 
         if let Some(ref st) = state {
-            emit_main_resync(app, &st.engine);
+            emit_main_resync(app, st);
+            #[cfg(target_os = "windows")]
+            if let Some(ref tb) = st.taskbar {
+                tb.request_sync();
+            }
+        }
+    }
+}
+
+fn is_allowed_local_app_url(url: &tauri::Url) -> bool {
+    if url.scheme() == "tauri" {
+        return true;
+    }
+    if matches!(url.scheme(), "http" | "https") {
+        if let Some(host) = url.host_str() {
+            let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+            return matches!(normalized.as_str(), "tauri.localhost" | "localhost" | "127.0.0.1");
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn configure_win32_miniplayer_window(hwnd_raw: isize) {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::{BOOL, HWND};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+    };
+
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+
+        let dark_mode = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode as *const BOOL as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+
+        let corner_pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+
+        let backdrop = DWMSBT_TRANSIENTWINDOW;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
+    }
+}
+
+/// Lazily creates the floating `"miniplayer"` window on demand or focuses it if already open.
+/// Must be called off the Win32 menu-event thread (e.g. from an async task) so WebView2
+/// controller initialization never deadlocks the UI message pump.
+pub(crate) fn open_or_focus_miniplayer(app: &tauri::AppHandle) {
+    static MINIPLAYER_BUILDING: AtomicBool = AtomicBool::new(false);
+
+    if let Some(existing) = app.get_webview_window("miniplayer") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return;
+    }
+
+    if MINIPLAYER_BUILDING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    struct BuildingGuard;
+    impl Drop for BuildingGuard {
+        fn drop(&mut self) {
+            MINIPLAYER_BUILDING.store(false, Ordering::Release);
+        }
+    }
+    let _guard = BuildingGuard;
+
+    if let Some(existing) = app.get_webview_window("miniplayer") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return;
+    }
+
+    match WebviewWindowBuilder::new(
+        app,
+        "miniplayer",
+        WebviewUrl::App("index.html?window=miniplayer".into()),
+    )
+    .title("BitChord Miniplayer")
+    .inner_size(300.0, 350.0)
+    .min_inner_size(260.0, 300.0)
+    .max_inner_size(480.0, 560.0)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .resizable(true)
+    .skip_taskbar(true)
+    .on_navigation(|url| {
+        let allowed = is_allowed_local_app_url(url);
+        if !allowed {
+            tracing::warn!(
+                scheme = %url.scheme(),
+                host = ?url.host_str(),
+                "Blocked external navigation in Miniplayer window"
+            );
+        }
+        allowed
+    })
+    .build()
+    {
+        Ok(win) => {
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = win.hwnd() {
+                configure_win32_miniplayer_window(hwnd.0 as isize);
+            }
+            if let Some(state) = app.try_state::<AppState>() {
+                state.miniplayer_open.store(true, Ordering::Release);
+            }
+            let _ = win.set_focus();
+            tracing::info!("Floating Miniplayer window lazily created");
+        }
+        Err(err) => {
+            tracing::error!(%err, "Failed to create floating Miniplayer window");
         }
     }
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let toggle_item = MenuItem::with_id(app, "toggle", "Show / Hide BitChord", true, None::<&str>)?;
+    let miniplayer_item = MenuItem::with_id(app, "miniplayer", "Open Miniplayer", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&toggle_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&toggle_item, &miniplayer_item, &separator, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("bitchord-tray")
         .menu(&menu)
@@ -556,6 +829,13 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                         restore_main_window(app);
                     }
                 }
+            }
+            "miniplayer" => {
+                // Spawn onto Tokio worker so WebviewWindowBuilder::build() never deadlocks the UI thread.
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    open_or_focus_miniplayer(&handle);
+                });
             }
             "quit" => {
                 if let Some(state) = app.try_state::<AppState>() {
@@ -772,6 +1052,8 @@ pub fn run() {
 
             #[cfg(target_os = "windows")]
             let mut smtc_controller: Option<Arc<smtc::SmtcController>> = None;
+            #[cfg(target_os = "windows")]
+            let mut taskbar_toolbar: Option<Arc<taskbar::TaskbarToolbar>> = None;
 
             let saved_zoom_percent = engine
                 .get_ui_content_preferences()
@@ -804,6 +1086,12 @@ pub fn run() {
                             match smtc::SmtcController::attach(hwnd_raw, Arc::clone(&engine)) {
                                 Ok(ctrl) => smtc_controller = Some(Arc::new(ctrl)),
                                 Err(err) => tracing::warn!(%err, "Failed to attach Windows SMTC"),
+                            }
+                        }
+                        if is_main && taskbar_toolbar.is_none() {
+                            match taskbar::TaskbarToolbar::attach(hwnd_raw, app.handle().clone()) {
+                                Ok(tb) => taskbar_toolbar = Some(tb),
+                                Err(err) => tracing::warn!(%err, "Failed to attach Windows Taskbar Thumbnail Toolbar"),
                             }
                         }
                     }
@@ -855,6 +1143,27 @@ pub fn run() {
                 }
             });
 
+            let favorites_path = app
+                .path()
+                .app_local_data_dir()
+                .ok()
+                .map(|dir| dir.join("local_favorites.json"));
+            let favorites = Arc::new(favorites::FavoriteTracker::new(favorites_path));
+
+            // Warm remote YouTube Music liked songs in the background so Taskbar Button 0
+            // and Miniplayer immediately reflect accurate liked state on launch.
+            if engine.innertube.has_auth() {
+                let eng_for_likes = Arc::clone(&engine);
+                let favs_for_likes = Arc::clone(&favorites);
+                let app_for_likes = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(tracks) = eng_for_likes.get_liked_songs().await {
+                        favs_for_likes.set_remote_liked_tracks(&tracks);
+                        refresh_taskbar_toolbar(&app_for_likes);
+                    }
+                });
+            }
+
             let listen_together = Arc::new(bitchord_core::listen_together::ListenTogetherManager::new(
                 Arc::clone(&engine),
             ));
@@ -869,16 +1178,20 @@ pub fn run() {
                 engine,
                 listen_together,
                 apple_music,
+                favorites,
+                #[cfg(target_os = "windows")]
+                taskbar: taskbar_toolbar,
                 main_visible,
                 miniplayer_open,
             });
+            refresh_taskbar_toolbar(app.handle());
             if let Err(err) = setup_tray(app) {
                 tracing::error!(%err, "Continuing startup without system tray icon");
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 if window.label() == "main" {
                     // Keep background playback alive by hiding to Windows System Tray
                     // and suspending the main WebView2 renderer (normal taskbar minimize is untouched).
@@ -886,10 +1199,20 @@ pub fn run() {
                     hide_main_to_tray(window.app_handle());
                 }
             }
+            WindowEvent::Destroyed => {
+                if window.label() == "miniplayer" {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state.miniplayer_open.store(false, Ordering::Release);
+                    }
+                    tracing::info!("Miniplayer window destroyed and WebView2 released");
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
             commands::reveal_main_window,
+            commands::open_main_from_miniplayer,
             commands::open_youtube_login,
             commands::get_youtube_auth_status,
             commands::list_youtube_accounts,
@@ -913,6 +1236,9 @@ pub fn run() {
             commands::get_library_artists,
             commands::get_playlist_tracks,
             commands::set_track_liked,
+            commands::get_track_favorite_status,
+            commands::toggle_track_favorite,
+            commands::sync_local_favorites,
             commands::get_home_feed,
             commands::get_home_feed_continuation,
             commands::get_moods_and_genres,
@@ -1001,4 +1327,33 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_local_app_url;
+
+    #[test]
+    fn miniplayer_navigation_guard_allows_only_local_app_origins() {
+        for allowed in [
+            "tauri://localhost/index.html?window=miniplayer",
+            "http://tauri.localhost/index.html?window=miniplayer",
+            "https://tauri.localhost/index.html?window=miniplayer",
+            "http://localhost:1420/?window=miniplayer",
+            "http://127.0.0.1:1420/?window=miniplayer",
+        ] {
+            let url = tauri::Url::parse(allowed).unwrap();
+            assert!(is_allowed_local_app_url(&url), "expected allowed: {allowed}");
+        }
+
+        for blocked in [
+            "https://example.com/",
+            "https://tauri.localhost.evil.com/",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+        ] {
+            let url = tauri::Url::parse(blocked).unwrap();
+            assert!(!is_allowed_local_app_url(&url), "expected blocked: {blocked}");
+        }
+    }
 }

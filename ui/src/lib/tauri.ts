@@ -1267,9 +1267,51 @@ export async function getPlaylistTracks(browseId: string): Promise<Track[]> {
   return invoke<Track[]>('get_playlist_tracks', { browseId });
 }
 
+export interface FavoriteStatusPayload {
+  videoId: string;
+  liked: boolean;
+  signedIn: boolean;
+}
+
+export interface FavoriteChangedPayload {
+  videoId: string;
+  liked: boolean;
+  signedIn: boolean;
+  track: Track | null;
+}
+
+export interface FavoritesResyncPayload {
+  signedIn: boolean;
+  localFavorites: Track[];
+}
+
 export async function setTrackLiked(videoId: string, liked: boolean): Promise<void> {
   if (!isTauriRuntime() || !videoId.trim()) return;
   return invoke<void>('set_track_liked', { videoId, liked });
+}
+
+export async function getTrackFavoriteStatus(videoId: string): Promise<FavoriteStatusPayload> {
+  if (!isTauriRuntime() || !videoId.trim()) {
+    return { videoId, liked: false, signedIn: false };
+  }
+  return invoke<FavoriteStatusPayload>('get_track_favorite_status', { videoId });
+}
+
+export async function toggleTrackFavorite(track: Track): Promise<FavoriteChangedPayload> {
+  if (!isTauriRuntime()) {
+    return { videoId: track.videoId, liked: true, signedIn: false, track };
+  }
+  return invoke<FavoriteChangedPayload>('toggle_track_favorite', { track });
+}
+
+export async function syncLocalFavorites(tracks: Track[], replace = false): Promise<Track[]> {
+  if (!isTauriRuntime()) return tracks;
+  return invoke<Track[]>('sync_local_favorites', { tracks, replace });
+}
+
+export async function openMainFromMiniplayer(closeMiniplayer = true): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('open_main_from_miniplayer', { closeMiniplayer });
 }
 
 let previewDiscordSettings: DiscordRpcSettings = {
@@ -1689,6 +1731,27 @@ export async function listenQueueChanged(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<QueueTimeline>('player://queue-changed', (e) => handler(e.payload));
+}
+
+export async function listenFavoriteChanged(
+  handler: (payload: FavoriteChangedPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<FavoriteChangedPayload>('player://favorite-changed', (e) => handler(e.payload));
+}
+
+export async function listenFavoritesResync(
+  handler: (payload: FavoritesResyncPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<FavoritesResyncPayload>('player://favorites-resync', (e) => handler(e.payload));
+}
+
+export async function listenUiPreferencesChanged(
+  handler: (prefs: UiContentPreferences) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<UiContentPreferences>('ui://preferences-changed', (e) => handler(e.payload));
 }
 
 export async function listenYouTubeAuthChanged(

@@ -20,6 +20,7 @@ import {
   setMuted,
   setRepeatMode,
   setVolume,
+  syncLocalFavorites,
   togglePlayback,
   toggleShuffle as toggleShuffleIpc,
   type AudioFormatInfo,
@@ -352,6 +353,7 @@ interface PlayerStore {
   setStatsOpen: (open: boolean) => void;
   setTheme: (theme: ThemeMode) => void;
   clearPlaybackError: () => void;
+  setFavoriteTracks: (tracks: Track[]) => void;
   toggleFavoriteTrack: (track: Track) => void;
 
   /* Playback & Queue Commands */
@@ -793,6 +795,15 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
 
   clearPlaybackError: () => set({ playbackError: null }),
 
+  setFavoriteTracks: (tracks) => {
+    writeJson(FAVORITES_KEY, tracks);
+    writeJson(
+      FAVORITE_IDS_KEY,
+      tracks.map((t) => t.videoId),
+    );
+    set({ favoriteTracks: tracks });
+  },
+
   toggleFavoriteTrack: (track) =>
     set((state) => {
       const exists = state.favoriteTracks.some((t) => t.videoId === track.videoId);
@@ -804,6 +815,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
         FAVORITE_IDS_KEY,
         next.map((t) => t.videoId),
       );
+      void syncLocalFavorites(next, true).catch(() => {});
       return { favoriteTracks: next };
     }),
 

@@ -10,5 +10,8 @@
             : 'light'
           : 'dark';
     document.documentElement.setAttribute('data-theme', theme);
+    if (window.location.search.indexOf('window=miniplayer') !== -1) {
+      document.documentElement.setAttribute('data-window', 'miniplayer');
+    }
   } catch (e) {}
 })();
