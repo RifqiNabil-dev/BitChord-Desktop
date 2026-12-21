@@ -57,6 +57,8 @@ export function useProgressRefs({
 
     paint();
 
+    if (!enabled) return;
+
     const unsubscribe = subscribePlaybackClock(() => paint());
 
     let rafId = 0;

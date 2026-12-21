@@ -87,11 +87,17 @@ import {
   type UiContentPreferences,
 } from '@/lib/tauri';
 
+const GC_SHORT_MS = 2 * 60_000;
+const GC_MEDIUM_MS = 5 * 60_000;
+const GC_BROWSE_MS = 10 * 60_000;
+const MAX_HOME_FEED_PAGES = 8;
+
 export function useAppInfoQuery() {
   return useQuery({
     queryKey: ['app-info'],
     queryFn: getAppInfo,
     staleTime: 60_000,
+    gcTime: GC_MEDIUM_MS,
   });
 }
 
@@ -101,11 +107,14 @@ export function useHomeFeedQuery() {
     initialPageParam: null as string | null,
     queryFn: ({ pageParam }) =>
       pageParam ? getHomeFeedContinuation(pageParam) : getHomeFeed(),
-    getNextPageParam: (lastPage) =>
-      lastPage.continuation && lastPage.continuation.trim().length > 0
+    getNextPageParam: (lastPage, allPages) =>
+      allPages.length < MAX_HOME_FEED_PAGES &&
+      lastPage.continuation &&
+      lastPage.continuation.trim().length > 0
         ? lastPage.continuation
         : undefined,
     staleTime: 5 * 60_000,
+    gcTime: GC_BROWSE_MS,
     retry: 1,
   });
 }
@@ -114,7 +123,8 @@ export function useMoodsAndGenresQuery() {
   return useQuery({
     queryKey: ['moods-and-genres'],
     queryFn: getMoodsAndGenres,
-    staleTime: 15 * 60_000,
+    staleTime: 10 * 60_000,
+    gcTime: GC_BROWSE_MS,
     retry: 1,
   });
 }
@@ -124,6 +134,7 @@ export function useExploreFeedQuery() {
     queryKey: ['explore-feed'],
     queryFn: getExploreFeed,
     staleTime: 10 * 60_000,
+    gcTime: GC_BROWSE_MS,
     retry: 1,
   });
 }
@@ -137,7 +148,8 @@ export function useBrowseCategoryQuery(
     queryKey: ['browse-category', browseId, params ?? ''],
     queryFn: () => getBrowseCategory(browseId!, params, title),
     enabled: Boolean(browseId && browseId.trim().length > 0),
-    staleTime: 10 * 60_000,
+    staleTime: 5 * 60_000,
+    gcTime: GC_MEDIUM_MS,
     retry: 1,
   });
 }
@@ -149,6 +161,7 @@ export function useSearchSuggestionsQuery(query: string) {
     queryFn: () => getSearchSuggestions(trimmed),
     enabled: trimmed.length > 0,
     staleTime: 60_000,
+    gcTime: GC_SHORT_MS,
     retry: false,
   });
 }
@@ -160,6 +173,7 @@ export function useSearchTracksQuery(query: string, filter: SearchFilter) {
     queryFn: () => searchTracks(trimmed, filter),
     enabled: trimmed.length > 0,
     staleTime: 2 * 60_000,
+    gcTime: GC_MEDIUM_MS,
     retry: 1,
   });
 }
@@ -171,6 +185,7 @@ export function useSearchCatalogQuery(query: string, filter: SearchFilter) {
     queryFn: () => searchCatalog(trimmed, filter),
     enabled: trimmed.length > 0,
     staleTime: 2 * 60_000,
+    gcTime: GC_MEDIUM_MS,
     retry: 1,
   });
 }
@@ -180,7 +195,8 @@ export function useAlbumDetailQuery(browseId: string | null) {
     queryKey: ['album-detail', browseId],
     queryFn: () => getAlbumDetail(browseId!),
     enabled: Boolean(browseId && browseId.trim().length > 0),
-    staleTime: 10 * 60_000,
+    staleTime: 5 * 60_000,
+    gcTime: GC_MEDIUM_MS,
     retry: 1,
   });
 }
@@ -190,7 +206,8 @@ export function useArtistDetailQuery(browseId: string | null) {
     queryKey: ['artist-detail', browseId],
     queryFn: () => getArtistDetail(browseId!),
     enabled: Boolean(browseId && browseId.trim().length > 0),
-    staleTime: 10 * 60_000,
+    staleTime: 5 * 60_000,
+    gcTime: GC_MEDIUM_MS,
     retry: 1,
   });
 }
@@ -219,6 +236,7 @@ export function useTrackLyricsQuery(
       }),
     enabled: Boolean(videoId && title.trim().length > 0),
     staleTime: 10 * 60_000,
+    gcTime: GC_MEDIUM_MS,
     retry: 1,
   });
 }
@@ -377,6 +395,7 @@ export function useSpotifyPlaylistsQuery(enabled: boolean) {
     queryFn: listSpotifyPlaylists,
     enabled,
     staleTime: 5 * 60_000,
+    gcTime: GC_BROWSE_MS,
     retry: 1,
   });
 }
@@ -488,6 +507,7 @@ export function useUserPlaylistsQuery(enabled: boolean) {
     queryFn: getUserPlaylists,
     enabled,
     staleTime: 5 * 60_000,
+    gcTime: GC_BROWSE_MS,
     retry: 1,
   });
 }
@@ -498,6 +518,7 @@ export function useLikedSongsQuery(enabled: boolean) {
     queryFn: getLikedSongs,
     enabled,
     staleTime: 5 * 60_000,
+    gcTime: GC_BROWSE_MS,
     retry: 1,
   });
 }
@@ -508,6 +529,7 @@ export function useLibraryAlbumsQuery(enabled: boolean) {
     queryFn: getLibraryAlbums,
     enabled,
     staleTime: 5 * 60_000,
+    gcTime: GC_BROWSE_MS,
     retry: 1,
   });
 }
@@ -518,6 +540,7 @@ export function useLibraryArtistsQuery(enabled: boolean) {
     queryFn: getLibraryArtists,
     enabled,
     staleTime: 5 * 60_000,
+    gcTime: GC_BROWSE_MS,
     retry: 1,
   });
 }
@@ -528,6 +551,7 @@ export function usePlaylistTracksQuery(browseId: string | null) {
     queryFn: () => getPlaylistTracks(browseId!),
     enabled: Boolean(browseId && browseId.trim().length > 0),
     staleTime: 5 * 60_000,
+    gcTime: GC_MEDIUM_MS,
     retry: 1,
   });
 }
@@ -693,6 +717,7 @@ export function useLocalTracksQuery(filterNonMusic?: boolean) {
     queryKey: ['local-tracks', filterNonMusic ?? 'default'],
     queryFn: () => getLocalTracks(filterNonMusic),
     staleTime: 30_000,
+    gcTime: GC_MEDIUM_MS,
   });
 }
 
@@ -832,15 +857,15 @@ export function useUpdateLyricsSourcesConfigMutation() {
 
 /* ── Apple Music artwork & Listen Together ───────────────────────────────── */
 
-const APPLE_STALE_MS = 24 * 60 * 60 * 1000;
+const APPLE_CACHE_MS = GC_BROWSE_MS;
 
 export function useAppleArtistArtQuery(artistName: string | null | undefined, enabled: boolean) {
   return useQuery({
     queryKey: ['apple-artist-art', artistName?.trim().toLowerCase() ?? ''],
     queryFn: () => getAppleArtistArt(artistName as string),
     enabled: enabled && Boolean(artistName?.trim()),
-    staleTime: APPLE_STALE_MS,
-    gcTime: APPLE_STALE_MS,
+    staleTime: APPLE_CACHE_MS,
+    gcTime: APPLE_CACHE_MS,
     retry: false,
   });
 }
@@ -858,8 +883,8 @@ export function useAppleAlbumArtworkQuery(
     ],
     queryFn: () => getAppleAlbumArtwork(albumTitle as string, artistName ?? ''),
     enabled: enabled && Boolean(albumTitle?.trim()),
-    staleTime: APPLE_STALE_MS,
-    gcTime: APPLE_STALE_MS,
+    staleTime: APPLE_CACHE_MS,
+    gcTime: APPLE_CACHE_MS,
     retry: false,
   });
 }

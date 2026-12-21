@@ -63,7 +63,7 @@ function MotionVideo({
     const video = videoRef.current;
     if (!video) return;
     let cancelled = false;
-    let hls: { destroy: () => void } | null = null;
+    let hls: { stopLoad: () => void; detachMedia: () => void; destroy: () => void } | null = null;
     const isHls = /\.m3u8(\?|$)/i.test(src);
 
     const start = () => {
@@ -94,9 +94,15 @@ function MotionVideo({
 
     return () => {
       cancelled = true;
-      hls?.destroy();
+      if (hls) {
+        hls.stopLoad();
+        hls.detachMedia();
+        hls.destroy();
+        hls = null;
+      }
       video.pause();
       video.removeAttribute('src');
+      video.srcObject = null;
       video.load();
     };
   }, [src]);

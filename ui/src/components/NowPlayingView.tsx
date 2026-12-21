@@ -47,18 +47,31 @@ function AmbientMeshBackdrop({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const phaseRef = useRef(0);
 
+  // Capture canvas node at mount so unmount cleanup reliably releases the 2D backing store
+  // even when paused or when reduced-motion prevented the rAF loop from starting.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    return () => {
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      ctx?.clearRect(0, 0, canvas.width, canvas.height);
+      canvas.width = 0;
+      canvas.height = 0;
+    };
+  }, []);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     // Tiny backing store; CSS bilinear upscaling smooths the gradients at a fraction of the fill cost.
     const w = 64;
     const h = 36;
-    canvas.width = w;
-    canvas.height = h;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
 
     const drawFrame = (t: number) => {
       ctx.fillStyle = rgbStr(backdrop.deep, 1);
@@ -99,8 +112,6 @@ function AmbientMeshBackdrop({
 
     drawFrame(phaseRef.current);
 
-    if (!active || reducedMotion) return;
-
     let rafId = 0;
     let lastRender = performance.now();
     const minFrameMs = 1000 / 15; // Slow ambient drift capped at 15 FPS
@@ -113,10 +124,10 @@ function AmbientMeshBackdrop({
     };
 
     const startLoop = () => {
-      if (rafId || document.hidden) return;
+      if (rafId || !active || document.hidden || reducedMotionQuery.matches) return;
       lastRender = performance.now();
       const loop = (now: number) => {
-        if (document.hidden) {
+        if (document.hidden || reducedMotionQuery.matches) {
           rafId = 0;
           return;
         }
@@ -131,20 +142,22 @@ function AmbientMeshBackdrop({
       rafId = window.requestAnimationFrame(loop);
     };
 
-    const onVisibilityChange = () => {
-      if (document.hidden) {
+    const onVisibilityOrMotionChange = () => {
+      if (document.hidden || reducedMotionQuery.matches) {
         stopLoop();
       } else {
         startLoop();
       }
     };
 
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('visibilitychange', onVisibilityOrMotionChange);
+    reducedMotionQuery.addEventListener('change', onVisibilityOrMotionChange);
     startLoop();
 
     return () => {
       stopLoop();
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('visibilitychange', onVisibilityOrMotionChange);
+      reducedMotionQuery.removeEventListener('change', onVisibilityOrMotionChange);
     };
   }, [backdrop, active]);
 
@@ -204,9 +217,30 @@ const NowPlayingVolumeControl = memo(function NowPlayingVolumeControl() {
   );
 });
 
+type RightPaneMode = 'lyrics' | 'queue' | null;
+
+/**
+ * Thin shell that only subscribes to `nowPlayingOpen` so closing Full-Screen Now Playing
+ * completely unmounts `NowPlayingOverlay` (canvas, video, progress refs, lyrics timers,
+ * and Zustand selectors) with zero dangling listeners or timers.
+ */
 export function NowPlayingView() {
-  const { t } = useI18n();
   const nowPlayingOpen = usePlayerStore((s) => s.nowPlayingOpen);
+  const [rightPane, setRightPane] = useState<RightPaneMode>('lyrics');
+
+  if (!nowPlayingOpen) return null;
+
+  return <NowPlayingOverlay rightPane={rightPane} setRightPane={setRightPane} />;
+}
+
+function NowPlayingOverlay({
+  rightPane,
+  setRightPane,
+}: {
+  rightPane: RightPaneMode;
+  setRightPane: React.Dispatch<React.SetStateAction<RightPaneMode>>;
+}) {
+  const { t } = useI18n();
   const setNowPlayingOpen = usePlayerStore((s) => s.setNowPlayingOpen);
   const setStatsOpen = usePlayerStore((s) => s.setStatsOpen);
 
@@ -222,8 +256,6 @@ export function NowPlayingView() {
   const toggleQueueShuffle = usePlayerStore((s) => s.toggleQueueShuffle);
   const openAlbum = usePlayerStore((s) => s.openAlbum);
 
-  const [rightPane, setRightPane] = useState<'lyrics' | 'queue' | null>('lyrics');
-
   const track = playback.currentTrack;
   const isPlaying = playback.status === 'playing';
   const isLoading = playback.status === 'buffering';
@@ -235,16 +267,14 @@ export function NowPlayingView() {
   const { data: appleArtwork } = useAppleAlbumArtworkQuery(
     track?.albumName ?? track?.title,
     track?.artist,
-    nowPlayingOpen && appleAnimatedArtwork && Boolean(track),
+    appleAnimatedArtwork && Boolean(track),
   );
 
   const { barRef, elapsedRef, remainingRef } = useProgressRefs({
     playing: isPlaying,
-    enabled: nowPlayingOpen && Boolean(track),
+    enabled: Boolean(track),
     fallbackDurationMs: durationMs,
   });
-
-  if (!nowPlayingOpen) return null;
 
   const handleScrub = (e: React.MouseEvent<HTMLDivElement>) => {
     if (durationMs <= 0) return;
@@ -346,7 +376,7 @@ export function NowPlayingView() {
                     ? (highestArtwork(track.thumbnailUrl) ?? track.thumbnailUrl)
                     : null)
                 }
-                active={nowPlayingOpen && appleAnimatedArtwork && isPlaying}
+                active={appleAnimatedArtwork && isPlaying}
                 className="absolute inset-0 h-full w-full object-cover"
               />
             </div>

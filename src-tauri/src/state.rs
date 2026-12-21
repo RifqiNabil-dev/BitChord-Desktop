@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -12,6 +13,11 @@ pub struct AppState {
     pub engine: Arc<PlayerEngine>,
     pub listen_together: Arc<ListenTogetherManager>,
     pub apple_music: AppleMusicClient,
+    /// `true` while the `"main"` window is active (including normal taskbar minimize so
+    /// Taskbar live preview stays alive); `false` only while hidden in the System Tray.
+    pub main_visible: Arc<AtomicBool>,
+    /// `true` while the Phase 2 `"miniplayer"` window is open and receiving player events.
+    pub miniplayer_open: Arc<AtomicBool>,
 }
 
 /// Serializable IPC error boundary mapped from `bitchord_core::CoreError`.

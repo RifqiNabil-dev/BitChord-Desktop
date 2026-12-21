@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,14 +51,48 @@ fn init_engine(app: &tauri::AppHandle) -> Arc<PlayerEngine> {
     Arc::new(PlayerEngine::new_in_memory().expect("failed to initialize in-memory PlayerEngine"))
 }
 
+fn emit_to_main_if_visible<S: serde::Serialize + Clone>(
+    app: &tauri::AppHandle,
+    main_visible: &AtomicBool,
+    event: &str,
+    payload: S,
+) {
+    if main_visible.load(Ordering::Acquire) {
+        let _ = app.emit_to("main", event, payload);
+    }
+}
+
+fn emit_to_active_player_windows<S: serde::Serialize + Clone>(
+    app: &tauri::AppHandle,
+    main_visible: &AtomicBool,
+    miniplayer_open: &AtomicBool,
+    event: &str,
+    payload: S,
+) {
+    let to_main = main_visible.load(Ordering::Acquire);
+    let to_mini = miniplayer_open.load(Ordering::Acquire);
+    if to_main && to_mini {
+        let _ = app.emit_to("main", event, payload.clone());
+        let _ = app.emit_to("miniplayer", event, payload);
+    } else if to_main {
+        let _ = app.emit_to("main", event, payload);
+    } else if to_mini {
+        let _ = app.emit_to("miniplayer", event, payload);
+    }
+}
+
 fn spawn_event_bridge(
     app: tauri::AppHandle,
     engine: Arc<PlayerEngine>,
+    main_visible: Arc<AtomicBool>,
+    miniplayer_open: Arc<AtomicBool>,
     #[cfg(target_os = "windows")] smtc_controller: Option<Arc<smtc::SmtcController>>,
 ) {
     let mut rx = engine.subscribe();
     let app_for_events = app.clone();
     let engine_for_events = Arc::clone(&engine);
+    let main_visible_for_events = Arc::clone(&main_visible);
+    let miniplayer_open_for_events = Arc::clone(&miniplayer_open);
     tauri::async_runtime::spawn(async move {
         loop {
             match rx.recv().await {
@@ -68,7 +103,13 @@ fn spawn_event_bridge(
                         if let Some(ref ctrl) = smtc_controller {
                             ctrl.update_status(payload.status);
                         }
-                        let _ = app_for_events.emit("player://state-changed", payload);
+                        emit_to_active_player_windows(
+                            &app_for_events,
+                            &main_visible_for_events,
+                            &miniplayer_open_for_events,
+                            "player://state-changed",
+                            payload,
+                        );
                         if is_playing {
                             let eng = Arc::clone(&engine_for_events);
                             tauri::async_runtime::spawn(async move {
@@ -83,12 +124,20 @@ fn spawn_event_bridge(
                         if let Some(ref ctrl) = smtc_controller {
                             ctrl.update_track(payload.as_ref());
                         }
-                        let _ = app_for_events.emit("player://track-changed", payload);
+                        emit_to_active_player_windows(
+                            &app_for_events,
+                            &main_visible_for_events,
+                            &miniplayer_open_for_events,
+                            "player://track-changed",
+                            payload,
+                        );
                     }
                     EngineEvent::TrackEnded(payload) => {
                         // Automatically advance and play the next track in Up Next when available.
                         let eng = Arc::clone(&engine_for_events);
                         let app_next = app_for_events.clone();
+                        let main_vis_next = Arc::clone(&main_visible_for_events);
+                        let mini_open_next = Arc::clone(&miniplayer_open_for_events);
                         #[cfg(target_os = "windows")]
                         let smtc_next = smtc_controller.clone();
                         tauri::async_runtime::spawn(async move {
@@ -99,7 +148,13 @@ fn spawn_event_bridge(
                                     if let Some(ref ctrl) = smtc_next {
                                         ctrl.update_status(payload.status);
                                     }
-                                    let _ = app_next.emit("player://state-changed", payload);
+                                    emit_to_active_player_windows(
+                                        &app_next,
+                                        &main_vis_next,
+                                        &mini_open_next,
+                                        "player://state-changed",
+                                        payload,
+                                    );
                                 }
                                 Err(err) => {
                                     tracing::warn!(
@@ -110,7 +165,13 @@ fn spawn_event_bridge(
                                     if let Some(ref ctrl) = smtc_next {
                                         ctrl.update_status(payload.status);
                                     }
-                                    let _ = app_next.emit("player://state-changed", payload);
+                                    emit_to_active_player_windows(
+                                        &app_next,
+                                        &main_vis_next,
+                                        &mini_open_next,
+                                        "player://state-changed",
+                                        payload,
+                                    );
                                 }
                             }
                         });
@@ -120,44 +181,88 @@ fn spawn_event_bridge(
                         if let Some(ref ctrl) = smtc_controller {
                             ctrl.update_status(state.status);
                         }
-                        let _ = app_for_events.emit("player://state-changed", state);
-                        let _ = app_for_events.emit(
+                        emit_to_active_player_windows(
+                            &app_for_events,
+                            &main_visible_for_events,
+                            &miniplayer_open_for_events,
+                            "player://state-changed",
+                            state,
+                        );
+                        emit_to_main_if_visible(
+                            &app_for_events,
+                            &main_visible_for_events,
                             "player://playback-error",
                             serde_json::json!({ "message": message }),
                         );
                     }
                     EngineEvent::PlaybackNotice(payload) => {
-                        let _ = app_for_events.emit("player://playback-notice", payload);
+                        emit_to_main_if_visible(
+                            &app_for_events,
+                            &main_visible_for_events,
+                            "player://playback-notice",
+                            payload,
+                        );
                     }
                     EngineEvent::Progress {
                         position_ms,
                         duration_ms,
                     } => {
-                        let _ = app_for_events.emit(
-                            "player://progress",
-                            serde_json::json!({
-                                "positionMs": position_ms,
-                                "durationMs": duration_ms,
-                            }),
-                        );
+                        if main_visible_for_events.load(Ordering::Acquire)
+                            || miniplayer_open_for_events.load(Ordering::Acquire)
+                        {
+                            emit_to_active_player_windows(
+                                &app_for_events,
+                                &main_visible_for_events,
+                                &miniplayer_open_for_events,
+                                "player://progress",
+                                serde_json::json!({
+                                    "positionMs": position_ms,
+                                    "durationMs": duration_ms,
+                                }),
+                            );
+                        }
                     }
                     EngineEvent::VolumeChanged { volume, muted } => {
-                        let _ = app_for_events.emit(
-                            "player://volume-changed",
-                            serde_json::json!({
-                                "volume": volume,
-                                "muted": muted,
-                            }),
-                        );
+                        if main_visible_for_events.load(Ordering::Acquire)
+                            || miniplayer_open_for_events.load(Ordering::Acquire)
+                        {
+                            emit_to_active_player_windows(
+                                &app_for_events,
+                                &main_visible_for_events,
+                                &miniplayer_open_for_events,
+                                "player://volume-changed",
+                                serde_json::json!({
+                                    "volume": volume,
+                                    "muted": muted,
+                                }),
+                            );
+                        }
                     }
                     EngineEvent::AudioFormatChanged(payload) => {
-                        let _ = app_for_events.emit("player://audio-format-changed", payload);
+                        emit_to_active_player_windows(
+                            &app_for_events,
+                            &main_visible_for_events,
+                            &miniplayer_open_for_events,
+                            "player://audio-format-changed",
+                            payload,
+                        );
                     }
                     EngineEvent::PaletteChanged(payload) => {
-                        let _ = app_for_events.emit("player://palette-changed", payload);
+                        emit_to_active_player_windows(
+                            &app_for_events,
+                            &main_visible_for_events,
+                            &miniplayer_open_for_events,
+                            "player://palette-changed",
+                            payload,
+                        );
                     }
                     EngineEvent::QueueChanged(payload) => {
-                        let _ = app_for_events.emit("player://queue-changed", &payload);
+                        emit_to_main_if_visible(
+                            &app_for_events,
+                            &main_visible_for_events,
+                            "player://queue-changed",
+                            &payload,
+                        );
                         // Keep the Standby Deck pre-buffered with the next track (including AutoPlay)
                         // for gapless / crossfaded transitions whenever playback is active.
                         let status = engine_for_events.playback_state().status;
@@ -171,19 +276,34 @@ fn spawn_event_bridge(
                         }
                     }
                     EngineEvent::YouTubeAuthChanged(payload) => {
-                        let _ = app_for_events.emit("auth://youtube-changed", payload);
+                        let _ = app_for_events.emit_to("main", "auth://youtube-changed", payload);
                     }
                     EngineEvent::SpotifyAuthChanged(payload) => {
-                        let _ = app_for_events.emit("auth://spotify-changed", payload);
+                        let _ = app_for_events.emit_to("main", "auth://spotify-changed", payload);
                     }
                     EngineEvent::SpotifySyncProgress(payload) => {
-                        let _ = app_for_events.emit("spotify://sync-progress", payload);
+                        emit_to_main_if_visible(
+                            &app_for_events,
+                            &main_visible_for_events,
+                            "spotify://sync-progress",
+                            payload,
+                        );
                     }
                     EngineEvent::DiscordStatusChanged(payload) => {
-                        let _ = app_for_events.emit("discord://status-changed", payload);
+                        emit_to_main_if_visible(
+                            &app_for_events,
+                            &main_visible_for_events,
+                            "discord://status-changed",
+                            payload,
+                        );
                     }
                     EngineEvent::ListenTogetherChanged(payload) => {
-                        let _ = app_for_events.emit("listen-together://changed", payload);
+                        emit_to_main_if_visible(
+                            &app_for_events,
+                            &main_visible_for_events,
+                            "listen-together://changed",
+                            payload,
+                        );
                     }
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -194,27 +314,227 @@ fn spawn_event_bridge(
         }
     });
 
-    // Lightweight 100ms sample-clock progress emitter while playing so the frontend stays synced
-    // with high precision for synced lyrics without polling IPC commands aggressively.
+    // Lightweight 100ms sample-clock progress emitter while playing so visible windows stay synced
+    // with high precision for synced lyrics without waking a suspended main WebView2 in the tray.
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_emitted_pos: u64 = u64::MAX;
         loop {
             ticker.tick().await;
+            // Always sample playback_state() so background history checkpoints continue uninterrupted.
             let st = engine.playback_state();
             if st.status == PlaybackStatus::Playing && st.position_ms != last_emitted_pos {
                 last_emitted_pos = st.position_ms;
-                let _ = app.emit(
-                    "player://progress",
-                    serde_json::json!({
-                        "positionMs": st.position_ms,
-                        "durationMs": st.duration_ms,
-                    }),
-                );
+                let to_main = main_visible.load(Ordering::Acquire);
+                let to_mini = miniplayer_open.load(Ordering::Acquire);
+                if !to_main && !to_mini {
+                    continue;
+                }
+                let payload = serde_json::json!({
+                    "positionMs": st.position_ms,
+                    "durationMs": st.duration_ms,
+                });
+                if to_main && to_mini {
+                    let _ = app.emit_to("main", "player://progress", payload.clone());
+                    let _ = app.emit_to("miniplayer", "player://progress", payload);
+                } else if to_main {
+                    let _ = app.emit_to("main", "player://progress", payload);
+                } else {
+                    let _ = app.emit_to("miniplayer", "player://progress", payload);
+                }
             }
         }
     });
+}
+
+#[cfg(target_os = "windows")]
+fn suspend_main_webview(win: &tauri::WebviewWindow, main_visible: Arc<AtomicBool>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows_core::Interface;
+
+    if let Err(err) = win.with_webview(move |webview| {
+        // Bail out if the user already restored the window before this UI-thread closure ran.
+        if main_visible.load(Ordering::Acquire) {
+            tracing::debug!("Skipping main WebView2 suspend because window is visible again");
+            return;
+        }
+
+        let controller = webview.controller();
+        if let Err(err) = unsafe { controller.SetIsVisible(false) } {
+            tracing::warn!(%err, "ICoreWebView2Controller::SetIsVisible(false) failed");
+        }
+
+        match unsafe { controller.CoreWebView2() } {
+            Ok(core) => match core.cast::<ICoreWebView2_3>() {
+                Ok(webview3) => {
+                    let visible_flag = Arc::clone(&main_visible);
+                    let controller_for_cb = controller.clone();
+                    let webview3_for_cb = webview3.clone();
+                    let handler = TrySuspendCompletedHandler::create(Box::new(
+                        move |hr_res, is_successful| {
+                            match hr_res {
+                                Ok(()) => {
+                                    tracing::debug!(
+                                        is_successful,
+                                        "Main WebView2 TrySuspend completed"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        %err,
+                                        "Main WebView2 TrySuspend completion reported error"
+                                    );
+                                }
+                            }
+                            // Handle rapid hide -> restore race while TrySuspend was in flight.
+                            if visible_flag.load(Ordering::Acquire) {
+                                tracing::debug!(
+                                    "Main window restored during TrySuspend; resuming WebView2 immediately"
+                                );
+                                unsafe {
+                                    if let Err(err) = webview3_for_cb.Resume() {
+                                        tracing::warn!(
+                                            %err,
+                                            "ICoreWebView2_3::Resume() after race failed"
+                                        );
+                                    }
+                                    if let Err(err) = controller_for_cb.SetIsVisible(true) {
+                                        tracing::warn!(
+                                            %err,
+                                            "ICoreWebView2Controller::SetIsVisible(true) after race failed"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                    ));
+
+                    if let Err(err) = unsafe { webview3.TrySuspend(&handler) } {
+                        tracing::warn!(%err, "ICoreWebView2_3::TrySuspend failed");
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        %err,
+                        "ICoreWebView2_3 interface unavailable; skipping TrySuspend"
+                    );
+                }
+            },
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "ICoreWebView2Controller::CoreWebView2 failed during suspend"
+                );
+            }
+        }
+    }) {
+        tracing::warn!(%err, "Failed to schedule main WebView2 suspend via with_webview");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resume_main_webview(win: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use windows_core::Interface;
+
+    if let Err(err) = win.with_webview(|webview| {
+        let controller = webview.controller();
+        unsafe {
+            match controller.CoreWebView2() {
+                Ok(core) => match core.cast::<ICoreWebView2_3>() {
+                    Ok(webview3) => {
+                        if let Err(err) = webview3.Resume() {
+                            tracing::debug!(%err, "ICoreWebView2_3::Resume() returned error");
+                        } else {
+                            tracing::debug!("Main WebView2 resumed");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            %err,
+                            "ICoreWebView2_3 interface unavailable during resume"
+                        );
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "ICoreWebView2Controller::CoreWebView2 failed during resume"
+                    );
+                }
+            }
+
+            if let Err(err) = controller.SetIsVisible(true) {
+                tracing::warn!(%err, "ICoreWebView2Controller::SetIsVisible(true) failed");
+            }
+        }
+    }) {
+        tracing::warn!(%err, "Failed to schedule main WebView2 resume via with_webview");
+    }
+}
+
+fn emit_main_resync(app: &tauri::AppHandle, engine: &PlayerEngine) {
+    let st = engine.playback_state();
+    // Emit track-changed before state-changed/progress so applyTrackChanged() does not
+    // overwrite the live playback clock position with 0ms.
+    let _ = app.emit_to("main", "player://track-changed", st.current_track.clone());
+    let _ = app.emit_to("main", "player://state-changed", &st);
+    let _ = app.emit_to(
+        "main",
+        "player://progress",
+        serde_json::json!({
+            "positionMs": st.position_ms,
+            "durationMs": st.duration_ms,
+        }),
+    );
+    let _ = app.emit_to("main", "player://audio-format-changed", st.audio_format.clone());
+    let _ = app.emit_to("main", "player://queue-changed", engine.queue_snapshot());
+}
+
+/// Hide the `"main"` window to the Windows System Tray and suspend its WebView2 renderer
+/// while keeping native WASAPI audio, SMTC, Discord RPC, and AutoPlay running uninterrupted.
+pub(crate) fn hide_main_to_tray(app: &tauri::AppHandle) {
+    let main_visible = app
+        .try_state::<AppState>()
+        .map(|s| Arc::clone(&s.main_visible));
+    if let Some(ref flag) = main_visible {
+        flag.store(false, Ordering::Release);
+    }
+
+    if let Some(win) = app.get_webview_window("main") {
+        if let Err(err) = win.hide() {
+            tracing::warn!(%err, "Failed to hide main window to System Tray");
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(flag) = main_visible {
+            suspend_main_webview(&win, flag);
+        }
+    }
+}
+
+/// Restore the `"main"` window from the System Tray (or taskbar/single-instance activation),
+/// resume its WebView2 renderer, and push an immediate one-shot playback resync.
+pub(crate) fn restore_main_window(app: &tauri::AppHandle) {
+    let state = app.try_state::<AppState>();
+    if let Some(ref st) = state {
+        st.main_visible.store(true, Ordering::Release);
+    }
+
+    if let Some(win) = app.get_webview_window("main") {
+        #[cfg(target_os = "windows")]
+        resume_main_webview(&win);
+
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+
+        if let Some(ref st) = state {
+            emit_main_resync(app, &st.engine);
+        }
+    }
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -228,14 +548,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "toggle" => {
                 if let Some(win) = app.get_webview_window("main") {
-                    if win.is_visible().unwrap_or(false) {
-                        let _ = win.hide();
+                    let visible = win.is_visible().unwrap_or(false);
+                    let minimized = win.is_minimized().unwrap_or(false);
+                    if visible && !minimized {
+                        hide_main_to_tray(app);
                     } else {
-                        if win.is_minimized().unwrap_or(false) {
-                            let _ = win.unminimize();
-                        }
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        restore_main_window(app);
                     }
                 }
             }
@@ -255,13 +573,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                if let Some(win) = tray.app_handle().get_webview_window("main") {
-                    if win.is_minimized().unwrap_or(false) {
-                        let _ = win.unminimize();
-                    }
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                restore_main_window(tray.app_handle());
             }
         });
 
@@ -413,6 +725,10 @@ fn log_win32_window_geometry(hwnd_raw: isize, source: &'static str, is_maximized
 }
 
 pub(crate) fn reveal_main_window_impl(win: &tauri::WebviewWindow, source: &'static str) {
+    if let Some(state) = win.app_handle().try_state::<AppState>() {
+        state.main_visible.store(true, Ordering::Release);
+    }
+
     if win.is_visible().unwrap_or(false) {
         return;
     }
@@ -495,12 +811,18 @@ pub fn run() {
                 }
             }
 
+            let main_visible = Arc::new(AtomicBool::new(true));
+            let miniplayer_open = Arc::new(AtomicBool::new(false));
+
             // Safety fallback: reveal the main window if the frontend fails to invoke reveal_main_window.
             let app_handle_fallback = app.handle().clone();
+            let main_visible_fallback = Arc::clone(&main_visible);
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(3000)).await;
                 if let Some(win) = app_handle_fallback.get_webview_window("main") {
-                    if !win.is_visible().unwrap_or(false) {
+                    if main_visible_fallback.load(Ordering::Acquire)
+                        && !win.is_visible().unwrap_or(false)
+                    {
                         tracing::warn!(
                             "Main window still hidden after 3000ms; showing via Rust fallback"
                         );
@@ -510,9 +832,20 @@ pub fn run() {
             });
 
             #[cfg(target_os = "windows")]
-            spawn_event_bridge(app.handle().clone(), Arc::clone(&engine), smtc_controller);
+            spawn_event_bridge(
+                app.handle().clone(),
+                Arc::clone(&engine),
+                Arc::clone(&main_visible),
+                Arc::clone(&miniplayer_open),
+                smtc_controller,
+            );
             #[cfg(not(target_os = "windows"))]
-            spawn_event_bridge(app.handle().clone(), Arc::clone(&engine));
+            spawn_event_bridge(
+                app.handle().clone(),
+                Arc::clone(&engine),
+                Arc::clone(&main_visible),
+                Arc::clone(&miniplayer_open),
+            );
 
             // Restore last persisted playback session (paused) with ATV resolution before add-on lookup.
             let engine_for_restore = Arc::clone(&engine);
@@ -536,6 +869,8 @@ pub fn run() {
                 engine,
                 listen_together,
                 apple_music,
+                main_visible,
+                miniplayer_open,
             });
             if let Err(err) = setup_tray(app) {
                 tracing::error!(%err, "Continuing startup without system tray icon");
@@ -545,9 +880,10 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
-                    // Keep background playback alive by minimizing/hiding to Windows System Tray.
-                    let _ = window.hide();
+                    // Keep background playback alive by hiding to Windows System Tray
+                    // and suspending the main WebView2 renderer (normal taskbar minimize is untouched).
                     api.prevent_close();
+                    hide_main_to_tray(window.app_handle());
                 }
             }
         })
