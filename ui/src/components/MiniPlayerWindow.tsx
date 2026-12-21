@@ -119,12 +119,16 @@ export function MiniPlayerWindow() {
   const [isLiked, setIsLiked] = useState<boolean>(false);
   const [isScrubbing, setIsScrubbing] = useState<boolean>(false);
   const [volumeOpen, setVolumeOpen] = useState<boolean>(false);
+  const [draggingVolume, setDraggingVolume] = useState<boolean>(false);
+  const [volumeFocused, setVolumeFocused] = useState<boolean>(false);
   const [prevPulse, setPrevPulse] = useState<number>(0);
   const [nextPulse, setNextPulse] = useState<number>(0);
   const [shufflePulse, setShufflePulse] = useState<number>(0);
   const [repeatPulse, setRepeatPulse] = useState<number>(0);
 
   const scrubberRef = useRef<HTMLDivElement>(null);
+  const volumeTrackRef = useRef<HTMLDivElement>(null);
+  const draggingVolumeRef = useRef<boolean>(false);
   const barRef = useRef<HTMLDivElement>(null);
   const elapsedRef = useRef<HTMLSpanElement>(null);
   const durationRef = useRef<HTMLSpanElement>(null);
@@ -538,6 +542,52 @@ export function MiniPlayerWindow() {
     return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
   };
 
+  const volumeRatioFromClientX = (clientX: number): number => {
+    const rect = volumeTrackRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return volumeRef.current;
+    return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+  };
+
+  const handleVolumePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    draggingVolumeRef.current = true;
+    setDraggingVolume(true);
+    dispatchVolume(volumeRatioFromClientX(e.clientX));
+  };
+
+  const handleVolumePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingVolumeRef.current) return;
+    dispatchVolume(volumeRatioFromClientX(e.clientX));
+  };
+
+  const handleVolumePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingVolumeRef.current) return;
+    draggingVolumeRef.current = false;
+    setDraggingVolume(false);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleVolumeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const current = mutedRef.current ? 0 : volumeRef.current;
+    let next: number | null = null;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next = current + 0.05;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next = current - 0.05;
+    else if (e.key === 'PageUp') next = current + 0.1;
+    else if (e.key === 'PageDown') next = current - 0.1;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = 1;
+    if (next !== null) {
+      e.preventDefault();
+      e.stopPropagation();
+      dispatchVolume(next);
+    }
+  };
+
   const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const dur = clockRef.current.durationMs;
     if (dur <= 0) return;
@@ -606,6 +656,8 @@ export function MiniPlayerWindow() {
   const isPlaying = status === 'playing';
   const isLoading = status === 'buffering';
   const volumeLevel = muted ? 0 : volume;
+  const volumePercent = Math.round(volumeLevel * 100);
+  const isVolumeExpanded = volumeOpen || draggingVolume || volumeFocused;
   const artworkSrc = track?.thumbnailUrl
     ? (sizedArtwork(track.thumbnailUrl, 480) ?? highestArtwork(track.thumbnailUrl) ?? track.thumbnailUrl)
     : null;
@@ -617,7 +669,7 @@ export function MiniPlayerWindow() {
 
   return (
     <div
-      className={`relative flex h-full w-full flex-col overflow-hidden rounded-[10px] select-none transition-[background] duration-500 ${
+      className={`group/mini relative flex h-full w-full flex-col overflow-hidden rounded-[10px] select-none transition-[background] duration-500 ${
         isDark
           ? 'border border-white/12 text-[var(--systemPrimary)]'
           : 'border border-black/10 text-[var(--systemPrimary)]'
@@ -638,39 +690,46 @@ export function MiniPlayerWindow() {
       <div onPointerDown={startResize('SouthWest')} className="fixed bottom-0 left-0 z-50 size-2.5 cursor-sw-resize" />
       <div onPointerDown={startResize('SouthEast')} className="fixed right-0 bottom-0 z-50 size-2.5 cursor-se-resize" />
 
-      {/* Top Slim Drag Bar */}
+      {/* Auto-Hide Overlay Top Drag Bar & Close Button */}
       <header
         data-tauri-drag-region
-        className="relative z-20 flex h-7 shrink-0 items-center justify-between px-2"
+        className="group/topbar absolute inset-x-0 top-0 z-30 h-9"
       >
-        <div data-tauri-drag-region className="size-6 shrink-0" />
+        <div
+          className="pointer-events-none absolute inset-x-0 top-0 h-12 bg-gradient-to-b from-black/60 via-black/25 to-transparent opacity-0 transition-opacity duration-200 group-hover/mini:opacity-100 group-focus-within/topbar:opacity-100 group-has-[:focus-visible]/mini:opacity-100"
+          aria-hidden="true"
+        />
         <div
           data-tauri-drag-region
-          className="flex flex-1 items-center justify-center py-2"
-          title={t('miniTitle')}
+          className="relative flex h-full items-center justify-between px-3.5 pt-2 opacity-0 transition-opacity duration-200 group-hover/mini:opacity-100 group-focus-within/topbar:opacity-100 group-has-[:focus-visible]/mini:opacity-100"
         >
-          <span
+          <div data-tauri-drag-region className="size-6 shrink-0" />
+          <div
             data-tauri-drag-region
-            className="h-1 w-8 rounded-full bg-[var(--systemTertiary)]/50 transition-colors"
-            aria-hidden="true"
-          />
+            className="flex flex-1 items-center justify-center py-1.5"
+          >
+            <span
+              data-tauri-drag-region
+              className="h-1 w-8 rounded-full bg-white/75 shadow-[0_1px_3px_rgba(0,0,0,0.5)]"
+              aria-hidden="true"
+            />
+          </div>
+          <button
+            type="button"
+            data-tauri-drag-region="false"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={handleClose}
+            aria-label={t('miniClose')}
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-white/90 drop-shadow-[0_1px_3px_rgba(0,0,0,0.65)] transition-colors hover:bg-[#c42b1c] hover:text-white"
+          >
+            <X className="size-3.5" strokeWidth={2.2} />
+          </button>
         </div>
-        <button
-          type="button"
-          data-tauri-drag-region="false"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={handleClose}
-          aria-label={t('miniClose')}
-          title={t('miniClose')}
-          className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-[var(--systemSecondary)] transition-colors hover:bg-[#c42b1c] hover:text-white"
-        >
-          <X className="size-3.5" strokeWidth={2.2} />
-        </button>
       </header>
 
       {/* Full-Bleed Rounded Artwork Stage + Hover Controls Overlay */}
       <div
-        className="group/stage relative mx-2.5 min-h-0 flex-1 overflow-hidden rounded-[10px] bg-[var(--genericJoeColor)] shadow-[0_8px_24px_rgba(0,0,0,0.34)] artwork-stroke"
+        className="group/stage relative mx-2.5 mt-2.5 min-h-0 flex-1 overflow-hidden rounded-[10px] bg-[var(--genericJoeColor)] shadow-[0_8px_24px_rgba(0,0,0,0.34)] artwork-stroke"
         onWheel={(e) => {
           e.preventDefault();
           dispatchVolume(volumeRef.current + (e.deltaY < 0 ? 0.05 : -0.05));
@@ -693,75 +752,117 @@ export function MiniPlayerWindow() {
 
         {/* Dark Gradient Scrim + Centered Transport Overlay */}
         <div
-          className={`absolute inset-0 flex flex-col justify-between bg-gradient-to-t from-black/80 via-black/48 to-black/40 p-2.5 text-white transition-opacity duration-200 ${
-            !track || !isPlaying
+          className={`absolute inset-0 bg-black/45 text-white transition-opacity duration-200 ${
+            !track || !isPlaying || draggingVolume
               ? 'opacity-100'
               : 'opacity-0 group-hover/stage:opacity-100 focus-within:opacity-100'
           }`}
+          style={{
+            backgroundImage:
+              'radial-gradient(circle at 50% 52%, rgba(0, 0, 0, 0.26) 0%, rgba(0, 0, 0, 0.08) 54%, rgba(0, 0, 0, 0.28) 100%), linear-gradient(to top, rgba(0, 0, 0, 0.56) 0%, rgba(0, 0, 0, 0.14) 50%, rgba(0, 0, 0, 0.30) 100%)',
+          }}
         >
-          {/* Overlay Top Row: Volume + Open Main Window */}
-          <div className="flex items-center justify-between gap-2">
+          {/* Overlay Top Row: Volume + Open Main Window (offset below auto-hide top drag strip) */}
+          <div className="absolute inset-x-2.5 top-8 z-10 flex items-center justify-between gap-2">
             <div
-              className="flex items-center gap-1.5 rounded-full bg-black/45 px-1.5 py-1 backdrop-blur-md"
+              data-tauri-drag-region="false"
+              onPointerDown={(e) => e.stopPropagation()}
               onPointerEnter={() => setVolumeOpen(true)}
               onPointerLeave={() => setVolumeOpen(false)}
+              onFocus={() => setVolumeFocused(true)}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setVolumeFocused(false);
+                }
+              }}
+              className={`flex h-8 items-center rounded-full bg-black/50 backdrop-blur-md transition-[padding,gap] duration-150 ${
+                isVolumeExpanded ? 'gap-1.5 pl-2.5 pr-3' : 'gap-0 px-1'
+              }`}
             >
               <button
                 type="button"
+                data-tauri-drag-region="false"
                 onClick={handleToggleMute}
                 aria-label={muted ? t('playerUnmute') : t('playerMute')}
-                title={muted ? t('playerUnmute') : t('playerMute')}
-                className="inline-flex size-6 items-center justify-center rounded-full text-white/90 transition-colors hover:bg-white/15 hover:text-white"
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-white/95 transition-colors hover:bg-white/15 hover:text-white"
               >
                 <VolumeIcon level={volumeLevel} size={16} />
               </button>
               <div
-                className={`overflow-hidden transition-[width,opacity] duration-150 ${
-                  volumeOpen ? 'w-16 pr-1 opacity-100' : 'w-0 opacity-0'
+                className={`flex h-full items-center transition-[width,opacity] duration-150 ${
+                  isVolumeExpanded
+                    ? 'w-[76px] overflow-visible opacity-100'
+                    : 'pointer-events-none w-0 overflow-hidden opacity-0'
                 }`}
               >
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={volumeLevel}
+                <div
+                  role="slider"
+                  data-tauri-drag-region="false"
                   aria-label={t('playerVolume')}
-                  onChange={(e) => dispatchVolume(Number(e.currentTarget.value))}
-                  className="h-1 w-full cursor-pointer accent-white"
-                />
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={volumePercent}
+                  aria-valuetext={`${volumePercent}%`}
+                  tabIndex={isVolumeExpanded ? 0 : -1}
+                  onPointerDown={handleVolumePointerDown}
+                  onPointerMove={handleVolumePointerMove}
+                  onPointerUp={handleVolumePointerUp}
+                  onPointerCancel={handleVolumePointerUp}
+                  onKeyDown={handleVolumeKeyDown}
+                  className="group/vol flex h-6 w-full cursor-pointer items-center overflow-visible rounded-full px-1.5 touch-none outline-none focus-visible:ring-1 focus-visible:ring-white/75"
+                >
+                  <div
+                    ref={volumeTrackRef}
+                    className="relative h-[3.5px] w-full overflow-visible rounded-full bg-white/30"
+                  >
+                    <div
+                      className="pointer-events-none absolute inset-y-0 left-0 rounded-full bg-white"
+                      style={{ width: `${volumeLevel * 100}%` }}
+                    />
+                    <div
+                      className={`pointer-events-none absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_1px_4px_rgba(0,0,0,0.55)] transition-transform duration-100 ${
+                        draggingVolume ? 'scale-110' : 'group-hover/vol:scale-110'
+                      }`}
+                      style={{ left: `${volumeLevel * 100}%` }}
+                    />
+                  </div>
+                </div>
               </div>
             </div>
 
             <button
               type="button"
+              data-tauri-drag-region="false"
+              onPointerDown={(e) => e.stopPropagation()}
               onClick={handleOpenMain}
               aria-label={t('miniOpenMainWindow')}
-              title={t('miniOpenMainWindow')}
-              className="inline-flex size-7 items-center justify-center rounded-full bg-black/45 text-white/90 backdrop-blur-md transition-colors hover:bg-white/20 hover:text-white active:scale-95"
+              className="inline-flex size-8 items-center justify-center rounded-full bg-black/50 text-white/95 backdrop-blur-md transition-colors hover:bg-white/20 hover:text-white active:scale-95"
             >
               <Maximize2 className="size-3.5" strokeWidth={2.2} />
             </button>
           </div>
 
           {/* Overlay Center Row: Shuffle, Previous, Play/Pause, Next, Repeat */}
-          <div className="flex items-center justify-center gap-2">
+          <div className="flex size-full items-center justify-center gap-2 pt-4">
             <button
               type="button"
               onClick={handleToggleShuffle}
               aria-label={t('playerShuffle')}
-              title={t('playerShuffle')}
               aria-pressed={shuffleEnabled}
               className={`relative inline-flex size-8 items-center justify-center rounded-full transition-colors ${
                 shuffleEnabled
-                  ? 'bg-[#fa2d48]/25 text-[#fa586a]'
-                  : 'text-white/80 hover:bg-white/15 hover:text-white'
+                  ? 'bg-[#fa2d48]/30 text-[#ff5c72]'
+                  : 'text-white/90 hover:bg-white/15 hover:text-white'
               }`}
             >
-              <ShuffleIcon size={22} pulse={shufflePulse} />
+              <ShuffleIcon
+                size={22}
+                pulse={shufflePulse}
+                className="drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]"
+              />
               {shuffleEnabled && (
                 <span
-                  className="pointer-events-none absolute bottom-1 left-1/2 size-1 -translate-x-1/2 rounded-full bg-[#fa586a]"
+                  className="pointer-events-none absolute bottom-1 left-1/2 size-1 -translate-x-1/2 rounded-full bg-[#ff5c72]"
                   aria-hidden="true"
                 />
               )}
@@ -772,10 +873,13 @@ export function MiniPlayerWindow() {
               disabled={!track}
               onClick={handlePrevious}
               aria-label={t('playerPrevious')}
-              title={t('playerPrevious')}
-              className="inline-flex size-9 items-center justify-center rounded-full text-white/95 transition-transform hover:scale-105 hover:bg-white/15 active:scale-95 disabled:opacity-35"
+              className="inline-flex size-9 items-center justify-center rounded-full text-white transition-transform hover:scale-105 hover:bg-white/15 active:scale-95 disabled:opacity-35"
             >
-              <BackwardIcon size={24} pulse={prevPulse} />
+              <BackwardIcon
+                size={24}
+                pulse={prevPulse}
+                className="drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]"
+              />
             </button>
 
             <button
@@ -783,7 +887,6 @@ export function MiniPlayerWindow() {
               disabled={!track}
               onClick={handleTogglePlayPause}
               aria-label={isLoading ? t('playerLoading') : isPlaying ? t('playerPause') : t('playerPlay')}
-              title={isLoading ? t('playerLoading') : isPlaying ? t('playerPause') : t('playerPlay')}
               className="inline-flex size-12 items-center justify-center rounded-full bg-white text-black shadow-[0_8px_24px_rgba(0,0,0,0.45)] transition-transform hover:scale-105 active:scale-95 disabled:opacity-45"
             >
               {isLoading ? (
@@ -798,10 +901,13 @@ export function MiniPlayerWindow() {
               disabled={!track}
               onClick={handleNext}
               aria-label={t('playerNext')}
-              title={t('playerNext')}
-              className="inline-flex size-9 items-center justify-center rounded-full text-white/95 transition-transform hover:scale-105 hover:bg-white/15 active:scale-95 disabled:opacity-35"
+              className="inline-flex size-9 items-center justify-center rounded-full text-white transition-transform hover:scale-105 hover:bg-white/15 active:scale-95 disabled:opacity-35"
             >
-              <ForwardIcon size={24} pulse={nextPulse} />
+              <ForwardIcon
+                size={24}
+                pulse={nextPulse}
+                className="drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]"
+              />
             </button>
 
             <button
@@ -814,29 +920,28 @@ export function MiniPlayerWindow() {
                     ? t('playerRepeatAll')
                     : t('playerRepeat')
               }
-              title={
-                repeatMode === 'one'
-                  ? t('playerRepeatOne')
-                  : repeatMode === 'all'
-                    ? t('playerRepeatAll')
-                    : t('playerRepeat')
-              }
               aria-pressed={repeatMode !== 'off'}
               className={`relative inline-flex size-8 items-center justify-center rounded-full transition-colors ${
                 repeatMode !== 'off'
-                  ? 'bg-[#fa2d48]/25 text-[#fa586a]'
-                  : 'text-white/80 hover:bg-white/15 hover:text-white'
+                  ? 'bg-[#fa2d48]/30 text-[#ff5c72]'
+                  : 'text-white/90 hover:bg-white/15 hover:text-white'
               }`}
             >
               {repeatMode === 'one' ? (
-                <RepeatOneIcon size={22} pulse={repeatPulse} />
+                <RepeatOneIcon
+                  size={22}
+                  pulse={repeatPulse}
+                  className="drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]"
+                />
               ) : (
-                <RepeatIcon size={22} pulse={repeatPulse} />
+                <RepeatIcon
+                  size={22}
+                  pulse={repeatPulse}
+                  className="drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]"
+                />
               )}
             </button>
           </div>
-
-          <div className="h-3" aria-hidden="true" />
         </div>
       </div>
 
@@ -896,7 +1001,6 @@ export function MiniPlayerWindow() {
           disabled={!track}
           onClick={handleToggleLike}
           aria-label={isLiked ? t('playerRemoveLiked') : t('playerAddLiked')}
-          title={isLiked ? t('playerRemoveLiked') : t('playerAddLiked')}
           aria-pressed={isLiked}
           className={`inline-flex size-8 shrink-0 items-center justify-center rounded-full transition-colors disabled:opacity-35 ${
             isLiked
