@@ -1305,6 +1305,7 @@ pub fn run() {
             commands::update_ui_content_preferences,
         commands::get_apple_artist_art,
         commands::get_apple_album_artwork,
+        commands::fetch_apple_media,
         commands::get_listen_together_state,
         commands::get_listen_together_relay_config,
         commands::create_listen_together_room,

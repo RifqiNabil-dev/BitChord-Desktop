@@ -126,15 +126,204 @@ const ARTIST_FILLER_TOKENS: &[&str] = &[
     "official",
     "topic",
     "and",
+    "vevo",
+    "music",
 ];
 
 /// Normalizes a title or artist string to lowercase ASCII/Unicode alphanumeric tokens for matching.
 fn norm_tokens(raw: &str) -> Vec<String> {
     raw.to_lowercase()
+        .replace(['\'', '’', '`'], "")
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect()
+}
+
+/// Returns `true` if `rest` begins (after optional whitespace/punctuation) with the word `"the"`.
+fn starts_with_word_the(rest: &str) -> bool {
+    let trimmed = rest.trim_start();
+    let lower = trimmed.to_lowercase();
+    if let Some(after) = lower.strip_prefix("the") {
+        after.is_empty() || !after.chars().next().is_some_and(char::is_alphanumeric)
+    } else {
+        false
+    }
+}
+
+/// Splits a multi-artist credit string (e.g. `"The Weeknd feat. Ariana Grande"`,
+/// `"Denny Caknan & Wawes"`, `"ArtistA、ArtistB"`) into individual credited artist names
+/// while keeping band/duo names like `"Jane & The Boy"` or `"Tyler, The Creator"` intact.
+pub(crate) fn split_credited_artists(raw: &str) -> Vec<String> {
+    let normalized = raw
+        .replace(['＆'], "&")
+        .replace(['、', '•', '·', '|', ';'], ",")
+        .replace(['／'], "/")
+        .replace('×', " x ");
+
+    // Pass 1: Split on punctuation delimiters (`,`, `/`, `&`, `+`), protecting `", the "` and
+    // `"& the "` / `"+ the "` band names.
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<(usize, char)> = normalized.char_indices().collect();
+    for (idx, (byte_pos, ch)) in chars.iter().enumerate() {
+        let rest = if idx + 1 < chars.len() {
+            &normalized[chars[idx + 1].0..]
+        } else {
+            ""
+        };
+        let is_sep = match ch {
+            '/' => true,
+            ',' | '&' | '+' => !starts_with_word_the(rest),
+            _ => false,
+        };
+        if is_sep {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                chunks.push(trimmed.to_string());
+            }
+            cur.clear();
+            let _ = byte_pos;
+        } else {
+            cur.push(*ch);
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        chunks.push(tail.to_string());
+    }
+
+    // Pass 2: Split each chunk on word-bounded collaboration keywords (`feat.`, `ft.`,
+    // `featuring`, `with`, `x`, and `and` when not followed by `the`).
+    let mut out: Vec<String> = Vec::new();
+    for chunk in chunks {
+        let words: Vec<&str> = chunk.split_whitespace().collect();
+        let mut seg_words: Vec<&str> = Vec::new();
+        for (i, &w) in words.iter().enumerate() {
+            let clean = w
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase();
+            let next_is_the = words
+                .get(i + 1)
+                .map(|nw| {
+                    nw.trim_matches(|c: char| !c.is_alphanumeric())
+                        .eq_ignore_ascii_case("the")
+                })
+                .unwrap_or(false);
+            let is_collab_word = matches!(clean.as_str(), "feat" | "ft" | "featuring" | "with" | "x")
+                || (clean == "and" && !next_is_the);
+            if is_collab_word {
+                if !seg_words.is_empty() {
+                    out.push(seg_words.join(" "));
+                    seg_words.clear();
+                }
+            } else {
+                seg_words.push(w);
+            }
+        }
+        if !seg_words.is_empty() {
+            out.push(seg_words.join(" "));
+        }
+    }
+    out
+}
+
+fn significant_artist_tokens(seg: &str) -> Vec<String> {
+    norm_tokens(seg)
+        .into_iter()
+        .filter(|t| !ARTIST_FILLER_TOKENS.contains(&t.as_str()))
+        .collect()
+}
+
+/// Compares two single credited artist names strictly after case/punctuation/filler normalization.
+fn artist_segment_matches(a: &str, b: &str) -> bool {
+    let ta = significant_artist_tokens(a);
+    let tb = significant_artist_tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+
+    // Exact token-set match (order-independent, handles minor punctuation/case/"&" vs "and").
+    if ta.len() == tb.len() && ta.iter().all(|t| tb.contains(t)) {
+        return true;
+    }
+
+    // Compact alphanumeric match (handles "Ne-Yo" vs "NeYo", "G-Eazy" vs "GEazy").
+    let ca = ta.concat();
+    let cb = tb.concat();
+    if ca.len() >= 2 && ca == cb {
+        return true;
+    }
+
+    // Multi-word subset match (e.g. "Denny Caknan" inside unseparated "Denny Caknan Wawes"):
+    // requires at least 2 significant tokens in the shorter name so generic single tokens like
+    // "boy", "jane", or "lil" can never match unrelated artists ("Boy Pablo", "Lil Nas X").
+    let (shorter, longer) = if ta.len() <= tb.len() {
+        (&ta, &tb)
+    } else {
+        (&tb, &ta)
+    };
+    shorter.len() >= 2 && shorter.iter().all(|t| longer.contains(t))
+}
+
+/// Returns `true` iff `candidate_artist` matches at least one credited artist in `query_artist`.
+/// Rejects missing/empty candidate artists whenever `query_artist` is non-empty.
+pub(crate) fn artists_match(query_artist: &str, candidate_artist: &str) -> bool {
+    if query_artist.trim().is_empty() {
+        return true;
+    }
+    if candidate_artist.trim().is_empty() {
+        return false;
+    }
+
+    if artist_segment_matches(query_artist, candidate_artist) {
+        return true;
+    }
+
+    let q_segs = split_credited_artists(query_artist);
+    let c_segs = split_credited_artists(candidate_artist);
+    if q_segs.is_empty() || c_segs.is_empty() {
+        return false;
+    }
+
+    for qs in &q_segs {
+        for cs in &c_segs {
+            if artist_segment_matches(qs, cs) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_instrumental_marker(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains("instrumental")
+        || lower.contains("karaoke")
+        || lower.contains("off vocal")
+        || raw.contains("伴奏")
+}
+
+/// Validates that a candidate song title matches `query_title` (ignoring parenthetical tags
+/// like `(feat. ...)` while rejecting instrumental mismatches and short-title false matches
+/// such as `"Slow"` vs `"Slow Down"`).
+pub(crate) fn titles_match(query_title: &str, candidate_title: &str) -> bool {
+    if is_instrumental_marker(candidate_title) && !is_instrumental_marker(query_title) {
+        return false;
+    }
+    let q_toks = core_title_tokens(query_title);
+    let r_toks = core_title_tokens(candidate_title);
+    if q_toks.is_empty() || r_toks.is_empty() {
+        return false;
+    }
+    let q_compact = q_toks.concat();
+    let r_compact = r_toks.concat();
+    if !q_compact.is_empty() && q_compact == r_compact {
+        return true;
+    }
+    let overlap = q_toks.iter().filter(|t| r_toks.contains(t)).count();
+    let max_len = q_toks.len().max(r_toks.len());
+    overlap > 0 && overlap * 3 >= max_len * 2
 }
 
 /// Validates optional provider-returned metadata (`title`, `artist`, `duration`) against the
@@ -168,7 +357,7 @@ pub(crate) fn metadata_matches_query(val: &Value, q: &NormalizedLyricsQuery) -> 
                                 .or_else(|| x.get("name").and_then(Value::as_str))
                         })
                         .collect::<Vec<_>>()
-                        .join(" ")
+                        .join(", ")
                 })
             })
         })
@@ -178,38 +367,14 @@ pub(crate) fn metadata_matches_query(val: &Value, q: &NormalizedLyricsQuery) -> 
     let ret_dur_ms = extract_duration_ms(meta).or_else(|| extract_duration_ms(val));
 
     if let Some(rt) = ret_title {
-        let q_toks = norm_tokens(&q.title);
-        let r_toks = norm_tokens(rt);
-        if !q_toks.is_empty() && !r_toks.is_empty() {
-            let overlap = q_toks.iter().filter(|t| r_toks.contains(t)).count();
-            let min_len = q_toks.len().min(r_toks.len());
-            if overlap == 0 || (min_len >= 2 && overlap * 2 < min_len) {
-                return false;
-            }
+        if !titles_match(&q.title, rt) {
+            return false;
         }
     }
 
     if let Some(ra) = ret_artist.as_deref() {
-        let q_all = norm_tokens(&q.artist);
-        let r_all = norm_tokens(ra);
-        let q_sig: Vec<&String> = q_all
-            .iter()
-            .filter(|t| t.len() >= 2 && !ARTIST_FILLER_TOKENS.contains(&t.as_str()))
-            .collect();
-        let r_sig: Vec<&String> = r_all
-            .iter()
-            .filter(|t| t.len() >= 2 && !ARTIST_FILLER_TOKENS.contains(&t.as_str()))
-            .collect();
-
-        if !q_sig.is_empty() && !r_sig.is_empty() {
-            if !q_sig.iter().any(|t| r_sig.contains(t)) {
-                return false;
-            }
-        } else if !q_all.is_empty() && !r_all.is_empty() {
-            let shared = q_all.iter().any(|t| t.len() >= 2 && r_all.contains(t));
-            if !shared {
-                return false;
-            }
+        if !artists_match(&q.artist, ra) {
+            return false;
         }
     }
 
@@ -423,40 +588,11 @@ pub async fn fetch_lrc_red(
         .as_array()
         .or_else(|| val.get("results").and_then(Value::as_array))?;
 
-    let target_title = q.title.to_ascii_lowercase();
-    let target_artist = q.artist.to_ascii_lowercase();
-
     for hit in hits {
+        if !lrc_red_hit_matches_query(hit, q) {
+            continue;
+        }
         let h_isrc = hit.get("isrc").and_then(Value::as_str).unwrap_or_default();
-        if !is_valid_isrc(h_isrc) {
-            continue;
-        }
-        let h_title = hit
-            .get("title")
-            .or_else(|| hit.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let h_artist = hit
-            .get("artist")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-
-        if !h_title.contains(&target_title) && !target_title.contains(&h_title) {
-            continue;
-        }
-        if !target_artist.is_empty()
-            && !h_artist.contains(&target_artist)
-            && !target_artist.contains(&h_artist)
-        {
-            continue;
-        }
-        if let (Some(target_ms), Some(hit_ms)) = (target_ms, extract_duration_ms(hit)) {
-            if !duration_within_tolerance_ms(target_ms, hit_ms) {
-                continue;
-            }
-        }
 
         let ttml_url = format!("https://lrc.red/s/{h_isrc}.ttml");
         if let Ok(ttml_resp) = http.get(&ttml_url).send().await {
@@ -472,6 +608,38 @@ pub async fn fetch_lrc_red(
         }
     }
     None
+}
+
+/// Strictly validates a `lrc.red/search.json` hit for valid ISRC, title, artist, and duration.
+pub(crate) fn lrc_red_hit_matches_query(hit: &Value, q: &NormalizedLyricsQuery) -> bool {
+    let h_isrc = hit.get("isrc").and_then(Value::as_str).unwrap_or_default();
+    if !is_valid_isrc(h_isrc) {
+        return false;
+    }
+    let h_title = hit
+        .get("title")
+        .or_else(|| hit.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !titles_match(&q.title, h_title) {
+        return false;
+    }
+    let h_artist = hit
+        .get("artist")
+        .or_else(|| hit.get("artistName"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !artists_match(&q.artist, h_artist) {
+        return false;
+    }
+    if let (Some(target_ms), Some(hit_ms)) = (q.effective_duration_ms(), extract_duration_ms(hit)) {
+        if !duration_within_tolerance_ms(target_ms, hit_ms) {
+            return false;
+        }
+    }
+    true
 }
 
 /// 2. `BINI_LYRICS` — Also used for 2.5s pre-race ISRC identification.
@@ -989,6 +1157,77 @@ fn find_description_shelf_lyrics(val: &Value, out: &mut Option<String>) {
     }
 }
 
+/// Validates a KuGou `/api/v3/search/song` item against title, artist, and duration so
+/// unrelated songs sharing a title + approximate duration are never selected.
+pub(crate) fn kugou_song_matches_query(song: &Value, q: &NormalizedLyricsQuery) -> bool {
+    let song_title = song
+        .get("songname")
+        .or_else(|| song.get("songname_original"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(title) = song_title else {
+        return false;
+    };
+    if !titles_match(&q.title, title) {
+        return false;
+    }
+
+    let filename = song
+        .get("filename")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if is_instrumental_marker(filename) && !is_instrumental_marker(&q.title) {
+        return false;
+    }
+
+    let singer = song
+        .get("singername")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !artists_match(&q.artist, singer) {
+        return false;
+    }
+
+    if let (Some(target_ms), Some(song_ms)) = (q.effective_duration_ms(), extract_duration_ms(song)) {
+        if !duration_within_tolerance_ms(target_ms, song_ms) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates a KuGou `lyrics.kugou.com/search` candidate against title, artist, and duration.
+pub(crate) fn kugou_candidate_matches_query(cand: &Value, q: &NormalizedLyricsQuery) -> bool {
+    if let Some(song) = cand
+        .get("song")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !titles_match(&q.title, song) {
+            return false;
+        }
+    }
+    if let Some(singer) = cand
+        .get("singer")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !artists_match(&q.artist, singer) {
+            return false;
+        }
+    }
+    if let (Some(target_ms), Some(cand_ms)) = (q.effective_duration_ms(), extract_duration_ms(cand)) {
+        if !duration_within_tolerance_ms(target_ms, cand_ms) {
+            return false;
+        }
+    }
+    true
+}
+
 /// 9. `KUGOU` (search -> lyrics search -> download base64 LRC).
 pub async fn fetch_kugou(
     http: &reqwest::Client,
@@ -1019,16 +1258,13 @@ pub async fn fetch_kugou(
         .pointer("/data/info")
         .and_then(Value::as_array)?;
 
-    let target_ms = q.effective_duration_ms();
     let mut chosen_hash: Option<String> = None;
     for song in songs {
         let Some(hash) = song.get("hash").and_then(Value::as_str) else {
             continue;
         };
-        if let (Some(target_ms), Some(song_ms)) = (target_ms, extract_duration_ms(song)) {
-            if !duration_within_tolerance_ms(target_ms, song_ms) {
-                continue;
-            }
+        if !kugou_song_matches_query(song, q) {
+            continue;
         }
         chosen_hash = Some(hash.to_string());
         break;
@@ -1051,13 +1287,9 @@ pub async fn fetch_kugou(
     }
     let cand_json: Value = cand_resp.json().await.ok()?;
     let candidates = cand_json.get("candidates").and_then(Value::as_array)?;
-    let chosen_cand = candidates.iter().find(|cand| {
-        if let (Some(target_ms), Some(cand_ms)) = (target_ms, extract_duration_ms(cand)) {
-            duration_within_tolerance_ms(target_ms, cand_ms)
-        } else {
-            true
-        }
-    })?;
+    let chosen_cand = candidates
+        .iter()
+        .find(|cand| kugou_candidate_matches_query(cand, q))?;
     let id = chosen_cand.get("id").and_then(Value::as_str)?;
     let accesskey = chosen_cand.get("accesskey").and_then(Value::as_str)?;
 
@@ -1082,6 +1314,34 @@ pub async fn fetch_kugou(
     let decoded = base64_decode(content_b64)?;
     let lrc_text = String::from_utf8(decoded).ok()?;
     parse_lrc(&lrc_text, "kugou")
+}
+
+/// Strictly validates an LRCLIB `/api/search` result: requires both `trackName` and
+/// `artistName` to be present and match `q`, plus duration within 3000 ms.
+pub(crate) fn lrclib_search_item_matches_query(item: &Value, q: &NormalizedLyricsQuery) -> bool {
+    let title = item
+        .get("trackName")
+        .or_else(|| item.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !titles_match(&q.title, title) {
+        return false;
+    }
+    let artist = item
+        .get("artistName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !artists_match(&q.artist, artist) {
+        return false;
+    }
+    if let (Some(target), Some(cand)) = (q.effective_duration_ms(), extract_duration_ms(item)) {
+        if !duration_within_tolerance_ms(target, cand) {
+            return false;
+        }
+    }
+    true
 }
 
 /// 10. `LRCLIB` — Exact `/api/get` (never sending `duration=0`) + `/api/search` fuzzy fallback.
@@ -1119,7 +1379,7 @@ pub async fn fetch_lrclib(
         }
     }
 
-    // Fuzzy search fallback (strictly filtered to <= 3000 ms duration mismatch when duration is known)
+    // Fuzzy search fallback (strictly filtered by title, artist, and <= 3000 ms duration)
     let resp = http
         .get("https://lrclib.net/api/search")
         .query(&[
@@ -1135,7 +1395,7 @@ pub async fn fetch_lrclib(
     let arr: Vec<Value> = resp.json().await.ok()?;
     let mut best_synced: Option<(u64, &str)> = None;
     for item in &arr {
-        if !metadata_matches_query(item, q) {
+        if !lrclib_search_item_matches_query(item, q) {
             continue;
         }
         let Some(synced) = item.get("syncedLyrics").and_then(Value::as_str) else {
@@ -1145,12 +1405,7 @@ pub async fn fetch_lrclib(
             continue;
         }
         let diff_ms = match (target_ms, extract_duration_ms(item)) {
-            (Some(target), Some(cand)) => {
-                if !duration_within_tolerance_ms(target, cand) {
-                    continue;
-                }
-                target.abs_diff(cand)
-            }
+            (Some(target), Some(cand)) => target.abs_diff(cand),
             _ => 0,
         };
         if best_synced.is_none_or(|(best_diff, _)| diff_ms < best_diff) {
@@ -1217,47 +1472,39 @@ pub(crate) fn genius_result_matches_query(result: &Value, q: &NormalizedLyricsQu
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let q_toks = core_title_tokens(&q.title);
-    let r_toks = core_title_tokens(title);
-    if q_toks.is_empty() || r_toks.is_empty() {
+    if !titles_match(&q.title, title) {
         return false;
     }
-    let overlap = q_toks.iter().filter(|t| r_toks.contains(t)).count();
-    // Require >= 75% token overlap relative to the longer title.
-    if overlap * 4 < q_toks.len().max(r_toks.len()) * 3 {
-        return false;
-    }
-
-    let mut artist_text = String::new();
-    for key in ["artist_names", "primary_artist_names"] {
-        if let Some(s) = result.get(key).and_then(Value::as_str) {
-            artist_text.push(' ');
-            artist_text.push_str(s);
-        }
-    }
-    if let Some(s) = result.pointer("/primary_artist/name").and_then(Value::as_str) {
-        artist_text.push(' ');
-        artist_text.push_str(s);
-    }
-    // Featured-artist credit may appear in the full title ("Song (feat. X) by Y").
-    if let Some(s) = result.get("full_title").and_then(Value::as_str) {
-        artist_text.push(' ');
-        artist_text.push_str(s);
-    }
-    let r_art = norm_tokens(&artist_text);
-    let sig = |toks: Vec<String>| -> Vec<String> {
-        toks.into_iter()
-            .filter(|t| t.len() >= 2 && !ARTIST_FILLER_TOKENS.contains(&t.as_str()))
-            .collect()
-    };
-    let q_art = sig(norm_tokens(&q.artist));
-    if q_art.is_empty() {
+    if q.artist.trim().is_empty() {
         return true;
     }
-    if r_art.is_empty() {
-        return false;
+
+    let mut candidate_artists: Vec<&str> = Vec::new();
+    for key in ["artist_names", "primary_artist_names"] {
+        if let Some(s) = result.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            candidate_artists.push(s);
+        }
     }
-    q_art.iter().any(|t| r_art.contains(t))
+    if let Some(s) = result
+        .pointer("/primary_artist/name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidate_artists.push(s);
+    }
+    if let Some(full) = result.get("full_title").and_then(Value::as_str) {
+        if let Some((_, by_artist)) = full.rsplit_once(" by ") {
+            let trimmed = by_artist.trim();
+            if !trimmed.is_empty() {
+                candidate_artists.push(trimmed);
+            }
+        }
+    }
+
+    candidate_artists
+        .into_iter()
+        .any(|cand| artists_match(&q.artist, cand))
 }
 
 /// Picks the first `song` hit that passes strict title + artist validation.
@@ -2038,5 +2285,140 @@ mod tests {
         let bad_order = parse_youtube_music_lyrics(&non_monotonic).expect("non-monotonic doc");
         assert_eq!(bad_order.sync_type, LyricSyncType::Plain);
         assert!(bad_order.lines.iter().all(|l| l.start_ms.is_none()));
+    }
+
+    #[test]
+    fn test_strict_artist_validation_rejects_same_title_different_artist() {
+        let q = NormalizedLyricsQuery {
+            title: "Slow".to_string(),
+            artist: "Jane & The Boy".to_string(),
+            album: Some("Slow".to_string()),
+            duration_ms: Some(160_000),
+            duration_secs: Some(160),
+            video_id: Some("abc123".to_string()),
+            isrc: None,
+        };
+
+        // Direct artist matching checks.
+        assert!(artists_match("Jane & The Boy", "Jane & The Boy"));
+        assert!(artists_match("Jane & The Boy", "Jane and The Boy"));
+        assert!(artists_match("Jane & The Boy", "Jane & The Boy feat. Guest"));
+        assert!(artists_match("The Weeknd", "The Weeknd, Ariana Grande"));
+        assert!(artists_match("Denny Caknan", "Denny Caknan & Wawes"));
+        assert!(artists_match("Ne-Yo", "NeYo"));
+
+        assert!(!artists_match("Jane & The Boy", "Kylie Minogue"));
+        assert!(!artists_match("Jane & The Boy", "Boy Pablo"));
+        assert!(!artists_match("Jane & The Boy", "The Boy"));
+        assert!(!artists_match("Jane & The Boy", "Jane Doe"));
+        assert!(!artists_match("Jane & The Boy", ""));
+        assert!(!artists_match("Lil Wayne", "Lil Nas X"));
+
+        // KuGou song search: same title + identical duration but wrong artist MUST be rejected.
+        let kugou_wrong_artist = json!({
+            "hash": "deadbeef",
+            "songname": "Slow",
+            "singername": "Boy Pablo",
+            "filename": "Boy Pablo - Slow",
+            "duration": 160
+        });
+        assert!(!kugou_song_matches_query(&kugou_wrong_artist, &q));
+
+        let kugou_other_artist = json!({
+            "hash": "deadbeef",
+            "songname": "Slow",
+            "singername": "Kylie Minogue",
+            "filename": "Kylie Minogue - Slow",
+            "duration": 160
+        });
+        assert!(!kugou_song_matches_query(&kugou_other_artist, &q));
+
+        // KuGou instrumental version of the same song MUST be rejected for vocal query.
+        let kugou_instrumental = json!({
+            "hash": "29eddf48",
+            "songname": "Slow (Instrumental Version)",
+            "songname_original": "Slow",
+            "singername": "Jane & The Boy",
+            "filename": "Jane & The Boy - Slow (Instrumental Version)",
+            "duration": 160
+        });
+        assert!(!kugou_song_matches_query(&kugou_instrumental, &q));
+
+        // KuGou genuine match MUST be accepted.
+        let kugou_exact = json!({
+            "hash": "ac8ed9b3",
+            "songname": "Slow",
+            "singername": "Jane & The Boy",
+            "filename": "Jane & The Boy - Slow",
+            "duration": 160
+        });
+        assert!(kugou_song_matches_query(&kugou_exact, &q));
+
+        // KuGou lyrics candidate stage must also reject mismatched singer.
+        let kugou_cand_wrong = json!({
+            "id": "1",
+            "accesskey": "abc",
+            "song": "Slow",
+            "singer": "Someone Else",
+            "duration": 160_000
+        });
+        assert!(!kugou_candidate_matches_query(&kugou_cand_wrong, &q));
+
+        let kugou_cand_ok = json!({
+            "id": "2",
+            "accesskey": "def",
+            "song": "Slow",
+            "singer": "Jane & The Boy",
+            "duration": 160_470
+        });
+        assert!(kugou_candidate_matches_query(&kugou_cand_ok, &q));
+
+        // LRCLIB search: same title + matching duration but different/empty artist MUST be rejected.
+        let lrclib_wrong = json!({
+            "trackName": "Slow",
+            "artistName": "Matoma",
+            "duration": 160,
+            "syncedLyrics": "[00:05.00] Now I'm candy crushing"
+        });
+        assert!(!lrclib_search_item_matches_query(&lrclib_wrong, &q));
+
+        let lrclib_empty_artist = json!({
+            "trackName": "Slow",
+            "artistName": "",
+            "duration": 160
+        });
+        assert!(!lrclib_search_item_matches_query(&lrclib_empty_artist, &q));
+
+        let lrclib_ok = json!({
+            "trackName": "Slow",
+            "artistName": "Jane & The Boy",
+            "duration": 160
+        });
+        assert!(lrclib_search_item_matches_query(&lrclib_ok, &q));
+
+        // LRC_RED search hit: different or empty artist MUST be rejected.
+        let lrc_red_wrong = json!({
+            "isrc": "USRC17607839",
+            "title": "Slow",
+            "artist": "Boy Pablo",
+            "duration": 160
+        });
+        assert!(!lrc_red_hit_matches_query(&lrc_red_wrong, &q));
+
+        let lrc_red_empty = json!({
+            "isrc": "USRC17607839",
+            "title": "Slow",
+            "artist": "",
+            "duration": 160
+        });
+        assert!(!lrc_red_hit_matches_query(&lrc_red_empty, &q));
+
+        let lrc_red_ok = json!({
+            "isrc": "USRC17607839",
+            "title": "Slow",
+            "artist": "Jane and The Boy",
+            "duration": 160
+        });
+        assert!(lrc_red_hit_matches_query(&lrc_red_ok, &q));
     }
 }

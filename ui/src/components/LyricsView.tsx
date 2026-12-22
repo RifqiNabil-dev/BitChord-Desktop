@@ -555,14 +555,17 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
         <div className={isFullscreen ? 'space-y-6' : 'space-y-4'}>
           {lines.map((line, idx) => {
             const isActive = idx === activeLineIndex;
-            const distance = activeLineIndex >= 0 ? Math.min(4, Math.abs(idx - activeLineIndex)) : 0;
+            const rawDistance = activeLineIndex >= 0 ? Math.abs(idx - activeLineIndex) : 0;
+            const distance = Math.min(4, rawDistance);
             const opacity = !isSynced
               ? 0.9
               : isUserScrolling
                 ? 0.85
-                : isActive
-                  ? 1
-                  : DISTANCE_OPACITY[distance];
+                : activeLineIndex < 0
+                  ? 0.52
+                  : isActive
+                    ? 1
+                    : DISTANCE_OPACITY[distance];
 
             const isRightDuet = line.agent === 'v2' || line.agent === 'v2000';
             const fontSizeClass = isFullscreen
@@ -579,7 +582,7 @@ export const LyricsView = memo(function LyricsView({ variant = 'panel' }: Lyrics
               !isUserScrolling &&
               activeLineIndex >= 0 &&
               !isActive &&
-              distance <= 3 // distant lines rely on opacity only (no compositor blur layer)
+              rawDistance <= 12 // blur all visible lines progressively while skipping far off-screen layers
                 ? DISTANCE_BLUR_PX[distance]
                 : 0;
             const syllables = effectiveSyllablesByLine[idx] ?? [];

@@ -1403,6 +1403,163 @@ pub async fn get_apple_album_artwork(
         .map_err(Into::into)
 }
 
+/// Maximum bytes accepted from a single Apple Music HLS manifest or fMP4 segment fetch.
+const MAX_APPLE_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+
+/// Strictly allowlists HTTPS Apple media hosts (`.apple.com` / `.mzstatic.com`) without
+/// credentials, non-443 ports, or IP literals, preventing SSRF or arbitrary proxying.
+pub(crate) fn is_allowed_apple_media_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if let Some(port) = url.port() {
+        if port != 443 {
+            return false;
+        }
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || !normalized.is_ascii()
+        || normalized.starts_with('.')
+        || normalized.contains("..")
+    {
+        return false;
+    }
+    normalized.ends_with(".apple.com") || normalized.ends_with(".mzstatic.com")
+}
+
+/// Validates an optional HTTP `Range` header of the form `bytes=<start>-<end?>`.
+pub(crate) fn is_valid_byte_range_header(raw: &str) -> bool {
+    let Some(spec) = raw.trim().strip_prefix("bytes=") else {
+        return false;
+    };
+    let Some((start, end)) = spec.split_once('-') else {
+        return false;
+    };
+    if start.is_empty() || !start.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if !end.is_empty() && !end.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let (Ok(s), Ok(e)) = (start.parse::<u64>(), end.parse::<u64>()) {
+        if e < s {
+            return false;
+        }
+    }
+    true
+}
+
+fn apple_media_http_client() -> Result<&'static reqwest::Client, IpcError> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(12))
+                .user_agent(WEB_USER_AGENT)
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 5 {
+                        attempt.error("too many redirects")
+                    } else if is_allowed_apple_media_url(attempt.url().as_str()) {
+                        attempt.follow()
+                    } else {
+                        attempt.error("redirect to disallowed host")
+                    }
+                }))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|msg| IpcError {
+            code: "NETWORK_ERROR".to_string(),
+            message: format!("Failed to initialize Apple media HTTP client: {msg}"),
+        })
+}
+
+/// Strictly allowlisted Apple Music HLS manifest / segment fetcher for WebView2 `MotionArtwork`.
+/// Bypasses browser CORS `OPTIONS` preflights on `Range` requests while rejecting all non-Apple hosts.
+#[tauri::command]
+pub async fn fetch_apple_media(
+    url: String,
+    range: Option<String>,
+) -> Result<tauri::ipc::Response, IpcError> {
+    if !is_allowed_apple_media_url(&url) {
+        return Err(IpcError {
+            code: "INVALID_INPUT".to_string(),
+            message: "URL is not an allowed Apple Music media host.".to_string(),
+        });
+    }
+
+    let range_header = match range.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => {
+            if !is_valid_byte_range_header(r) {
+                return Err(IpcError {
+                    code: "INVALID_INPUT".to_string(),
+                    message: "Invalid byte Range header.".to_string(),
+                });
+            }
+            Some(r.to_string())
+        }
+        None => None,
+    };
+
+    let client = apple_media_http_client()?;
+    let mut req = client.get(url.trim());
+    if let Some(ref r) = range_header {
+        req = req.header(reqwest::header::RANGE, r);
+    }
+
+    let mut resp = req.send().await.map_err(|e| IpcError {
+        code: "NETWORK_ERROR".to_string(),
+        message: format!("Apple media fetch failed: {e}"),
+    })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(IpcError {
+            code: "NETWORK_ERROR".to_string(),
+            message: format!("Apple media HTTP {}", status.as_u16()),
+        });
+    }
+
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_APPLE_MEDIA_BYTES as u64)
+    {
+        return Err(IpcError {
+            code: "NETWORK_ERROR".to_string(),
+            message: "Apple media payload exceeded maximum allowed size.".to_string(),
+        });
+    }
+
+    let cap = resp
+        .content_length()
+        .map_or(0, |len| (len as usize).min(MAX_APPLE_MEDIA_BYTES));
+    let mut bytes = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| IpcError {
+        code: "NETWORK_ERROR".to_string(),
+        message: format!("Failed to read Apple media stream: {e}"),
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_APPLE_MEDIA_BYTES {
+            return Err(IpcError {
+                code: "NETWORK_ERROR".to_string(),
+                message: "Apple media payload exceeded maximum allowed size.".to_string(),
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListenTogetherRelayConfig {
@@ -1586,6 +1743,41 @@ mod tests {
                 "expected URL to be blocked for Spotify login: {raw}"
             );
         }
+    }
+
+    #[test]
+    fn apple_media_url_allowlist_and_range_validation() {
+        for ok in [
+            "https://mvod.itunes.apple.com/itunes-assets/HLSMusic126/v4/fe/c6/65/P359428352_default.m3u8",
+            "https://a1.mzstatic.com/us/r1000/063/Music/video.mp4",
+            "https://is1-ssl.mzstatic.com/image/thumb/video.m3u8",
+            "https://aod-ssl.itunes.apple.com/itunes-assets/video.mp4",
+        ] {
+            assert!(is_allowed_apple_media_url(ok), "expected allowed: {ok}");
+        }
+
+        for bad in [
+            "http://mvod.itunes.apple.com/video.m3u8",
+            "https://apple.com/",
+            "https://mzstatic.com/",
+            "https://mvod.itunes.apple.com.evil.com/video.m3u8",
+            "https://notapple.com/video.m3u8",
+            "https://user:pass@mvod.itunes.apple.com/video.m3u8",
+            "https://mvod.itunes.apple.com:8443/video.m3u8",
+            "https://127.0.0.1/video.m3u8",
+            "https://169.254.169.254/latest/meta-data/",
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert!(!is_allowed_apple_media_url(bad), "expected blocked: {bad}");
+        }
+
+        assert!(is_valid_byte_range_header("bytes=0-895"));
+        assert!(is_valid_byte_range_header("bytes=896-1291581"));
+        assert!(is_valid_byte_range_header("bytes=100-"));
+        assert!(!is_valid_byte_range_header("bytes=500-100"));
+        assert!(!is_valid_byte_range_header("bytes=0-10, 20-30"));
+        assert!(!is_valid_byte_range_header("items=0-10"));
+        assert!(!is_valid_byte_range_header("bytes=0-10\r\nX-Injected: 1"));
     }
 }
 

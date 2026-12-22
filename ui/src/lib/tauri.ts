@@ -1594,6 +1594,27 @@ export async function getAppleAlbumArtwork(
   return invoke<AppleAlbumArtwork>('get_apple_album_artwork', { albumTitle, artistName });
 }
 
+/**
+ * Fetches an allowlisted Apple Music HLS manifest or fMP4 segment via the Tauri backend
+ * so WebView2 never stalls on cross-origin `Range` preflights. Falls back to `fetch` in
+ * non-Tauri browser previews.
+ */
+export async function fetchAppleMedia(url: string, range?: string): Promise<ArrayBuffer> {
+  if (!isTauriRuntime()) {
+    const headers: Record<string, string> = {};
+    if (range) headers.Range = range;
+    const resp = await fetch(url, { headers });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    return resp.arrayBuffer();
+  }
+  return invoke<ArrayBuffer>('fetch_apple_media', {
+    url,
+    range: range ?? null,
+  });
+}
+
 let previewListenTogetherRelayUrl: string | null = null;
 const PREVIEW_DEFAULT_RELAY_URL =
   (import.meta.env.BITCHORD_DEFAULT_RELAY_URL as string | undefined)?.trim() ||
