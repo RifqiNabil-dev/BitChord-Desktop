@@ -15,6 +15,11 @@ const APPLE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleW
 const SERVER_DATA_MARKER: &str = "id=\"serialized-server-data\"";
 /// Hard cap on downloaded Apple Music page size to keep memory low.
 const MAX_PAGE_BYTES: usize = 6 * 1024 * 1024;
+/// Short negative cache TTL (5 minutes) when an Apple Music album/artist page was resolved
+/// cleanly but currently has no motion artwork / editorial photo.
+pub const APPLE_MUSIC_NEGATIVE_CACHE_TTL_SECS: i64 = 5 * 60;
+/// Cache key version prefix for album artwork so stale pre-fix negative entries refresh immediately.
+const ALBUM_CACHE_KEY_PREFIX: &str = "album:v2:";
 
 /// Editorial artist imagery from Apple Music.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +68,10 @@ fn normalize_hex_color(v: &str) -> Option<String> {
 }
 
 fn artwork_url(obj: &Value, max_w: u32) -> Option<String> {
+    let obj = obj
+        .get("dictionary")
+        .filter(|v| v.is_object())
+        .unwrap_or(obj);
     let template = obj.get("url").and_then(Value::as_str)?;
     let w = obj.get("width").and_then(Value::as_u64).unwrap_or(max_w as u64) as u32;
     let h = obj.get("height").and_then(Value::as_u64).unwrap_or(max_w as u64) as u32;
@@ -88,6 +97,44 @@ fn find_key<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
         Value::Array(arr) => arr.iter().find_map(|v| find_key(v, key)),
         _ => None,
     }
+}
+
+/// Collects every JSON object stored under any key in `keys` anywhere in the tree (depth-first).
+fn collect_objects_by_keys<'a>(root: &'a Value, keys: &[&str], out: &mut Vec<&'a Value>) {
+    match root {
+        Value::Object(map) => {
+            for &key in keys {
+                if let Some(v) = map.get(key) {
+                    if v.is_object() {
+                        out.push(v);
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_objects_by_keys(v, keys, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_objects_by_keys(v, keys, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_https_video_url(entry: &Value) -> Option<&str> {
+    for field in ["video", "videoUrl", "hlsUrl", "url"] {
+        if let Some(url) = entry
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://"))
+        {
+            return Some(url);
+        }
+    }
+    None
 }
 
 /// Extracts the JSON inside `<script id="serialized-server-data">…</script>`.
@@ -144,21 +191,33 @@ pub fn parse_artist_page(data: &Value) -> AppleArtistArt {
 }
 
 /// Parses an Apple Music album page's server data for motion artwork.
+/// Supports both SSR `videoArtwork.dictionary` / `tallVideoArtwork.dictionary` (current
+/// `music.apple.com` `serialized-server-data` format) and catalog API `editorialVideo`.
 pub fn parse_album_page(data: &Value) -> AppleAlbumArtwork {
     let mut out = AppleAlbumArtwork::default();
-    if let Some(video) = find_key(data, "editorialVideo") {
-        for key in [
-            "motionDetailSquare",
-            "motionSquareVideo1x1",
-            "motionDetailTall",
-            "motionTallVideo3x4",
-        ] {
-            if let Some(entry) = video.get(key) {
-                if let Some(url) = entry
-                    .get("video")
-                    .and_then(Value::as_str)
-                    .filter(|u| u.starts_with("https://"))
-                {
+    let mut containers = Vec::new();
+    collect_objects_by_keys(
+        data,
+        &["videoArtwork", "editorialVideo", "tallVideoArtwork"],
+        &mut containers,
+    );
+
+    const VARIANT_KEYS: &[&str] = &[
+        "motionDetailSquare",
+        "motionSquareVideo1x1",
+        "motionDetailRaw",
+        "motionDetailTall",
+        "motionTallVideo3x4",
+    ];
+
+    'search: for variant_key in VARIANT_KEYS {
+        for container in &containers {
+            let dict = container
+                .get("dictionary")
+                .filter(|v| v.is_object())
+                .unwrap_or(container);
+            if let Some(entry) = dict.get(*variant_key) {
+                if let Some(url) = extract_https_video_url(entry) {
                     out.animated_video_url = Some(url.to_string());
                     if let Some(frame) = entry.get("previewFrame") {
                         out.poster_url = artwork_url(frame, 1000);
@@ -167,23 +226,45 @@ pub fn parse_album_page(data: &Value) -> AppleAlbumArtwork {
                             .and_then(Value::as_str)
                             .and_then(normalize_hex_color);
                     }
-                    break;
+                    break 'search;
                 }
             }
         }
     }
+
     if out.poster_url.is_none() {
-        if let Some(art) = find_key(data, "artwork") {
-            out.poster_url = artwork_url(art, 1000);
-            if out.accent_color.is_none() {
-                out.accent_color = art
-                    .get("bgColor")
-                    .and_then(Value::as_str)
-                    .and_then(normalize_hex_color);
+        let mut artworks = Vec::new();
+        collect_objects_by_keys(data, &["artwork"], &mut artworks);
+        for art in artworks {
+            if let Some(url) = artwork_url(art, 1000) {
+                out.poster_url = Some(url);
+                if out.accent_color.is_none() {
+                    let inner = art
+                        .get("dictionary")
+                        .filter(|v| v.is_object())
+                        .unwrap_or(art);
+                    out.accent_color = inner
+                        .get("bgColor")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_hex_color);
+                }
+                break;
             }
         }
     }
     out
+}
+
+/// Computes the SQLite cache TTL for a resolved `AppleAlbumArtwork`, or `None` when the lookup
+/// failed/returned no resolved page metadata and should not be cached.
+pub(crate) fn album_artwork_cache_ttl(art: &AppleAlbumArtwork) -> Option<i64> {
+    if art.animated_video_url.is_some() {
+        Some(APPLE_MUSIC_CACHE_TTL_SECS)
+    } else if art.apple_url.is_some() && art.poster_url.is_some() {
+        Some(APPLE_MUSIC_NEGATIVE_CACHE_TTL_SECS)
+    } else {
+        None
+    }
 }
 
 fn cache_key_part(s: &str) -> String {
@@ -333,18 +414,41 @@ impl AppleMusicClient {
         let term = format!("{} {}", album.trim(), artist.trim());
         let results = self.itunes_search(term.trim(), "album").await?;
         let wanted = cache_key_part(album);
+        let wanted_artist = cache_key_part(artist);
+        let title_matches = |r: &Value| {
+            r.get("collectionName")
+                .and_then(Value::as_str)
+                .is_some_and(|n| {
+                    let norm = cache_key_part(n);
+                    norm.contains(&wanted) || wanted.contains(&norm)
+                })
+        };
+        let artist_matches = |r: &Value| {
+            if wanted_artist.is_empty() {
+                return true;
+            }
+            r.get("artistName")
+                .and_then(Value::as_str)
+                .is_some_and(|n| {
+                    let norm = cache_key_part(n);
+                    norm.contains(&wanted_artist) || wanted_artist.contains(&norm)
+                })
+        };
         let hit = results
             .iter()
-            .find(|r| {
-                r.get("collectionName")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| cache_key_part(n).contains(&wanted) || wanted.contains(&cache_key_part(n)))
-            })
+            .find(|r| title_matches(r) && artist_matches(r))
+            .or_else(|| results.iter().find(|r| title_matches(r)))
             .or_else(|| results.first());
         let Some(url) = hit
             .and_then(|r| r.get("collectionViewUrl"))
             .and_then(Value::as_str)
         else {
+            tracing::debug!(
+                album = out.album_title,
+                artist = out.artist_name,
+                results = results.len(),
+                "apple_music album artwork miss (no iTunes album match)"
+            );
             return Ok(out);
         };
         out.apple_url = Some(url.to_string());
@@ -353,11 +457,26 @@ impl AppleMusicClient {
             out.animated_video_url = parsed.animated_video_url;
             out.poster_url = parsed.poster_url;
             out.accent_color = parsed.accent_color;
+            tracing::debug!(
+                album = out.album_title,
+                artist = out.artist_name,
+                apple_url = url,
+                has_video = out.animated_video_url.is_some(),
+                has_poster = out.poster_url.is_some(),
+                "apple_music album artwork resolved"
+            );
+        } else {
+            tracing::debug!(
+                album = out.album_title,
+                artist = out.artist_name,
+                apple_url = url,
+                "apple_music album page returned no serialized-server-data"
+            );
         }
         Ok(out)
     }
 
-    /// Cached artist art lookup (24h TTL, negative results cached too).
+    /// Cached artist art lookup (24h TTL for resolved art, short 5m negative TTL when no art found).
     pub async fn get_artist_art(&self, db: &Database, artist: &str) -> CoreResult<AppleArtistArt> {
         let name = artist.trim();
         if name.is_empty() {
@@ -370,13 +489,23 @@ impl AppleMusicClient {
             }
         }
         let fresh = self.fetch_artist_art(name).await?;
-        if let Ok(json) = serde_json::to_string(&fresh) {
-            db.put_apple_music_cache(&key, &json, APPLE_MUSIC_CACHE_TTL_SECS)?;
+        let ttl = if fresh.photo_url.is_some() {
+            Some(APPLE_MUSIC_CACHE_TTL_SECS)
+        } else if fresh.apple_url.is_some() {
+            Some(APPLE_MUSIC_NEGATIVE_CACHE_TTL_SECS)
+        } else {
+            None
+        };
+        if let Some(ttl_secs) = ttl {
+            if let Ok(json) = serde_json::to_string(&fresh) {
+                db.put_apple_music_cache(&key, &json, ttl_secs)?;
+            }
         }
         Ok(fresh)
     }
 
-    /// Cached animated album artwork lookup (24h TTL).
+    /// Cached animated album artwork lookup (24h TTL for motion hits, 5m TTL for verified static
+    /// albums, uncached on empty/error lookups).
     pub async fn get_album_artwork(
         &self,
         db: &Database,
@@ -386,15 +515,32 @@ impl AppleMusicClient {
         if album.trim().is_empty() {
             return Err(CoreError::InvalidInput("album title cannot be empty".into()));
         }
-        let key = format!("album:{}|{}", cache_key_part(album), cache_key_part(artist));
+        let key = format!(
+            "{ALBUM_CACHE_KEY_PREFIX}{}|{}",
+            cache_key_part(album),
+            cache_key_part(artist)
+        );
         if let Some(raw) = db.get_apple_music_cache(&key)? {
             if let Ok(hit) = serde_json::from_str::<AppleAlbumArtwork>(&raw) {
+                tracing::debug!(
+                    album = album.trim(),
+                    artist = artist.trim(),
+                    has_video = hit.animated_video_url.is_some(),
+                    "apple_music album artwork cache hit"
+                );
                 return Ok(hit);
             }
         }
+        tracing::debug!(
+            album = album.trim(),
+            artist = artist.trim(),
+            "apple_music album artwork cache miss"
+        );
         let fresh = self.fetch_album_artwork(album, artist).await?;
-        if let Ok(json) = serde_json::to_string(&fresh) {
-            db.put_apple_music_cache(&key, &json, APPLE_MUSIC_CACHE_TTL_SECS)?;
+        if let Some(ttl_secs) = album_artwork_cache_ttl(&fresh) {
+            if let Ok(json) = serde_json::to_string(&fresh) {
+                db.put_apple_music_cache(&key, &json, ttl_secs)?;
+            }
         }
         Ok(fresh)
     }
@@ -500,6 +646,81 @@ mod tests {
         assert!(art.animated_video_url.unwrap().ends_with(".m3u8"));
         assert_eq!(art.accent_color.as_deref(), Some("#112233"));
         assert!(art.poster_url.is_some());
+    }
+
+    #[test]
+    fn test_parse_album_motion_ssr_video_artwork_dictionary() {
+        let data = json!({
+            "data": [{
+                "sections": [{
+                    "items": [{
+                        "videoArtwork": {
+                            "dictionary": {
+                                "motionDetailSquare": {
+                                    "previewFrame": {
+                                        "bgColor": "671d06",
+                                        "width": 3840,
+                                        "height": 3840,
+                                        "url": "https://is1-ssl.mzstatic.com/image/thumb/p/{w}x{h}bb.{f}"
+                                    },
+                                    "video": "https://mvod.itunes.apple.com/itunes-assets/HLSMusic126/v4/x/P359428352_default.m3u8"
+                                }
+                            },
+                            "cropStyle": "cc"
+                        },
+                        "tallVideoArtwork": {
+                            "dictionary": {
+                                "motionDetailTall": {
+                                    "video": "https://mvod.itunes.apple.com/itunes-assets/HLSMusic116/v4/y/tall.m3u8"
+                                }
+                            }
+                        }
+                    }]
+                }]
+            }]
+        });
+        let art = parse_album_page(&data);
+        assert_eq!(
+            art.animated_video_url.as_deref(),
+            Some("https://mvod.itunes.apple.com/itunes-assets/HLSMusic126/v4/x/P359428352_default.m3u8")
+        );
+        assert_eq!(
+            art.poster_url.as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/p/1000x1000bb.jpg")
+        );
+        assert_eq!(art.accent_color.as_deref(), Some("#671d06"));
+    }
+
+    #[test]
+    fn test_album_artwork_cache_ttl_policy() {
+        let empty = AppleAlbumArtwork::default();
+        assert_eq!(album_artwork_cache_ttl(&empty), None);
+
+        let failed_page = AppleAlbumArtwork {
+            apple_url: Some("https://music.apple.com/us/album/x/1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(album_artwork_cache_ttl(&failed_page), None);
+
+        let static_only = AppleAlbumArtwork {
+            apple_url: Some("https://music.apple.com/us/album/x/1".to_string()),
+            poster_url: Some("https://is1-ssl.mzstatic.com/p/1000x1000bb.jpg".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            album_artwork_cache_ttl(&static_only),
+            Some(APPLE_MUSIC_NEGATIVE_CACHE_TTL_SECS)
+        );
+
+        let animated = AppleAlbumArtwork {
+            apple_url: Some("https://music.apple.com/us/album/x/1".to_string()),
+            animated_video_url: Some("https://mvod.itunes.apple.com/x/master.m3u8".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            album_artwork_cache_ttl(&animated),
+            Some(APPLE_MUSIC_CACHE_TTL_SECS)
+        );
     }
 
     #[test]

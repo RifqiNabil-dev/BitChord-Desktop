@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 
 const BAR_MINIMUMS = [0.38, 0.78, 0.52] as const;
-const FRAME_GAP_MS = 33; // ~30 FPS cap for WebView2 efficiency
+const TICK_INTERVAL_MS = 80; // ~12.5 FPS lightweight scheduler (zero 60 FPS rAF wakeups)
 
 function barHeight(index: number, minimum: number, ms: number): number {
   const duration = 520 + index * 130;
@@ -15,9 +15,36 @@ function barHeight(index: number, minimum: number, ms: number): number {
     : 1 - ((1 - minimum) * (t - peak)) / (duration - peak);
 }
 
+type IndicatorTick = (deltaMs: number) => void;
+const activeIndicators = new Set<IndicatorTick>();
+let sharedTimerId: number | null = null;
+let sharedLastTickAt = 0;
+
+function subscribeIndicatorTick(fn: IndicatorTick): () => void {
+  activeIndicators.add(fn);
+  if (sharedTimerId === null && typeof window !== 'undefined') {
+    sharedLastTickAt = performance.now();
+    sharedTimerId = window.setInterval(() => {
+      if (document.hidden || activeIndicators.size === 0) return;
+      const now = performance.now();
+      const deltaMs = Math.min(250, Math.max(0, now - sharedLastTickAt));
+      sharedLastTickAt = now;
+      activeIndicators.forEach((cb) => cb(deltaMs));
+    }, TICK_INTERVAL_MS);
+  }
+  return () => {
+    activeIndicators.delete(fn);
+    if (activeIndicators.size === 0 && sharedTimerId !== null && typeof window !== 'undefined') {
+      window.clearInterval(sharedTimerId);
+      sharedTimerId = null;
+    }
+  };
+}
+
 /**
  * 3-bar now-playing waveform matching BitChord's Apple Music / Android indicator.
- * Automatically halts its rAF loop when paused, covered by Full-Screen Now Playing,
+ * Driven by a single shared ~12.5 FPS timer across all mounted instances and
+ * automatically halts completely when paused, covered by Full-Screen Now Playing,
  * hidden, or when reduced-motion is preferred.
  */
 export function PlayingIndicator({
@@ -60,35 +87,24 @@ export function PlayingIndicator({
     apply(elapsedRef.current);
     if (!running) return;
 
-    let rafId = 0;
-    let lastTs: number | null = null;
-    let lastPaint = 0;
-
-    const tick = (now: number) => {
-      if (lastTs !== null) {
-        elapsedRef.current += Math.max(0, now - lastTs);
-      }
-      lastTs = now;
-      if (now - lastPaint >= FRAME_GAP_MS) {
-        lastPaint = now;
-        apply(elapsedRef.current);
-      }
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
+    return subscribeIndicatorTick((deltaMs) => {
+      elapsedRef.current += deltaMs;
+      apply(elapsedRef.current);
+    });
   }, [running]);
 
   const bars = (
-    <span className="inline-flex h-[14px] w-[13px] items-end gap-[2px]" aria-hidden="true">
+    <span
+      className="inline-flex h-[14px] w-[13px] items-end gap-[2px] [contain:layout_style_paint]"
+      aria-hidden="true"
+    >
       {BAR_MINIMUMS.map((min, i) => (
         <span
           key={i}
           ref={(el) => {
             barRefs.current[i] = el;
           }}
-          className="h-full w-[3px] origin-bottom rounded-[1.5px] bg-current will-change-transform"
+          className="h-full w-[3px] origin-bottom rounded-[1.5px] bg-current"
           style={{ transform: `scaleY(${min})` }}
         />
       ))}

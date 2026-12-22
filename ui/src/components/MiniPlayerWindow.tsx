@@ -61,6 +61,9 @@ type ResizeDirection =
   | 'West';
 
 const MAX_CLOCK_EXTRAPOLATION_MS = 250;
+const PROGRESS_THROTTLE_MS = 180; // ~5.5 FPS ceiling during idle playback
+const PROGRESS_MIN_PIXEL_STEP = 0.5;
+const PROGRESS_FALLBACK_RATIO_DELTA = 0.002;
 const VOLUME_THROTTLE_MS = 45;
 const FAVORITES_KEY = 'bitchord-favorite-tracks';
 const FAVORITE_IDS_KEY = 'bitchord-favorites';
@@ -134,6 +137,9 @@ export function MiniPlayerWindow() {
   const durationRef = useRef<HTMLSpanElement>(null);
   const lastElapsedSecRef = useRef<number>(-1);
   const lastDurationSecRef = useRef<number>(-1);
+  const lastPaintedRatioRef = useRef<number>(-1);
+  const lastBarPaintAtRef = useRef<number>(0);
+  const barWidthRef = useRef<number>(0);
   const trackIdRef = useRef<string | null>(null);
   const volumeRef = useRef<number>(1);
   const mutedRef = useRef<boolean>(false);
@@ -162,14 +168,35 @@ export function MiniPlayerWindow() {
     return c.durationMs > 0 ? Math.min(raw, c.durationMs) : raw;
   };
 
-  const paintProgress = (nowMs?: number) => {
+  const paintProgress = (nowMs = performance.now(), force = false) => {
     const c = clockRef.current;
     const posMs = getLivePosMs(nowMs);
     const durMs = c.durationMs;
     const ratio = durMs > 0 ? Math.min(1, Math.max(0, posMs / durMs)) : 0;
 
     if (barRef.current) {
-      barRef.current.style.transform = `scaleX(${ratio})`;
+      if (force || c.isScrubbing) {
+        if (ratio !== lastPaintedRatioRef.current) {
+          lastPaintedRatioRef.current = ratio;
+          lastBarPaintAtRef.current = nowMs;
+          barRef.current.style.transform = `scaleX(${ratio})`;
+        }
+      } else if (nowMs - lastBarPaintAtRef.current >= PROGRESS_THROTTLE_MS) {
+        if (barWidthRef.current <= 0) {
+          const w = barRef.current.offsetWidth;
+          if (w > 0) barWidthRef.current = w;
+        }
+        const minDelta =
+          barWidthRef.current > 0
+            ? PROGRESS_MIN_PIXEL_STEP / barWidthRef.current
+            : PROGRESS_FALLBACK_RATIO_DELTA;
+        const atEdge = (ratio === 0 || ratio === 1) && ratio !== lastPaintedRatioRef.current;
+        if (atEdge || Math.abs(ratio - lastPaintedRatioRef.current) >= minDelta) {
+          lastPaintedRatioRef.current = ratio;
+          lastBarPaintAtRef.current = nowMs;
+          barRef.current.style.transform = `scaleX(${ratio})`;
+        }
+      }
     }
     const elapsedSec = Math.floor(posMs / 1000);
     if (elapsedRef.current && elapsedSec !== lastElapsedSecRef.current) {
@@ -207,43 +234,56 @@ export function MiniPlayerWindow() {
     document.documentElement.lang = lang;
   }, [lang]);
 
-  // Smooth 60 FPS progress bar interpolation via DOM refs only while playing & visible.
+  // Low-overhead throttled progress bar updates via DOM refs only while playing & visible.
   useEffect(() => {
     lastElapsedSecRef.current = -1;
     lastDurationSecRef.current = -1;
-    paintProgress();
+    lastPaintedRatioRef.current = -1;
+    lastBarPaintAtRef.current = 0;
+    if (barRef.current && barRef.current.offsetWidth > 0) {
+      barWidthRef.current = barRef.current.offsetWidth;
+    }
+    paintProgress(performance.now(), true);
 
-    let rafId = 0;
-    const stopLoop = () => {
-      if (rafId) {
-        window.cancelAnimationFrame(rafId);
-        rafId = 0;
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && barRef.current) {
+      resizeObserver = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect.width ?? 0;
+        if (w > 0) barWidthRef.current = w;
+      });
+      resizeObserver.observe(barRef.current);
+    }
+
+    let timerId: number | null = null;
+    const stopTimer = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
       }
     };
-    const startLoop = () => {
-      if (rafId || status !== 'playing' || document.hidden) return;
-      const step = (now: number) => {
+    const startTimer = () => {
+      if (timerId !== null || status !== 'playing' || document.hidden) return;
+      timerId = window.setInterval(() => {
         if (document.hidden || clockRef.current.status !== 'playing') {
-          rafId = 0;
+          stopTimer();
           return;
         }
-        paintProgress(now);
-        rafId = window.requestAnimationFrame(step);
-      };
-      rafId = window.requestAnimationFrame(step);
+        paintProgress(performance.now(), false);
+      }, PROGRESS_THROTTLE_MS);
     };
     const onVisibility = () => {
       if (document.hidden) {
-        stopLoop();
+        stopTimer();
       } else {
-        paintProgress();
-        startLoop();
+        paintProgress(performance.now(), true);
+        startTimer();
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
-    startLoop();
+    startTimer();
     return () => {
-      stopLoop();
+      stopTimer();
+      resizeObserver?.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [status, track?.videoId]);
@@ -305,7 +345,7 @@ export function MiniPlayerWindow() {
         setShuffleEnabled(Boolean(q.shuffleEnabled));
         setRepeatModeState(q.repeatMode);
         setLang(prefs.appLanguage === 'id' ? 'id' : 'en');
-        paintProgress();
+        paintProgress(performance.now(), true);
         hydrateTrackExtras(pb.currentTrack);
       })
       .catch(() => {});
@@ -337,7 +377,7 @@ export function MiniPlayerWindow() {
           setVolumeState(next.volume);
           setMutedState(next.muted);
         }
-        paintProgress();
+        paintProgress(performance.now(), true);
       }),
       listenTrackChanged((nextTrack) => {
         const c = clockRef.current;
@@ -351,7 +391,7 @@ export function MiniPlayerWindow() {
         hydrateTrackExtras(nextTrack);
         lastElapsedSecRef.current = -1;
         lastDurationSecRef.current = -1;
-        paintProgress();
+        paintProgress(performance.now(), true);
       }),
       listenProgress(({ positionMs, durationMs }) => {
         const c = clockRef.current;
@@ -362,7 +402,7 @@ export function MiniPlayerWindow() {
         if (durationMs > 0) {
           c.durationMs = durationMs;
         }
-        paintProgress();
+        paintProgress(c.anchorPerfTime, false);
       }),
       listenVolumeChanged(({ volume: nextVol, muted: nextMuted }) => {
         if (volumeTimerRef.current !== null || pendingVolumeRef.current !== null) return;
@@ -597,7 +637,7 @@ export function MiniPlayerWindow() {
     clockRef.current.isScrubbing = true;
     clockRef.current.scrubPreviewMs = preview;
     setIsScrubbing(true);
-    paintProgress();
+    paintProgress(performance.now(), true);
   };
 
   const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -605,7 +645,7 @@ export function MiniPlayerWindow() {
     const dur = clockRef.current.durationMs;
     if (dur <= 0) return;
     clockRef.current.scrubPreviewMs = ratioFromClientX(e.clientX) * dur;
-    paintProgress();
+    paintProgress(performance.now(), true);
   };
 
   const handleScrubPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -617,7 +657,7 @@ export function MiniPlayerWindow() {
     clockRef.current.anchorPositionMs = targetMs;
     clockRef.current.anchorPerfTime = performance.now();
     setIsScrubbing(false);
-    paintProgress();
+    paintProgress(performance.now(), true);
     void seekTo(targetMs).catch(() => {});
   };
 
@@ -669,17 +709,23 @@ export function MiniPlayerWindow() {
 
   return (
     <div
-      className={`group/mini relative flex h-full w-full flex-col overflow-hidden rounded-[10px] select-none transition-[background] duration-500 ${
+      className={`group/mini relative isolate flex h-full w-full flex-col overflow-hidden rounded-[10px] select-none ${
         isDark
           ? 'border border-white/12 text-[var(--systemPrimary)]'
           : 'border border-black/10 text-[var(--systemPrimary)]'
       }`}
-      style={{
-        background: ambientBackground,
-        backdropFilter: 'blur(24px) saturate(185%)',
-        WebkitBackdropFilter: 'blur(24px) saturate(185%)',
-      }}
     >
+      {/* Isolated backdrop-filter layer so scrubber & timestamp updates never trigger full-window re-blur */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 -z-10 rounded-[inherit] transition-[background] duration-500"
+        style={{
+          background: ambientBackground,
+          backdropFilter: 'blur(24px) saturate(185%)',
+          WebkitBackdropFilter: 'blur(24px) saturate(185%)',
+          transform: 'translateZ(0)',
+        }}
+      />
       {/* Frameless 8-direction resize handles */}
       <div onPointerDown={startResize('North')} className="fixed inset-x-2 top-0 z-40 h-1 cursor-n-resize" />
       <div onPointerDown={startResize('South')} className="fixed inset-x-2 bottom-0 z-40 h-1 cursor-s-resize" />
@@ -960,18 +1006,18 @@ export function MiniPlayerWindow() {
           onPointerCancel={() => {
             clockRef.current.isScrubbing = false;
             setIsScrubbing(false);
-            paintProgress();
+            paintProgress(performance.now(), true);
           }}
           className="group/scrub flex h-3 cursor-pointer items-center touch-none"
         >
           <div
-            className={`w-full overflow-hidden rounded-full bg-[var(--systemQuaternary)] transition-[height] duration-100 ${
+            className={`w-full overflow-hidden rounded-full bg-[var(--systemQuaternary)] transition-[height] duration-100 [contain:layout_style_paint] ${
               isScrubbing ? 'h-1.5' : 'h-1 group-hover/scrub:h-1.5'
             }`}
           >
             <div
               ref={barRef}
-              className="size-full origin-left rounded-full bg-[var(--systemPrimary)] will-change-transform"
+              className="size-full origin-left rounded-full bg-[var(--systemPrimary)]"
               style={{ transform: 'scaleX(0)' }}
             />
           </div>

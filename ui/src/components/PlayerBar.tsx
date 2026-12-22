@@ -118,6 +118,7 @@ export function PlayerBar() {
     playing: isPlaying,
     enabled: Boolean(track) && !nowPlayingOpen,
     fallbackDurationMs: durationMs,
+    scrubbing: isScrubbing,
   });
 
   const openVolume = () => {
@@ -477,7 +478,7 @@ export function PlayerBar() {
                       -0:00
                     </span>
                     <div
-                      className={`absolute inset-x-0 overflow-hidden rounded-[1px] bg-[var(--systemQuaternary)] transition-[height,bottom] duration-100 ease-in ${
+                      className={`absolute inset-x-0 overflow-hidden rounded-[1px] bg-[var(--systemQuaternary)] transition-[height,bottom] duration-100 ease-in [contain:layout_style_paint] ${
                         isScrubbing
                           ? 'bottom-[5px] h-1'
                           : 'bottom-1.5 h-0.5 group-hover/scrub:bottom-[5px] group-hover/scrub:h-1'
@@ -486,7 +487,7 @@ export function PlayerBar() {
                     >
                       <div
                         ref={barRef}
-                        className="relative size-full origin-left bg-[var(--systemSecondary)] will-change-transform"
+                        className="relative size-full origin-left bg-[var(--systemSecondary)]"
                         style={{ transform: 'scaleX(0)' }}
                       />
                     </div>

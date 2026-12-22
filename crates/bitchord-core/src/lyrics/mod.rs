@@ -147,7 +147,7 @@ pub(crate) fn timeline_fits_duration(
         .filter_map(|l| l.end_ms.or(l.start_ms))
         .max();
     let Some(last_ms) = last_ms else {
-        return true;
+        return false;
     };
     // Reject if lyrics extend more than 3000 ms past the end of the track.
     if last_ms > dur_ms.saturating_add(providers::STRICT_LYRICS_DURATION_TOLERANCE_MS) {
@@ -249,9 +249,9 @@ impl LyricsManager {
         let clean_artist = clean_artist_name(&query.artist).to_ascii_lowercase();
         let dur_bucket = query.duration_ms.map(|ms| ms / 1000).unwrap_or(0);
         if let Some(vid) = query.video_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            format!("v4:{vid}:{clean_title}:{clean_artist}:{dur_bucket}")
+            format!("v5:{vid}:{clean_title}:{clean_artist}:{dur_bucket}")
         } else {
-            format!("v4:{clean_title}:{clean_artist}:{dur_bucket}")
+            format!("v5:{clean_title}:{clean_artist}:{dur_bucket}")
         }
     }
 

@@ -203,10 +203,21 @@
   }
 
   .glass-pill {
+    isolation: isolate;
+    box-shadow: 0 10px 40px var(--glassMaterialShadowColor);
+  }
+
+  .glass-pill::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
     background-color: var(--glassMaterialBackground);
     -webkit-backdrop-filter: blur(22px) saturate(190%);
     backdrop-filter: blur(22px) saturate(190%);
-    box-shadow: 0 10px 40px var(--glassMaterialShadowColor);
+    transform: translateZ(0);
   }
 
   .glass-pill::after {
@@ -385,6 +396,7 @@ button:disabled {
 @media (prefers-contrast: more) {
   .glass-surface,
   .glass-pill,
+  .glass-pill::before,
   .glass-material,
   .liquid-glass,
   .liquid-glass-thin {

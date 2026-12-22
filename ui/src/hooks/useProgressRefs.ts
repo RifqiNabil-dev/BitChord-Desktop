@@ -3,42 +3,89 @@ import { formatTimeMs } from '@/lib/tauri';
 import {
   getLiveDurationMs,
   getLivePositionMs,
+  isClockScrubbing,
   subscribePlaybackClock,
 } from '@/stores/usePlayerStore';
+
+const DEFAULT_THROTTLE_MS = 160; // ~6 FPS ceiling during idle playback
+const FALLBACK_MIN_RATIO_DELTA = 0.002;
+const MIN_PIXEL_STEP = 0.5;
 
 /**
  * Drives a progress bar (`scaleX`) and elapsed/remaining time labels directly via
  * DOM refs without calling React `setState` per frame.
- * - Bar transform updates smoothly via rAF only while `playing && enabled && !document.hidden`.
+ * - During idle playback, bar transforms are throttled (~6 FPS) and skipped until
+ *   progress visibly moves by >= 0.5px, avoiding 60 FPS compositor/blur invalidation.
+ * - During active scrubbing/dragging or discrete clock jumps (seek, track change,
+ *   pause/resume), paints apply immediately with zero throttling.
  * - Time strings update only when `Math.floor(ms / 1000)` changes.
- * - Immediately syncs on discrete clock events (seek, track change, pause, scrub).
  */
 export function useProgressRefs({
   playing,
   enabled = true,
   fallbackDurationMs = 0,
+  scrubbing = false,
+  throttleMs = DEFAULT_THROTTLE_MS,
 }: {
   playing: boolean;
   enabled?: boolean;
   fallbackDurationMs?: number;
+  scrubbing?: boolean;
+  throttleMs?: number;
 }) {
   const barRef = useRef<HTMLDivElement>(null);
   const elapsedRef = useRef<HTMLSpanElement>(null);
   const remainingRef = useRef<HTMLSpanElement>(null);
   const lastElapsedSecRef = useRef<number>(-1);
   const lastRemainingSecRef = useRef<number>(-1);
+  const lastPaintedRatioRef = useRef<number>(-1);
+  const lastBarPaintAtRef = useRef<number>(0);
+  const barWidthRef = useRef<number>(0);
+  const scrubbingRef = useRef<boolean>(scrubbing);
+  scrubbingRef.current = scrubbing;
 
   useEffect(() => {
     lastElapsedSecRef.current = -1;
     lastRemainingSecRef.current = -1;
+    lastPaintedRatioRef.current = -1;
+    lastBarPaintAtRef.current = 0;
 
-    const paint = (nowMs?: number) => {
+    const refreshBarWidth = () => {
+      const el = barRef.current;
+      if (el) {
+        const w = el.offsetWidth;
+        if (w > 0) barWidthRef.current = w;
+      }
+    };
+
+    const paint = (nowMs = performance.now(), force = false) => {
       const posMs = getLivePositionMs(nowMs);
       const durMs = getLiveDurationMs() || fallbackDurationMs;
       const ratio = durMs > 0 ? Math.min(1, Math.max(0, posMs / durMs)) : 0;
 
+      const immediate = force || scrubbingRef.current || isClockScrubbing();
       if (barRef.current) {
-        barRef.current.style.transform = `scaleX(${ratio})`;
+        if (immediate) {
+          if (ratio !== lastPaintedRatioRef.current) {
+            lastPaintedRatioRef.current = ratio;
+            lastBarPaintAtRef.current = nowMs;
+            barRef.current.style.transform = `scaleX(${ratio})`;
+          }
+        } else if (nowMs - lastBarPaintAtRef.current >= throttleMs) {
+          if (barWidthRef.current <= 0) {
+            refreshBarWidth();
+          }
+          const minDelta =
+            barWidthRef.current > 0
+              ? MIN_PIXEL_STEP / barWidthRef.current
+              : FALLBACK_MIN_RATIO_DELTA;
+          const atEdge = (ratio === 0 || ratio === 1) && ratio !== lastPaintedRatioRef.current;
+          if (atEdge || Math.abs(ratio - lastPaintedRatioRef.current) >= minDelta) {
+            lastPaintedRatioRef.current = ratio;
+            lastBarPaintAtRef.current = nowMs;
+            barRef.current.style.transform = `scaleX(${ratio})`;
+          }
+        }
       }
 
       const elapsedSec = Math.floor(posMs / 1000);
@@ -55,51 +102,63 @@ export function useProgressRefs({
       }
     };
 
-    paint();
+    refreshBarWidth();
+    paint(performance.now(), true);
 
     if (!enabled) return;
 
-    const unsubscribe = subscribePlaybackClock(() => paint());
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && barRef.current) {
+      resizeObserver = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect.width ?? 0;
+        if (w > 0) barWidthRef.current = w;
+      });
+      resizeObserver.observe(barRef.current);
+    }
 
-    let rafId = 0;
-    const stopLoop = () => {
-      if (rafId) {
-        window.cancelAnimationFrame(rafId);
-        rafId = 0;
+    const unsubscribe = subscribePlaybackClock((discrete) => {
+      paint(performance.now(), discrete);
+    });
+
+    let timerId: number | null = null;
+    const stopTimer = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
       }
     };
 
-    const startLoop = () => {
-      if (rafId || !playing || !enabled || document.hidden) return;
-      const step = (now: number) => {
+    const startTimer = () => {
+      if (timerId !== null || !playing || !enabled || document.hidden) return;
+      timerId = window.setInterval(() => {
         if (document.hidden) {
-          rafId = 0;
+          stopTimer();
           return;
         }
-        paint(now);
-        rafId = window.requestAnimationFrame(step);
-      };
-      rafId = window.requestAnimationFrame(step);
+        paint(performance.now(), false);
+      }, throttleMs);
     };
 
     const onVisibilityChange = () => {
       if (document.hidden) {
-        stopLoop();
+        stopTimer();
       } else {
-        paint();
-        startLoop();
+        refreshBarWidth();
+        paint(performance.now(), true);
+        startTimer();
       }
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
-    startLoop();
+    startTimer();
 
     return () => {
-      stopLoop();
+      stopTimer();
       unsubscribe();
+      resizeObserver?.disconnect();
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [playing, enabled, fallbackDurationMs]);
+  }, [playing, enabled, fallbackDurationMs, throttleMs]);
 
   return { barRef, elapsedRef, remainingRef };
 }

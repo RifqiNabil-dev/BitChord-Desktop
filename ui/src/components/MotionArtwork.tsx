@@ -77,17 +77,42 @@ function MotionVideo({
       void import('hls.js')
         .then(({ default: Hls }) => {
           if (cancelled || !Hls.isSupported()) return;
-          const instance = new Hls({
-            capLevelToPlayerSize: true,
-            maxBufferLength: 8,
-            maxMaxBufferLength: 12,
-            backBufferLength: 0,
-            enableWorker: true,
-          });
-          hls = instance;
-          instance.loadSource(src);
-          instance.attachMedia(video);
-          instance.on(Hls.Events.MANIFEST_PARSED, start);
+
+          const mountHls = (enableWorker: boolean) => {
+            let recoveredMedia = false;
+            const instance = new Hls({
+              capLevelToPlayerSize: true,
+              maxBufferLength: 8,
+              maxMaxBufferLength: 12,
+              backBufferLength: 0,
+              enableWorker,
+            });
+            hls = instance;
+            instance.on(Hls.Events.MANIFEST_PARSED, start);
+            instance.on(Hls.Events.ERROR, (_event, data) => {
+              if (!data.fatal || cancelled) return;
+              console.debug('[MotionArtwork] HLS fatal error', data.type, data.details);
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
+                recoveredMedia = true;
+                instance.recoverMediaError();
+                return;
+              }
+              if (enableWorker) {
+                // Retry once without a blob Web Worker if worker creation/transmuxing fails.
+                instance.stopLoad();
+                instance.detachMedia();
+                instance.destroy();
+                if (hls === instance) {
+                  hls = null;
+                }
+                mountHls(false);
+              }
+            });
+            instance.loadSource(src);
+            instance.attachMedia(video);
+          };
+
+          mountHls(true);
         })
         .catch(() => undefined);
     }

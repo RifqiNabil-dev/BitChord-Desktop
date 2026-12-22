@@ -348,15 +348,20 @@ fn parse_generic_lyrics_payload(val: &Value, provider: &str) -> Option<LyricDocu
             }
         }
         if !lines.is_empty() {
+            let sync_type = if any_word {
+                LyricSyncType::WordSynced
+            } else if has_valid_monotonic_line_sync(&lines) {
+                LyricSyncType::LineSynced
+            } else {
+                for line in &mut lines {
+                    line.start_ms = None;
+                    line.end_ms = None;
+                }
+                LyricSyncType::Plain
+            };
             return Some(LyricDocument {
                 provider: provider.to_string(),
-                sync_type: if any_word {
-                    LyricSyncType::WordSynced
-                } else if lines.iter().any(|l| l.start_ms.is_some()) {
-                    LyricSyncType::LineSynced
-                } else {
-                    LyricSyncType::Plain
-                },
+                sync_type,
                 lines,
                 raw_ttml: None,
             });
@@ -691,9 +696,18 @@ pub async fn fetch_youtube_transcript(
     if lines.is_empty() {
         return None;
     }
+    let sync_type = if has_valid_monotonic_line_sync(&lines) {
+        LyricSyncType::LineSynced
+    } else {
+        for line in &mut lines {
+            line.start_ms = None;
+            line.end_ms = None;
+        }
+        LyricSyncType::Plain
+    };
     Some(LyricDocument {
         provider: "youtube_transcript".to_string(),
-        sync_type: LyricSyncType::LineSynced,
+        sync_type,
         lines,
         raw_ttml: None,
     })
@@ -760,13 +774,95 @@ pub async fn fetch_youtube_music(
         .await
         .ok()?;
 
+    parse_youtube_music_lyrics(&mobile)
+}
+
+/// Parses a JSON millisecond timestamp represented as a non-negative integer, float, or string.
+fn parse_ms_value(v: &Value) -> Option<u64> {
+    if let Some(ms) = v.as_u64() {
+        return Some(ms);
+    }
+    if let Some(ms) = v.as_i64() {
+        return u64::try_from(ms).ok();
+    }
+    if let Some(ms) = v.as_f64() {
+        if ms.is_finite() && ms >= 0.0 {
+            return Some(ms.round() as u64);
+        }
+        return None;
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(ms) = trimmed.parse::<u64>() {
+            return Some(ms);
+        }
+        if let Ok(ms) = trimmed.parse::<f64>() {
+            if ms.is_finite() && ms >= 0.0 {
+                return Some(ms.round() as u64);
+            }
+        }
+    }
+    None
+}
+
+/// Enforces the line-sync invariant: every line must carry a parsed `start_ms: Some(...)`
+/// timestamp in monotonically non-decreasing order, and multi-line documents must actually
+/// advance in time (preventing all-zero or missing-timestamp payloads from claiming `LineSynced`).
+pub(crate) fn has_valid_monotonic_line_sync(lines: &[LyricLine]) -> bool {
+    if lines.is_empty() {
+        return false;
+    }
+    let mut first: Option<u64> = None;
+    let mut prev: Option<u64> = None;
+    for line in lines {
+        let Some(start) = line.start_ms else {
+            return false;
+        };
+        if let Some(p) = prev {
+            if start < p {
+                return false;
+            }
+        } else {
+            first = Some(start);
+        }
+        prev = Some(start);
+    }
+    if lines.len() > 1 {
+        if let (Some(f), Some(last)) = (first, prev) {
+            if last <= f {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Parses a YouTube Music `ANDROID_MUSIC` `browse_mobile` response into a `LyricDocument`.
+/// Only tags `LyricSyncType::LineSynced` when valid monotonic `start_ms` timestamps were parsed;
+/// otherwise classifies as `LyricSyncType::Plain` so it cannot outrank real synced providers.
+pub(crate) fn parse_youtube_music_lyrics(mobile: &Value) -> Option<LyricDocument> {
     // Primary: `timedLyricsData`
     let mut timed_lines = Vec::new();
-    collect_timed_lyrics_data(&mobile, &mut timed_lines);
+    collect_timed_lyrics_data(mobile, &mut timed_lines);
     if !timed_lines.is_empty() {
+        if has_valid_monotonic_line_sync(&timed_lines) {
+            return Some(LyricDocument {
+                provider: "youtube_music".to_string(),
+                sync_type: LyricSyncType::LineSynced,
+                lines: timed_lines,
+                raw_ttml: None,
+            });
+        }
+        for line in &mut timed_lines {
+            line.start_ms = None;
+            line.end_ms = None;
+        }
         return Some(LyricDocument {
             provider: "youtube_music".to_string(),
-            sync_type: LyricSyncType::LineSynced,
+            sync_type: LyricSyncType::Plain,
             lines: timed_lines,
             raw_ttml: None,
         });
@@ -774,7 +870,7 @@ pub async fn fetch_youtube_music(
 
     // Fallback: `musicDescriptionShelfRenderer` plain text
     let mut plain = None;
-    find_description_shelf_lyrics(&mobile, &mut plain);
+    find_description_shelf_lyrics(mobile, &mut plain);
     plain.and_then(|text| parse_plain_lyrics(&text, "youtube_music"))
 }
 
@@ -831,19 +927,11 @@ fn collect_timed_lyrics_data(val: &Value, out: &mut Vec<LyricLine>) {
                     let start_ms = item
                         .pointer("/cueRange/startTimeMilliseconds")
                         .or_else(|| item.get("startTimeMilliseconds"))
-                        .and_then(|v| {
-                            v.as_str()
-                                .and_then(|s| s.parse().ok())
-                                .or_else(|| v.as_u64())
-                        });
+                        .and_then(parse_ms_value);
                     let end_ms = item
                         .pointer("/cueRange/endTimeMilliseconds")
                         .or_else(|| item.get("endTimeMilliseconds"))
-                        .and_then(|v| {
-                            v.as_str()
-                                .and_then(|s| s.parse().ok())
-                                .or_else(|| v.as_u64())
-                        });
+                        .and_then(parse_ms_value);
                     if !text.is_empty() {
                         out.push(LyricLine {
                             text,
@@ -1807,5 +1895,148 @@ mod tests {
             .map(|s| s.text.as_str())
             .collect();
         assert_eq!(untouched, vec!["Alpha", "Beta"]);
+    }
+
+    #[test]
+    fn test_youtube_music_timed_lyrics_parsing_and_plain_downgrade() {
+        // 1. Valid ANDROID_MUSIC timedLyricsData with string timestamps -> LineSynced
+        let valid_strings = json!({
+            "contents": {
+                "elementRenderer": {
+                    "newElement": {
+                        "type": {
+                            "componentType": {
+                                "model": {
+                                    "timedLyricsModel": {
+                                        "lyricsData": {
+                                            "timedLyricsData": [
+                                                {
+                                                    "lyricLine": "First timed line",
+                                                    "cueRange": {
+                                                        "startTimeMilliseconds": "2210",
+                                                        "endTimeMilliseconds": "7440"
+                                                    }
+                                                },
+                                                {
+                                                    "lyricLine": "Second timed line",
+                                                    "cueRange": {
+                                                        "startTimeMilliseconds": "7440",
+                                                        "endTimeMilliseconds": "12000"
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let doc = parse_youtube_music_lyrics(&valid_strings).expect("valid timed lyrics");
+        assert_eq!(doc.provider, "youtube_music");
+        assert_eq!(doc.sync_type, LyricSyncType::LineSynced);
+        assert_eq!(doc.lines.len(), 2);
+        assert_eq!(doc.lines[0].start_ms, Some(2210));
+        assert_eq!(doc.lines[0].end_ms, Some(7440));
+        assert_eq!(doc.lines[1].start_ms, Some(7440));
+        assert_eq!(doc.lines[1].end_ms, Some(12000));
+
+        // 2. Valid timedLyricsData with numeric timestamps -> LineSynced
+        let valid_numbers = json!({
+            "timedLyricsData": [
+                {
+                    "lyricLine": "Numeric one",
+                    "cueRange": {
+                        "startTimeMilliseconds": 1200,
+                        "endTimeMilliseconds": 3400
+                    }
+                },
+                {
+                    "lyricLine": "Numeric two",
+                    "cueRange": {
+                        "startTimeMilliseconds": 3400,
+                        "endTimeMilliseconds": 6000
+                    }
+                }
+            ]
+        });
+        let num_doc = parse_youtube_music_lyrics(&valid_numbers).expect("numeric timed lyrics");
+        assert_eq!(num_doc.sync_type, LyricSyncType::LineSynced);
+        assert_eq!(num_doc.lines[0].start_ms, Some(1200));
+        assert_eq!(num_doc.lines[1].end_ms, Some(6000));
+
+        // 3. Untimed `timedLyricsData` (no `cueRange`, as returned by YTM for plain tracks) -> Plain
+        let untimed = json!({
+            "timedLyricsData": [
+                { "lyricLine": "Yeah" },
+                { "lyricLine": "I've been tryna call" },
+                { "lyricLine": "I've been on my own for long enough" }
+            ]
+        });
+        let plain_doc = parse_youtube_music_lyrics(&untimed).expect("untimed lyrics");
+        assert_eq!(plain_doc.provider, "youtube_music");
+        assert_eq!(plain_doc.sync_type, LyricSyncType::Plain);
+        assert_eq!(plain_doc.lines.len(), 3);
+        assert!(plain_doc.lines.iter().all(|l| l.start_ms.is_none() && l.end_ms.is_none()));
+
+        // Must never beat a true synced provider (even lower-priority LrcLib) in winner selection.
+        let winner = select_winning_lyrics_with_priority(
+            vec![
+                (LyricsProviderKind::YouTubeMusic, plain_doc),
+                (
+                    LyricsProviderKind::LrcLib,
+                    LyricDocument {
+                        provider: "lrclib".to_string(),
+                        sync_type: LyricSyncType::LineSynced,
+                        lines: vec![
+                            LyricLine {
+                                text: "Yeah".to_string(),
+                                start_ms: Some(1000),
+                                end_ms: Some(3000),
+                                syllables: Vec::new(),
+                                is_backing: false,
+                                agent: None,
+                            },
+                            LyricLine {
+                                text: "I've been tryna call".to_string(),
+                                start_ms: Some(3000),
+                                end_ms: Some(6000),
+                                syllables: Vec::new(),
+                                is_backing: false,
+                                agent: None,
+                            },
+                        ],
+                        raw_ttml: None,
+                    },
+                ),
+            ],
+            LyricsProviderKind::default_priority(),
+        )
+        .expect("winner");
+        assert_eq!(winner.provider, "lrclib");
+        assert_eq!(winner.sync_type, LyricSyncType::LineSynced);
+
+        // 4. All-zero timestamps or non-monotonic timestamps -> downgrade to Plain
+        let all_zero = json!({
+            "timedLyricsData": [
+                { "lyricLine": "Line 1", "cueRange": { "startTimeMilliseconds": "0" } },
+                { "lyricLine": "Line 2", "cueRange": { "startTimeMilliseconds": "0" } }
+            ]
+        });
+        let zero_doc = parse_youtube_music_lyrics(&all_zero).expect("all-zero doc");
+        assert_eq!(zero_doc.sync_type, LyricSyncType::Plain);
+        assert!(zero_doc.lines.iter().all(|l| l.start_ms.is_none()));
+
+        let non_monotonic = json!({
+            "timedLyricsData": [
+                { "lyricLine": "Later", "cueRange": { "startTimeMilliseconds": "9000" } },
+                { "lyricLine": "Earlier", "cueRange": { "startTimeMilliseconds": "2000" } }
+            ]
+        });
+        let bad_order = parse_youtube_music_lyrics(&non_monotonic).expect("non-monotonic doc");
+        assert_eq!(bad_order.sync_type, LyricSyncType::Plain);
+        assert!(bad_order.lines.iter().all(|l| l.start_ms.is_none()));
     }
 }
