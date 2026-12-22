@@ -9,20 +9,6 @@ import type {
 } from 'hls.js';
 import { fetchAppleMedia } from '@/lib/tauri';
 
-/** Tracks `prefers-reduced-motion: reduce` live. */
-function useReducedMotion(): boolean {
-  const [reduced, setReduced] = useState(
-    () => typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
-  );
-  useEffect(() => {
-    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const onChange = () => setReduced(mq.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-  return reduced;
-}
-
 /** `true` while the window/tab is visible (video is unmounted while minimized to tray). */
 function usePageVisible(): boolean {
   const [visible, setVisible] = useState(() => !document.hidden);
@@ -48,6 +34,190 @@ function isAppleMediaUrl(raw: string): boolean {
 function extractCodecsAttribute(infLine: string): string | null {
   const match = /CODECS="([^"]+)"/i.exec(infLine);
   return match ? match[1] : null;
+}
+
+function extractResolutionAttribute(infLine: string): { width: number; height: number } | null {
+  const match = /RESOLUTION=(\d+)x(\d+)/i.exec(infLine);
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  return Number.isFinite(width) && Number.isFinite(height) ? { width, height } : null;
+}
+
+function extractBandwidthAttribute(infLine: string): number {
+  const match = /(?:^|[:,])BANDWIDTH=(\d+)/i.exec(infLine);
+  if (!match) return Number.MAX_SAFE_INTEGER;
+  const bw = Number(match[1]);
+  return Number.isFinite(bw) ? bw : Number.MAX_SAFE_INTEGER;
+}
+
+interface AvcHlsVariant {
+  uri: string;
+  dim: number | null;
+  bandwidth: number;
+}
+
+function pickBalancedAvcVariant(variants: AvcHlsVariant[]): AvcHlsVariant {
+  const preferred = variants.filter((v) => v.dim !== null && v.dim >= 600 && v.dim <= 960);
+  if (preferred.length > 0) {
+    preferred.sort((a, b) => (a.dim! - b.dim!) || (a.bandwidth - b.bandwidth));
+    return preferred[0];
+  }
+  const sorted = [...variants].sort((a, b) => {
+    const distA = a.dim !== null ? Math.abs(a.dim - 768) : Number.MAX_SAFE_INTEGER;
+    const distB = b.dim !== null ? Math.abs(b.dim - 768) : Number.MAX_SAFE_INTEGER;
+    return (distA - distB) || (a.bandwidth - b.bandwidth);
+  });
+  return sorted[0];
+}
+
+const DIRECT_MP4_CACHE_LIMIT = 100;
+const directMp4Cache = new Map<string, string | null>();
+
+function setDirectMp4Cache(masterUrl: string, resolvedUrl: string | null): void {
+  if (directMp4Cache.has(masterUrl)) {
+    directMp4Cache.delete(masterUrl);
+  } else if (directMp4Cache.size >= DIRECT_MP4_CACHE_LIMIT) {
+    const oldestKey = directMp4Cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      directMp4Cache.delete(oldestKey);
+    }
+  }
+  directMp4Cache.set(masterUrl, resolvedUrl);
+}
+
+/**
+ * Resolves an Apple Music HLS master `.m3u8` URL to its underlying unencrypted single-file
+ * H.264 (`.mp4`) URL when the selected AVC media playlist references one `.mp4` via
+ * `#EXT-X-MAP` / `#EXT-X-BYTERANGE`. Returns `null` for multi-file or encrypted playlists.
+ */
+async function resolveDirectAppleMp4(masterUrl: string): Promise<string | null> {
+  if (!isAppleMediaUrl(masterUrl)) return null;
+  if (directMp4Cache.has(masterUrl)) {
+    return directMp4Cache.get(masterUrl) ?? null;
+  }
+
+  try {
+    const masterBuf = await fetchAppleMedia(masterUrl);
+    const masterText = new TextDecoder().decode(masterBuf);
+    if (!masterText.includes('#EXT-X-STREAM-INF')) {
+      setDirectMp4Cache(masterUrl, null);
+      return null;
+    }
+
+    const masterLines = masterText.split(/\r?\n/);
+    const avcVariants: AvcHlsVariant[] = [];
+
+    for (let i = 0; i < masterLines.length; i++) {
+      const trimmed = masterLines[i].trim();
+      if (trimmed.startsWith('#EXT-X-I-FRAME-STREAM-INF:')) {
+        continue;
+      }
+      if (!trimmed.startsWith('#EXT-X-STREAM-INF:')) {
+        continue;
+      }
+
+      let uriIndex = i + 1;
+      while (uriIndex < masterLines.length && masterLines[uriIndex].trim() === '') {
+        uriIndex++;
+      }
+      if (uriIndex >= masterLines.length) break;
+
+      const uri = masterLines[uriIndex].trim();
+      i = uriIndex;
+
+      const codecs = extractCodecsAttribute(trimmed);
+      if (!codecs || !isAvcCodecString(codecs)) continue;
+
+      const res = extractResolutionAttribute(trimmed);
+      avcVariants.push({
+        uri,
+        dim: res ? Math.max(res.width, res.height) : null,
+        bandwidth: extractBandwidthAttribute(trimmed),
+      });
+    }
+
+    if (avcVariants.length === 0) {
+      setDirectMp4Cache(masterUrl, null);
+      return null;
+    }
+
+    const chosen = pickBalancedAvcVariant(avcVariants);
+    let subUrl: string;
+    try {
+      subUrl = new URL(chosen.uri, masterUrl).href;
+    } catch {
+      setDirectMp4Cache(masterUrl, null);
+      return null;
+    }
+    if (!isAppleMediaUrl(subUrl)) {
+      setDirectMp4Cache(masterUrl, null);
+      return null;
+    }
+
+    const subBuf = await fetchAppleMedia(subUrl);
+    const subText = new TextDecoder().decode(subBuf);
+    const subLines = subText.split(/\r?\n/);
+    const mediaUris: string[] = [];
+
+    for (const line of subLines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+
+      if (trimmed.startsWith('#EXT-X-KEY:')) {
+        const methodMatch = /METHOD=([^,\s]+)/i.exec(trimmed);
+        if (!methodMatch || methodMatch[1].toUpperCase() !== 'NONE') {
+          setDirectMp4Cache(masterUrl, null);
+          return null;
+        }
+        continue;
+      }
+
+      if (trimmed.startsWith('#EXT-X-MAP:')) {
+        const uriMatch = /URI="([^"]+)"/i.exec(trimmed);
+        if (uriMatch) {
+          mediaUris.push(uriMatch[1]);
+        }
+        continue;
+      }
+
+      if (trimmed.startsWith('#')) continue;
+      mediaUris.push(trimmed);
+    }
+
+    if (mediaUris.length === 0) {
+      setDirectMp4Cache(masterUrl, null);
+      return null;
+    }
+
+    let resolvedMp4Url: string | null = null;
+    for (const rawUri of mediaUris) {
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUri, subUrl);
+      } catch {
+        setDirectMp4Cache(masterUrl, null);
+        return null;
+      }
+
+      const href = parsed.href;
+      if (resolvedMp4Url === null) {
+        if (!/\.mp4$/i.test(parsed.pathname) || !isAppleMediaUrl(href)) {
+          setDirectMp4Cache(masterUrl, null);
+          return null;
+        }
+        resolvedMp4Url = href;
+      } else if (href !== resolvedMp4Url) {
+        setDirectMp4Cache(masterUrl, null);
+        return null;
+      }
+    }
+
+    setDirectMp4Cache(masterUrl, resolvedMp4Url);
+    return resolvedMp4Url;
+  } catch {
+    return null;
+  }
 }
 
 function isAvcCodecString(codecs: string): boolean {
@@ -246,14 +416,13 @@ interface MotionArtworkProps {
 }
 
 /**
- * Apple Music animated artwork. The `<video>` element is only mounted while `active`,
- * motion is allowed and the window is visible; on unmount the source is released so
- * RAM/GPU return to baseline immediately.
+ * Apple Music animated artwork. The `<video>` element is only mounted while `active`
+ * and the window is visible; on unmount the source is released so RAM/GPU return to
+ * baseline immediately.
  */
 export function MotionArtwork({ src, poster, active, className }: MotionArtworkProps) {
-  const reducedMotion = useReducedMotion();
   const pageVisible = usePageVisible();
-  const shouldPlay = Boolean(src) && active && !reducedMotion && pageVisible;
+  const shouldPlay = Boolean(src) && active && pageVisible;
   if (!shouldPlay || !src) return null;
   return <MotionVideo key={src} src={src} poster={poster} className={className} />;
 }
@@ -268,6 +437,7 @@ function MotionVideo({
   className?: string;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const nativePlaybackRef = useRef(false);
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
   const isHls = /\.m3u8(\?|$)/i.test(src);
@@ -277,6 +447,7 @@ function MotionVideo({
     if (!video) return;
     let cancelled = false;
     let hls: { stopLoad: () => void; detachMedia: () => void; destroy: () => void } | null = null;
+    nativePlaybackRef.current = false;
 
     const start = () => {
       void video.play().catch(() => undefined);
@@ -291,13 +462,37 @@ function MotionVideo({
       }
     };
 
-    if (!isHls || video.canPlayType('application/vnd.apple.mpegurl')) {
+    if (!isHls) {
+      nativePlaybackRef.current = true;
       video.src = src;
       start();
     } else {
-      void import('hls.js')
-        .then(({ default: Hls }) => {
-          if (cancelled || !Hls.isSupported()) return;
+      void (async () => {
+        const directMp4Url = await resolveDirectAppleMp4(src);
+        if (cancelled) return;
+
+        if (directMp4Url) {
+          nativePlaybackRef.current = true;
+          video.src = directMp4Url;
+          start();
+          return;
+        }
+
+        try {
+          const { default: Hls } = await import('hls.js');
+          if (cancelled) return;
+
+          if (!Hls.isSupported()) {
+            if (video.canPlayType('application/vnd.apple.mpegurl') !== '') {
+              nativePlaybackRef.current = true;
+              video.src = src;
+              start();
+            } else {
+              console.warn('[MotionArtwork] HLS is not supported; falling back to static poster');
+              setFailed(true);
+            }
+            return;
+          }
 
           let recoveredMedia = false;
           const instance = new Hls({
@@ -350,24 +545,25 @@ function MotionVideo({
 
           instance.loadSource(src);
           instance.attachMedia(video);
-        })
-        .catch((err: unknown) => {
+        } catch (err: unknown) {
           if (!cancelled) {
             console.warn('[MotionArtwork] Failed to load hls.js:', err);
             setFailed(true);
           }
-        });
+        }
+      })();
     }
 
     return () => {
       cancelled = true;
+      nativePlaybackRef.current = false;
       teardownHls();
       video.pause();
       video.removeAttribute('src');
       video.srcObject = null;
       video.load();
     };
-  }, [src]);
+  }, [src, isHls]);
 
   if (failed) return null;
 
@@ -382,9 +578,13 @@ function MotionVideo({
       preload="auto"
       poster={poster ?? undefined}
       onPlaying={() => setReady(true)}
-      onError={() => {
-        if (!isHls) {
-          console.warn('[MotionArtwork] Video element error; falling back to static poster');
+      onError={(e) => {
+        if (nativePlaybackRef.current) {
+          const mediaError = e.currentTarget.error;
+          console.warn(
+            '[MotionArtwork] Native video playback error; falling back to static poster:',
+            mediaError ? `code=${mediaError.code} ${mediaError.message}`.trim() : 'unknown',
+          );
           setFailed(true);
         }
       }}
